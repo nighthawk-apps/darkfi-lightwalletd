@@ -6,7 +6,7 @@
 //! - GetUnifOmrDigest decrypt + range-check for registered wallet crypto
 //!
 //! Usage:
-//!   E2E_LWD_URL=http://127.0.0.1:9067 cargo run --release --bin e2e_unifomr_matrix
+//!   E2E_LWD_URL=http://127.0.0.1:9067 cargo run --release --features unifomr --bin e2e_unifomr_matrix
 //!
 //! Prints `MATRIX_PASS:…` / `MATRIX_FAIL:…` lines for the wrapper script.
 
@@ -34,7 +34,7 @@ fn fail(name: &str, detail: &str) {
 }
 
 async fn connect(url: &str) -> Result<Client, String> {
-    // UnifOMR detection keys are ~38MB (n=1024 BFV CTs); raise tonic defaults (4MB).
+    // UnifOMR v2 detection keys are ~30 MiB on the wire; raise tonic defaults (4 MiB).
     const MAX_MSG: usize = 160 * 1024 * 1024;
     let mut endpoint = tonic::transport::Endpoint::from_shared(url.to_string())
         .map_err(|e| format!("endpoint: {e}"))?
@@ -260,7 +260,7 @@ async fn main() {
     match client.get_omr_capabilities(Empty {}).await {
         Ok(resp) => {
             let caps = resp.into_inner();
-            if caps.enabled && (caps.scheme.contains("unifomr") || !caps.scheme.is_empty()) {
+            if caps.enabled && caps.scheme == darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME {
                 pass(&format!(
                     "capabilities enabled scheme={} max_range={}",
                     caps.scheme, caps.max_range_per_request

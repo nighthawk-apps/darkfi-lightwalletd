@@ -67,7 +67,7 @@ pub(super) const DEFAULT_FHE_PERMITS: usize = 2;
 #[cfg(feature = "unifomr")]
 pub(super) const DETECTION_KEY_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Whole detection-key upload default deadline, including every chunk.
-/// Overridden by `Config.upload_deadline_s` (300s default for ~120 MiB over Tor).
+/// Overridden by `Config.upload_deadline_s` (300s default for ~30 MiB UnifOMR v2 keys over Tor).
 #[cfg(feature = "unifomr")]
 pub(super) const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
 /// Wait for an FHE worker before returning UNAVAILABLE.
@@ -875,6 +875,7 @@ pub(super) struct FlattenedClueWindow {
 #[cfg(feature = "unifomr")]
 pub(super) struct ClueWindowEntry {
     pub(super) end_hash: [u8; 32],
+    pub(super) approx_bytes: usize,
     pub(super) window: Arc<FlattenedClueWindow>,
 }
 
@@ -882,17 +883,28 @@ pub(super) struct ClueWindowEntry {
 pub(super) struct ClueWindowCache {
     pub(super) map: HashMap<(u32, u32), ClueWindowEntry>,
     pub(super) order: std::collections::VecDeque<(u32, u32)>,
+    pub(super) total_bytes: usize,
 }
 
 #[cfg(feature = "unifomr")]
 impl ClueWindowCache {
     const CAP: usize = 8;
+    /// Bound prepared BFV-NTT clue-window RAM to 512 MiB across cached windows.
+    const MAX_BYTES: usize = 512 * 1024 * 1024;
 
     pub(super) fn new() -> Self {
         Self {
             map: HashMap::new(),
             order: std::collections::VecDeque::new(),
+            total_bytes: 0,
         }
+    }
+
+    fn window_bytes(window: &FlattenedClueWindow) -> usize {
+        window
+            .prepared
+            .approx_bytes()
+            .saturating_add(window.slot_heights_wire.len())
     }
 
     pub(super) fn get(
@@ -921,20 +933,36 @@ impl ClueWindowCache {
         if end_hash == [0u8; 32] {
             return;
         }
-        let key = (start, end);
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.map.entry(key) {
-            entry.insert(ClueWindowEntry { end_hash, window });
+        let approx_bytes = Self::window_bytes(&window);
+        if approx_bytes > Self::MAX_BYTES {
             return;
         }
-        while self.order.len() >= Self::CAP {
+        let key = (start, end);
+        if let Some(prev) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+            self.order.retain(|k| k != &key);
+        }
+        while self.order.len() >= Self::CAP
+            || self.total_bytes.saturating_add(approx_bytes) > Self::MAX_BYTES
+        {
             if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+                if let Some(removed) = self.map.remove(&old) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                }
             } else {
                 break;
             }
         }
         self.order.push_back(key);
-        self.map.insert(key, ClueWindowEntry { end_hash, window });
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.map.insert(
+            key,
+            ClueWindowEntry {
+                end_hash,
+                approx_bytes,
+                window,
+            },
+        );
     }
 }
 

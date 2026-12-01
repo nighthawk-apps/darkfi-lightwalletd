@@ -1575,14 +1575,18 @@ async fn unifomr_v2_pooled_digest_and_streaming_pir_e2e() {
             .unwrap();
     });
 
-    let mut client = proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::connect(
-        format!("http://{addr}"),
-    )
+    let mut client = proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::connect(format!(
+        "http://{addr}"
+    ))
     .await
     .unwrap();
 
     // Verify capabilities report unifomr-v2 and LightInfo reports 2.2.0.
-    let info = client.get_light_info(proto::Empty {}).await.unwrap().into_inner();
+    let info = client
+        .get_light_info(proto::Empty {})
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(info.proto_version, "2.2.0");
     let caps = client
         .get_omr_capabilities(proto::Empty {})

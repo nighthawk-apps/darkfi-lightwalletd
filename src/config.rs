@@ -104,7 +104,7 @@ pub struct Config {
     #[serde(default = "default_max_send_peer_entries")]
     pub max_send_peer_entries: usize,
 
-    /// Max bytes for a single UnifOMR detection key (default 160 MiB).
+    /// Max bytes for a single UnifOMR detection key (default 40 MiB).
     #[serde(default = "default_max_detection_key_bytes")]
     pub max_detection_key_bytes: usize,
 

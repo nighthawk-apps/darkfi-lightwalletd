@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 /// Concurrent pooled handles. Expired rows are removed on insert and on lookup.
 pub const MAX_DETECTION_KEY_HANDLES: usize = 4096;
 
-/// Retained key bytes across all handles. One key is about 120 MiB, so the
-/// handle cap alone would allow hundreds of GiB. A full pool sends clients to
-/// per-request `GetUnifOmrDigest`.
+/// Retained parsed key bytes across all handles. One UnifOMR v2 parsed key is
+/// ~64 MiB (~30 MiB on the wire), so the handle cap alone would allow hundreds
+/// of GiB. A full pool evicts LRU entries or falls back to per-request digests.
 pub const MAX_DETECTION_POOL_BYTES: u64 = 8 << 30;
 
 /// Same horizon as OMR clue hints.
@@ -34,16 +34,14 @@ pub const DETECTION_KEY_TTL_SECS: u64 = 86_400;
 /// immediately, and insert always sweeps.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Validated detection key retained for later digests.
-///
-/// `keys` are the reassembled wire bytes that `parse_detection_key` accepted
-/// at registration. Digest evaluation passes those bytes back through
-/// `encode_messages_padded`, the same function `GetUnifOmrDigest` uses, so the
-/// pool does not keep a second partial-decrypt implementation. Parsed BFV
-/// ciphertexts are dropped after that check; retaining them would fork the
-/// evaluator from the upload path.
+/// Maximum pooled detection-key handles retained concurrently for one peer IP.
 #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
 pub const MAX_DETECTION_HANDLES_PER_PEER: usize = 4;
+
+/// Validated detection key retained for later `GetUnifOmrDigestFromPool` calls.
+///
+/// With `--features unifomr`, parsed BFV-NTT polynomials are retained in
+/// `parsed_keys` so repeat digest requests skip key deserialization and NTT.
 
 #[derive(Clone)]
 pub struct PooledDetectionKey {
@@ -262,9 +260,7 @@ impl DetectionKeyPool {
         match self.entries.get(handle) {
             Some(entry) if entry.expires_unix > now_unix => Some(entry.clone()),
             Some(_) => {
-                if let Some(old) = self.entries.remove(handle) {
-                    self.total_bytes = self.total_bytes.saturating_sub(retained_bytes(&old));
-                }
+                self.remove_handle(handle);
                 None
             }
             None => None,

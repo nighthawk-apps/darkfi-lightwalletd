@@ -160,9 +160,9 @@ impl ChainPoller {
 
     /// One darkfid read of block target and difficulty, stored with the tip.
     ///
-    /// zcash/lightwalletd serves chain metadata from the cache the ingestor
-    /// just wrote. Doing that here keeps GetLightInfo from opening a darkfid
-    /// connection per waiting client when the tip advances.
+    /// Serving chain metadata from the cache the ingestor just wrote keeps
+    /// GetLightInfo from opening a darkfid connection per waiting client when
+    /// the tip advances.
     async fn refresh_tip_chain_facts(&self) {
         let (height, hash) = match self.cache.get_tip() {
             Ok(Some(tip)) => tip,
@@ -353,8 +353,8 @@ impl ChainPoller {
                 // not a transport failure. Let `classify_tips(..., None)` decide between
                 // holding for catchup vs rewinding a shorter fork.
                 Err(ref e) if remote_height < h && is_missing_block_height_error(e) => None,
-                // zcash/lightwalletd BlockIngestor: transport/timeout/unexpected
-                // getblock errors are retried. They are not evidence of a fork.
+                // Transport, timeout, or unexpected getblock errors are retried;
+                // they are not evidence of a chain fork.
                 Err(e) => {
                     warn!(
                         target: "lightwalletd::chain_poller",
@@ -450,9 +450,9 @@ impl ChainPoller {
                             return Ok(0);
                         }
                     }
-                    // Same rule as zcash/lightwalletd: only a block we actually
-                    // received can justify walking further. An RPC, timeout, or
-                    // decode error aborts the walk so a blip cannot wipe the cache.
+                    // Only a block actually received from darkfid can justify
+                    // walking further. An RPC, timeout, or decode error aborts
+                    // the walk so a transient blip cannot wipe the cache.
                     Err(e) => {
                         warn!(
                             target: "lightwalletd::chain_poller",
@@ -468,11 +468,7 @@ impl ChainPoller {
                     target: "lightwalletd::chain_poller",
                     "No common ancestor at or above height {h}; clearing derived block cache"
                 );
-                if h == 0 {
-                    self.cache.clear_derived_block_cache()?;
-                } else {
-                    self.cache.rewind_to_height(h)?;
-                }
+                self.cache.clear_derived_block_cache()?;
                 self.refresh_tip_chain_facts().await;
                 self.notify_tip();
                 return Ok(0);

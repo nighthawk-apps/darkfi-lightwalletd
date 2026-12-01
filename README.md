@@ -2,7 +2,7 @@
 
 Privacy-preserving light wallet server for the DarkFi network. The default binary serves compact blocks for trial decryption. Experimental UnifOMR is a separate build (`--features unifomr`).
 
-**0.3.16.** Proto `2.2.0`: default compact-block quick scanning supports `omit_omr_clues` (`BlockRange`) to strip unused clue overhead on `GetCompactOutputBodies`; opt-in `--features unifomr` upgrades to **UnifOMR v2** (`unifomr-v2`: `~30.03 MiB` seeded raw-NTT det-keys, `40 KiB` digests, `2,573 B` clues, amortized `PreparedClueWindow` cache, parsed key pool) + 2-RPC streaming Batch PIR (`FetchPirBatchStream`). Aligns with Nighthawk Android/iOS 3.2.02, Desktop 3.2.2, Moonshine 3.2.2, and `blackhawk` 0.4.0. DarkFi pin is `b87318e80`.
+**0.3.16.** Proto `2.2.0`: default compact-block quick scanning supports `omit_omr_clues` (`BlockRange`) to strip unused clue overhead on `GetCompactOutputBodies`; opt-in `--features unifomr` upgrades to **UnifOMR v2** (`unifomr-v2`: `~30.03 MiB` seeded raw-NTT det-keys, `40 KiB` digests, `2,573 B` clues, amortized `PreparedClueWindow` cache, parsed key pool) + 2-RPC streaming Batch PIR (`FetchPirBatchStream`). Aligns with Nighthawk Android/iOS 3.2.02, Desktop 3.2.2, Moonshine 3.2.2, and `blackhawk` 0.4.1. DarkFi pin is `b87318e80`.
 
 ## Contents
 
@@ -326,17 +326,17 @@ UnifOMR stays **opt-in** on clients. Size for detection-key RAM and FHE CPU, not
 | CPU | **8+ cores**; set `fhe_workers` ≈ `cores/2` (keep ≥2 free for gRPC) | **Multi-node.** Default `fhe_workers=2` per process; 1000 concurrent digests need a fleet or much larger `fhe_workers` + CPU |
 | RAM | **32 GB** (8 GiB key pool + 512 MiB upload budget + OS + sled) | **64 GB+ per node**, or raise `detection_pool_mib` / accept per-request uploads when the pool is full |
 | Storage | **200 GB NVMe** | **500 GB–1 TB NVMe** per node |
-| NIC | **1 Gbps** (~120 MiB/key; four uploads ≈500 Mbps) | **10 Gbps aggregate** across nodes, or edge-terminate TLS/gRPC |
-| Practical concurrent digests | ≈`fhe_workers` in flight; ≈`upload_budget_mib / 120` uploads; ≈`detection_pool_mib / 120` pooled keys | Same **per node**. Plan ~15–30 digest-capable nodes if every client digests often, or keep UnifOMR rare and rely on trial decrypt |
+| NIC | **1 Gbps** (~30 MiB/key; four uploads ≈120 MiB) | **10 Gbps aggregate** across nodes, or edge-terminate TLS/gRPC |
+| Practical concurrent digests | ≈`fhe_workers` in flight; ≈`upload_budget_mib / 30` uploads; ≈`detection_pool_mib / 64` pooled keys | Same **per node**. Plan ~15–30 digest-capable nodes if every client digests often, or keep UnifOMR rare and rely on trial decrypt |
 
-Hard limits until the crypto path shrinks keys:
+Hard limits with Param2 UnifOMR v2:
 
-1. **One Param2 detection key ≈ 120 MiB.** Symmetric seed encryption (`det_sk.try_encrypt`) can cut that roughly in half (~60 MiB) with no server change; still experimental.
+1. **One Param2 v2 detection key ≈ 30.03 MiB on the wire** (`~64 MiB` parsed NTT RAM in the pool; single-key cap `max_detection_key_bytes` defaults to `40 MiB`).
 2. **`fhe_workers` (default 2)** serializes digests. Raising it without matching CPU makes the box thrash. PIR concurrency is `max(fhe_workers, 4)`.
-3. **OMR digest rate limit is 30/min/IP** (`omr_rate_limit_per_min`), while `FetchPirBatch` has its own **4096/min/IP** limiter (`PIR_RATE_LIMIT_PER_MIN`, 1 in-flight PIR request/IP). Shared Tor exits still share per-IP budgets across clients (see [`docs/fable-5.1-audit-unifomr-sync-source.md`](docs/fable-5.1-audit-unifomr-sync-source.md)).
+3. **OMR digest rate limit is 30/min/IP** (`omr_rate_limit_per_min`), while `FetchPirBatch` / `FetchPirBatchStream` share their own **4096/min/IP** limiter (`PIR_RATE_LIMIT_PER_MIN`, 1 in-flight PIR request/IP). Shared Tor exits still share per-IP budgets across clients (see [`docs/fable-5.1-audit-unifomr-sync-source.md`](docs/fable-5.1-audit-unifomr-sync-source.md)).
 4. **1000 simultaneous UnifOMR digests on one box is not realistic** with Param2. Size 1000 for *connections* on the trial-decrypt path; size UnifOMR for *active digests* (tens per node).
 
-Lab / self-host starting point (≤100 wallets, few digests at once): 8-core ARM or x86, 32 GB RAM, 200 GB NVMe, 1 Gbps, `request_timeout_s ≥ 1800`, `fhe_workers=4`, reverse-proxy body ≥ 160 MB (`docs/deploy-hardening.md`).
+Lab / self-host starting point (≤100 wallets, few digests at once): 8-core ARM or x86, 32 GB RAM, 200 GB NVMe, 1 Gbps, `request_timeout_s ≥ 300`, `fhe_workers=4`, reverse-proxy body ≥ 80 MB (`docs/deploy-hardening.md`).
 
 Measured UnifOMR v2 timings on Void Linux x86_64 (`cargo test --release --features unifomr --lib measure_hosting_timings -- --ignored --nocapture`, 2026-11-28):
 
@@ -357,7 +357,7 @@ So UnifOMR hosting cost is **key upload + FHE encode**, not Merkle hashing. With
 
 ### Compact-block Money-tree fast sync (Sinsemilla, not Pedersen)
 
-DarkFi’s Money Merkle tree uses **Sinsemilla** `MerkleCRH` (`darkfi` `MerkleNode::combine`, Orchard-style), not Sapling Pedersen hashes. Compact blocks carry a Pedersen **value commitment** (`value_commit`) for spend proofs; light clients append `coin` field elements into the tree via `MerkleNode::from` / `from_bytes`.
+DarkFi’s Money Merkle tree uses **Sinsemilla** `MerkleCRH` (`darkfi` `MerkleNode::combine`). Compact blocks carry a Pedersen **value commitment** (`value_commit`) for spend proofs; light clients append `coin` field elements into the tree via `MerkleNode::from` / `from_bytes`.
 
 What is already good enough for production trial-decrypt sync:
 
@@ -366,14 +366,14 @@ What is already good enough for production trial-decrypt sync:
 - Supplemental UnifOMR trial decrypt can walk compact blocks with `append_commitments = false` so the tree is not double-appended.
 - Checkpoints / `GetNoteCommitments` replay are the catch-up path; see [`docs/wallet-sync-speed-plan.md`](docs/wallet-sync-speed-plan.md).
 
-Worthwhile cross-client optimizations (shared Rust in `darkfi-mobile-ffi` / Moonshine, not per-UI):
+Worthwhile cross-client optimizations (shared Rust in `blackhawk` / Moonshine, not per-UI):
 
 | Idea | Why | Risk |
 |------|-----|------|
 | Historical Merkle snapshots every 1024 heights | Avoids replaying `0..=birthday` coin appends | Proto / disk; already designed in the sync-speed plan |
 | Batch `MerkleNode::combine` / fewer tree flushes per window | BridgeTree append is cheap; sled serialize of the full tree is not | Keep one flush per window |
 | Verify `value_commit` after AEAD decrypt (Pedersen open) | Catches a malicious LWD that swaps notes | Extra CPU on match only; not on every compact output |
-| Do not re-upload a 120 MiB UnifOMR det-key every 5 s poll | Dominates sync more than Merkle hashing | Unlinkability trade-off; use the detection-key pool |
+| Do not re-upload a 30 MiB UnifOMR v2 det-key every 5 s poll | Dominates sync more than Merkle hashing | Unlinkability trade-off; use the detection-key pool |
 
 ---
 

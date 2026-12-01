@@ -114,17 +114,17 @@ build_client() {
   (cd "$dir" && cargo build --release --target "$TRIPLE" --bin localnet_tx)
 }
 
-# Each FFI crate is named darkfi-mobile-ffi, so they cannot share one binary name
-# in the same target dir. Build into crate-local target dirs.
+# Build localnet_tx from the Blackhawk workspace.
 build_named() {
   local dir="$1" out="$2"
   shift 2
   (cd "$dir" && cargo build --release --bin localnet_tx "$@")
   local built=""
   local -a search_paths=(
-    "$CARGO_TARGET_DIR/release/localnet_tx"
+    "${CARGO_TARGET_DIR:-}/release/localnet_tx"
     "$dir/target/release/localnet_tx"
     "$dir/../target/release/localnet_tx"
+    "$dir/../../target/release/localnet_tx"
   )
   local p
   for p in "${search_paths[@]}"; do
@@ -134,7 +134,7 @@ build_named() {
     fi
   done
   if [[ -z "$built" ]]; then
-    built="$(find "$dir" "$dir/.." -path '*/release/localnet_tx' -type f 2>/dev/null | head -n 1)"
+    built="$(find "$dir" "$dir/../.." -maxdepth 4 -path '*/release/localnet_tx' -type f 2>/dev/null | head -n 1)"
   fi
   if [[ -z "$built" || ! -x "$built" ]]; then
     echo "localnet_tx binary was not produced under $dir" >&2
@@ -151,11 +151,11 @@ if [[ "${SKIP_IOS:-0}" != 1 && ! -x "$WORK/ios-tx" ]]; then
   if [[ -f "$IOS_FFI/Cargo.toml" ]]; then
     echo "building ios localnet_tx"
     build_named "$IOS_FFI" "$WORK/ios-tx" --features localnet
-  elif [[ -f "$IOS_BUILD_SCRIPT" ]] && grep -q "blackhawk/crates/blackhawk" "$IOS_BUILD_SCRIPT"; then
+  elif [[ -f "$IOS_BUILD_SCRIPT" ]] && grep -qE "build-ios\.sh|blackhawk/crates/blackhawk" "$IOS_BUILD_SCRIPT"; then
     echo "ios uses unified blackhawk ($AND_FFI); reusing android-desktop-tx for ios-tx"
     cp -f "$WORK/android-desktop-tx" "$WORK/ios-tx"
   else
-    echo "ios darkfi-mobile-ffi Cargo.toml not found and unified build script missing; set SKIP_IOS=1 or restore FFI crate" >&2
+    echo "ios blackhawk build script missing; set SKIP_IOS=1 or restore FFI crate" >&2
     exit 1
   fi
 fi
@@ -357,6 +357,7 @@ fund_light() {
   echo "moonshine -> $name stake"
   local i
   for i in $(seq 1 20); do
+    "$MOON" -w e2e_moon config --experimental-unifomr true >/dev/null
     "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
     "$MOON" -w e2e_moon -s "$LWD_URL" tx send --to "$addr" --amount 8 --fee "$FEE" --memo "stake-$name" \
       >"$WORK/stake-$name.log" 2>&1 || true
@@ -395,7 +396,8 @@ send_pair() {
       for ((i=0; i<COUNT; i++)); do
         # Own change notes are not addressed by the recipient clue, so strict
         # UnifOMR sync never credits them. Trial-decrypt keeps the next input.
-        "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
+        "$MOON" -w e2e_moon config --experimental-unifomr true >/dev/null
+    "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
         if out="$("$MOON" -w e2e_moon -s "$LWD_URL" tx send --to "$dst_addr" --amount "$AMOUNT" --fee "$FEE" --memo "e2e-$src-$dst-$i" 2>&1)"; then
           echo "$out" | awk '/TX hash:/{print}'
           ok=$((ok+1))
@@ -410,10 +412,10 @@ send_pair() {
       echo "PAIR $src->$dst ok=$ok fail=$fail"
       ;;
     android|desktop)
-      E2E_WALLET_DIR="$WORK/wallets/$src" "$WORK/android-desktop-tx" send --to "$dst_addr" --count "$COUNT" --amount "$AMOUNT"
+      E2E_UNIFOMR=1 E2E_WALLET_DIR="$WORK/wallets/$src" "$WORK/android-desktop-tx" send --to "$dst_addr" --count "$COUNT" --amount "$AMOUNT"
       ;;
     ios)
-      E2E_WALLET_DIR="$WORK/wallets/ios" "$WORK/ios-tx" send --to "$dst_addr" --count "$COUNT" --amount "$AMOUNT"
+      E2E_UNIFOMR=1 E2E_WALLET_DIR="$WORK/wallets/ios" "$WORK/ios-tx" send --to "$dst_addr" --count "$COUNT" --amount "$AMOUNT"
       ;;
   esac
 }
@@ -439,6 +441,7 @@ no_omr_send() {
   local dst="$1" dst_addr="$2"
   local ok=0 fail=0 i out
   for ((i=0; i<FALLBACK_COUNT; i++)); do
+    "$MOON" -w e2e_moon config --experimental-unifomr true >/dev/null
     "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
     if out="$("$MOON" -w e2e_moon -s "$LWD_URL" tx send --no-omr --to "$dst_addr" --amount "$AMOUNT" --fee "$FEE" --memo "nomr-$dst-$i" 2>&1)"; then
       echo "$out" | awk '/TX hash:/{print}'

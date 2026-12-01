@@ -20,7 +20,7 @@ Internet → DDoS scrubbing → HAProxy (L4 conn limits)
 
 - `ssl_protocols TLSv1.3;`
 - `limit_conn` / `limit_req` per `$binary_remote_addr`
-- `client_max_body_size 160m;` (Param2 UnifOMR det-keys are ~120 MiB; the default 4m will reject `GetUnifOmrDigest`)
+- `client_max_body_size 80m;` (Param2 UnifOMR v2 det-keys are ~30.03 MiB each, 80 MiB multi-key cap; the default 4m will reject `RegisterDetectionKey` / `GetUnifOmrDigest`)
 - `grpc_read_timeout` / `grpc_send_timeout` ≤ 300s (must match `request_timeout_s`; Param2 FHE + Tor can exceed 60s)
 - Proxy to `grpc://127.0.0.1:9068`
 - Set `X-Forwarded-For` to the *immediate* client IP (do **not** use
@@ -42,4 +42,4 @@ Internet → DDoS scrubbing → HAProxy (L4 conn limits)
 3. Point `darkfid_endpoint` at loopback; prefer IP pin at startup when a hostname is used.
 4. Never run production with `omr_rate_limit_per_min = 0` on a public listen.
 5. Publish the leaf-cert SHA-256 pin to wallet release builds ([TLS_PINNING.md](TLS_PINNING.md)).
-6. Set `request_timeout_s = 1800` (or higher) and ensure nginx/HAProxy `grpc_read_timeout` / `grpc_send_timeout` are ≥ 1800s — Param2 det-keys are ~120 MiB and per-message SIMD encode needs the headroom.
+6. Set `request_timeout_s = 300` (or higher for slow Tor/Nym links) and ensure nginx/HAProxy `grpc_read_timeout` / `grpc_send_timeout` are ≥ `request_timeout_s` — Param2 v2 det-keys are ~30 MiB and streaming Batch PIR over Tor/Nym needs the headroom.

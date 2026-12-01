@@ -155,11 +155,14 @@ impl Cache {
             )
             .map_err(io)?;
         self.meta.remove(META_TIP_CHAIN_FACTS).map_err(io)?;
+        self.meta.remove(META_PRUNED_BELOW_HEIGHT).map_err(io)?;
+        self.meta.remove(META_REWINDING_TO).map_err(io)?;
         if let Ok(mut tip) = self.tip_tree.lock() {
             tip.height = None;
             tip.tree = Self::empty_tip_tree();
             tip.load_failed = false;
         }
+        self.db.flush().map_err(io)?;
         Ok(())
     }
 
@@ -192,9 +195,8 @@ impl Cache {
     }
 
     pub(super) fn verify_tip_readable(&self) -> Result<()> {
-        // zcash/lightwalletd applies a reorg inside one database transaction.
-        // Sled writes here span trees, so a crash mid-rewind leaves a marker
-        // and the next open finishes the same rewind.
+        // Sled writes span multiple trees, so a crash mid-rewind leaves a
+        // rewind marker and the next open finishes the same rewind cleanly.
         if let Some(target) = self.rewind_marker()? {
             warn!(
                 target: "lightwalletd::cache",
@@ -325,6 +327,9 @@ impl Cache {
                             target: "lightwalletd::cache",
                             "Pruned cache has legacy sentinel-less Merkle snapshots (schema {schema}); clear the derived cache directory and resync from darkfid"
                         );
+                        return Err(LightWalletError::CacheError(format!(
+                            "pruned cache has incompatible tip Merkle schema {schema}; clear the derived cache and resync from darkfid"
+                        )));
                     }
                 } else if merkle_height != Some(tip_height) {
                     warn!(

@@ -91,7 +91,7 @@ done < "$WORK/e2e_unifomr_matrix.log"
 
 echo -e "\n${CYAN}Mobile FFI UnifOMR unit parity${NC}"
 AND_FFI_OK=0
-if (cd "$AND_FFI" && cargo test --lib test_unifomr_multi_clue_second_matches -- --nocapture >"$WORK/e2e_android_unifomr.log" 2>&1); then
+if (cd "$AND_FFI/../.." && cargo test -p blackhawk-unifomr --lib test_unifomr_multi_clue_and_no_false_positives -- --nocapture >"$WORK/e2e_android_unifomr.log" 2>&1); then
   report PASS "android per-message multi-clue unit"
   AND_FFI_OK=1
 else
@@ -100,7 +100,7 @@ else
 fi
 
 if [ -f "$IOS_FFI/Cargo.toml" ]; then
-  if (cd "$IOS_FFI" && cargo test --lib test_unifomr_multi_clue_second_matches -- --nocapture >"$WORK/e2e_ios_unifomr.log" 2>&1); then
+  if (cd "$IOS_FFI" && cargo test --lib test_unifomr_multi_clue_and_no_false_positives -- --nocapture >"$WORK/e2e_ios_unifomr.log" 2>&1); then
     report PASS "ios per-message multi-clue unit"
   else
     report FAIL "ios any-match unit"
@@ -108,7 +108,7 @@ if [ -f "$IOS_FFI/Cargo.toml" ]; then
   fi
 elif [ -f "$IOS_BUILD_SCRIPT" ]; then
   if [ "$AND_FFI_OK" -eq 1 ] && bash -n "$IOS_BUILD_SCRIPT" && \
-     grep -q "blackhawk/crates/blackhawk" "$IOS_BUILD_SCRIPT"; then
+     grep -qE "build-ios\.sh|blackhawk/crates/blackhawk" "$IOS_BUILD_SCRIPT"; then
     report PASS "ios per-message multi-clue unit (unified shared crate)"
   else
     report FAIL "ios unified shared crate check"

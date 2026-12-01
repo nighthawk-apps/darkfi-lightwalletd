@@ -7,7 +7,7 @@
 # Trial leg: labelled separately. Receivers sync with E2E_FORCE_TRIAL=1.
 # Those sends omit the clue (--no-omr) and are counted on their own.
 #
-# ffi-a and ffi-b are headless darkfi-mobile-ffi wallets (localnet_tx).
+# ffi-a and ffi-b are headless Blackhawk wallets (localnet_tx).
 # The Android emulator and the Tauri desktop app are NOT exercised.
 #
 # Usage:
@@ -83,7 +83,7 @@ mkdir -p "$WORK"/{darkfid,drk,lwd,wallets}
 exec > >(tee -a "$LOG") 2>&1
 
 echo "=== mixed localnet $(iso_now) strict_count=$COUNT trial_count=$TRIAL_COUNT ==="
-echo "NOTE: ffi-a and ffi-b are headless darkfi-mobile-ffi wallets (localnet_tx)."
+echo "NOTE: ffi-a and ffi-b are headless Blackhawk wallets (localnet_tx)."
 echo "NOTE: the Android emulator and the Tauri desktop app are NOT exercised."
 
 bin_of() {
@@ -210,16 +210,16 @@ fi
 if [[ ! -x "$AND_TX" ]]; then
   echo "building headless ffi localnet_tx (not the emulator or the Tauri app)"
   (cd "$AND_FFI" && cargo build --release --bin localnet_tx --features localnet)
-  # Workspace target is rust/target, not inside the crate directory.
+  # Workspace target is blackhawk/target (two levels above crates/blackhawk).
   built=""
-  for p in "$AND_FFI/target/release/localnet_tx" "$AND_FFI/../target/release/localnet_tx"; do
+  for p in "${CARGO_TARGET_DIR:-}/release/localnet_tx" "$AND_FFI/target/release/localnet_tx" "$AND_FFI/../target/release/localnet_tx" "$AND_FFI/../../target/release/localnet_tx"; do
     if [[ -x "$p" ]]; then
       built="$p"
       break
     fi
   done
   if [[ -z "$built" ]]; then
-    built="$(find "$AND_FFI" "$AND_FFI/../target" -path '*/release/localnet_tx' -type f 2>/dev/null | head -n 1)"
+    built="$(find "$AND_FFI" "$AND_FFI/../../target" -path '*/release/localnet_tx' -type f 2>/dev/null | head -n 1)"
   fi
   if [[ -z "$built" || ! -x "$built" ]]; then
     echo "localnet_tx binary was not produced"
@@ -232,6 +232,7 @@ fi
 if ! listening 48345; then
   echo "starting darkfid"
   cp "$PIN/contrib/localnet/darkfid-single-node/darkfid.toml" "$WORK/darkfid.toml"
+  python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("database = \"darkfid\"", f"database = \"{sys.argv[2]}\""))' "$WORK/darkfid.toml" "$WORK/darkfid"
   "$DARKFID" -vv --config "$WORK/darkfid.toml" >"$WORK/darkfid.log" 2>&1 &
   darkfid_pid=$!
   started_darkfid=1
@@ -338,6 +339,7 @@ if ! "$MOON" -w e2e_moon address default >/dev/null 2>&1; then
     script -qefc "$MOON wallet create e2e_moon" /dev/null >/dev/null 2>&1
   fi
 fi
+"$MOON" -w e2e_moon config --experimental-unifomr true >/dev/null
 MOON_ADDR="$("$MOON" -w e2e_moon address default | awk '/Default address:/ {print $NF; exit}')"
 if [[ -z "$MOON_ADDR" ]]; then
   echo "moonshine address missing"
@@ -430,7 +432,7 @@ read_balance() {
       if [[ "$mode" == trial ]]; then
         "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null
       else
-        "$MOON" -w e2e_moon -s "$LWD_URL" sync >/dev/null
+        "$MOON" -w e2e_moon -s "$LWD_URL" sync --unifomr >/dev/null
       fi
       # Read the whole balance printout. Exiting awk early closes the
       # pipe and current Rust panics on that SIGPIPE.

@@ -224,8 +224,11 @@ impl LightWalletService {
         upload_budget_mib: usize,
         max_uploads_per_ip: usize,
     ) {
-        self.max_detection_key_bytes = max_detection_key_bytes.max(1);
-        self.max_detection_keys_total_bytes = max_detection_key_bytes.max(1);
+        let single_cap = max_detection_key_bytes.max(1);
+        self.max_detection_key_bytes = single_cap;
+        self.max_detection_keys_total_bytes = single_cap
+            .saturating_mul(2)
+            .max(MAX_DETECTION_KEYS_TOTAL_BYTES);
         self.max_send_peer_entries = max_send_peer_entries.max(1);
         self.upload_bytes = Arc::new(tokio::sync::Semaphore::new(upload_budget_permits(
             upload_budget_mib,
@@ -412,7 +415,13 @@ impl LightWalletService {
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     #[allow(clippy::result_large_err)]
     pub(super) fn check_pir_rate_limit(&self, peer: IpAddr) -> Result<(), Status> {
-        if self.pir_rate_limiter.check_n(peer, 1) {
+        self.check_pir_rate_limit_n(peer, 1)
+    }
+
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn check_pir_rate_limit_n(&self, peer: IpAddr, cost: u32) -> Result<(), Status> {
+        if self.pir_rate_limiter.check_n(peer, cost.max(1)) {
             Ok(())
         } else {
             self.metrics.record_rate_limited();
@@ -757,26 +766,31 @@ impl LightWalletService {
         end: u32,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<proto::OmrDigestResponse, Status> {
-        let detector = crate::unifomr::UnifOmrDetector::new(self.network_byte)
+        let expected_net = self.network_byte;
+        let detector = crate::unifomr::UnifOmrDetector::new(expected_net)
             .map_err(|e| Status::internal(e.to_string()))?;
-        let parsed: Vec<Arc<crate::unifomr::ParsedDetectionKey>> =
-            tokio::task::spawn_blocking({
-                let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
-                move || {
-                    fhe_pool.install(|| {
-                        let mut out = Vec::with_capacity(keys.len());
-                        for key in &keys {
-                            let (_net, p) =
-                                crate::unifomr::parse_detection_key(key, &detector.params)?;
-                            out.push(Arc::new(p));
+        let (parsed, permit) = tokio::task::spawn_blocking({
+            let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
+            move || {
+                let parsed = fhe_pool.install(|| {
+                    let mut out = Vec::with_capacity(keys.len());
+                    for key in &keys {
+                        let (net, p) = crate::unifomr::parse_detection_key(key, &detector.params)?;
+                        if net != expected_net {
+                            return Err(
+                                "detection key network does not match this server".to_string()
+                            );
                         }
-                        Ok::<_, String>(out)
-                    })
-                }
-            })
-            .await
-            .map_err(|e| Status::internal(format!("UnifOMR key parse join error: {e}")))?
-            .map_err(|e| Status::invalid_argument(format!("detection key: {e}")))?;
+                        out.push(Arc::new(p));
+                    }
+                    Ok::<_, String>(out)
+                })?;
+                Ok::<_, String>((parsed, permit))
+            }
+        })
+        .await
+        .map_err(|e| Status::internal(format!("UnifOMR key parse join error: {e}")))?
+        .map_err(|e| Status::invalid_argument(format!("detection key: {e}")))?;
         self.evaluate_parsed_keys(parsed, start, end, permit).await
     }
 
