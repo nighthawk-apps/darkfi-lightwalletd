@@ -552,16 +552,18 @@ impl DarkFiLightWallet for LightWalletService {
                     Ok(true) => PreBroadcastFollowup::Confirmed,
                     Ok(false) => PreBroadcastFollowup::NotConfirmed,
                     Err(e) if e.is_connection() => PreBroadcastFollowup::ConfirmConnectionError,
-                    Err(_) => PreBroadcastFollowup::NotConfirmed,
+                    Err(_) => PreBroadcastFollowup::ConfirmIndeterminate,
                 };
-                // Connection loss after `Ok(tx_hash)` keeps the clue. The node
-                // may already have the transaction; the 24h TTL reaps the rows.
+                // Only a positive "not in mempool and not on chain" drops the clue.
+                // A lost confirm keeps it. The 24h TTL reaps the rows.
                 if drop_pre_broadcast_rows(followup) {
                     if let Some(hash) = tx_hash_for_clue {
                         cleanup_pre_broadcast(&hash);
                     }
                 }
-                if followup == PreBroadcastFollowup::ConfirmConnectionError {
+                if followup == PreBroadcastFollowup::ConfirmConnectionError
+                    || followup == PreBroadcastFollowup::ConfirmIndeterminate
+                {
                     return Err(backend_unavailable());
                 }
                 if followup != PreBroadcastFollowup::Confirmed {
@@ -593,7 +595,7 @@ impl DarkFiLightWallet for LightWalletService {
 
                 // Remember mempool raw tx bytes so GetTransaction can also confirm mempool presence.
                 if let Some(hash) = hash {
-                    self.remember_mempool_tx(hash, tx_data.clone());
+                    self.remember_mempool_tx(hash, tx_data);
                 }
 
                 // S12: remember which peer submitted this tx so RegisterOmrClue

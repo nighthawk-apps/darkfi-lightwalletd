@@ -447,12 +447,15 @@ pub(super) enum PreBroadcastFollowup {
     /// Confirm lost the connection after `broadcast_tx` returned a hash.
     /// The transaction may already have propagated.
     ConfirmConnectionError,
+    /// Confirm failed for a reason other than a connection drop, and the node
+    /// did not say the transaction is absent. Keep the clue until the TTL.
+    ConfirmIndeterminate,
 }
 
 /// Whether clue hints and encrypted metadata stored before broadcast should be deleted.
 ///
-/// A connection error after a successful broadcast keeps the rows. The 24h TTL
-/// reaps them. Broadcast failure and a negative confirm still drop them.
+/// A lost or indeterminate confirm after a successful broadcast keeps the rows.
+/// The 24h TTL reaps them. Broadcast failure and a negative confirm still drop them.
 pub(super) fn drop_pre_broadcast_rows(followup: PreBroadcastFollowup) -> bool {
     matches!(
         followup,

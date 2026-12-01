@@ -382,19 +382,32 @@ impl LightWalletService {
         tx_hash_hex: &str,
     ) -> Result<bool, crate::error::LightWalletError> {
         let needle = tx_hash_hex.trim().to_ascii_lowercase();
+        let mut last_indeterminate_err: Option<crate::error::LightWalletError> = None;
         for attempt in 0..4 {
+            let mut attempt_err: Option<crate::error::LightWalletError> = None;
             match self.rpc_client.get_pending_tx_hashes().await {
                 Ok(pending) if pending.iter().any(|h| h == &needle) => return Ok(true),
                 Ok(_) => {}
                 Err(e) if e.is_connection() => return Err(e),
+                Err(e) => attempt_err = Some(e),
+            }
+            match self.rpc_client.get_tx(&needle).await {
+                Ok(_) => return Ok(true),
+                Err(e) if e.is_connection() => return Err(e),
+                Err(e @ crate::error::LightWalletError::SerializationError(_)) => {
+                    attempt_err.get_or_insert(e);
+                }
+                // `darkfid`'s `blockchain.get_tx` returns JSON-RPC InternalError (-32603)
+                // when a tx is not yet on chain, so RpcError here means absent from chain.
                 Err(_) => {}
             }
-            if self.rpc_client.get_tx(&needle).await.is_ok() {
-                return Ok(true);
-            }
+            last_indeterminate_err = attempt_err;
             if attempt < 3 {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
+        }
+        if let Some(e) = last_indeterminate_err {
+            return Err(e);
         }
         Ok(false)
     }

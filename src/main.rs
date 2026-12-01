@@ -520,6 +520,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         builder = builder.concurrency_limit_per_connection(max_streams.max(1));
         builder = builder
+            .http2_adaptive_window(Some(true))
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
             .tcp_keepalive(Some(std::time::Duration::from_secs(60)));

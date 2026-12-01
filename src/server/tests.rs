@@ -762,6 +762,47 @@ async fn spawn_mock_darkfid_broadcast_ok_then_refuse(hash_hex: String) -> String
     format!("http://{addr}")
 }
 
+/// Broadcast succeeds, then `tx.pending` returns an RPC error while `blockchain.get_tx` says not found.
+async fn spawn_mock_darkfid_broadcast_ok_then_pending_rpc_error(hash_hex: String) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hash_hex = hash_hex.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let id = line
+                    .parse::<tinyjson::JsonValue>()
+                    .ok()
+                    .and_then(|v| v.get::<HashMap<String, tinyjson::JsonValue>>().cloned())
+                    .and_then(|m| m.get("id").and_then(|i| i.get::<f64>().copied()))
+                    .unwrap_or(1.0) as i64;
+                let resp = if line.contains("\"tx.broadcast\"") {
+                    format!(r#"{{"jsonrpc":"2.0","result":"{hash_hex}","id":{id}}}"#) + "\n"
+                } else if line.contains("\"tx.pending\"") {
+                    format!(
+                        r#"{{"jsonrpc":"2.0","error":{{"code":-32603,"message":"mempool busy"}},"id":{id}}}"#
+                    ) + "\n"
+                } else if line.contains("\"blockchain.get_tx\"") {
+                    format!(
+                        r#"{{"jsonrpc":"2.0","error":{{"code":-32603,"message":"not found"}},"id":{id}}}"#
+                    ) + "\n"
+                } else {
+                    format!(r#"{{"jsonrpc":"2.0","result":null,"id":{id}}}"#) + "\n"
+                };
+                let _ = w.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
 #[tokio::test]
 async fn send_transaction_confirms_mempool_and_get_transaction_serves_it() {
     use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
@@ -1039,6 +1080,9 @@ fn confirm_connection_error_keeps_pre_broadcast_rows() {
     assert!(!drop_pre_broadcast_rows(
         PreBroadcastFollowup::ConfirmConnectionError
     ));
+    assert!(!drop_pre_broadcast_rows(
+        PreBroadcastFollowup::ConfirmIndeterminate
+    ));
     assert!(!drop_pre_broadcast_rows(PreBroadcastFollowup::Confirmed));
     assert!(drop_pre_broadcast_rows(PreBroadcastFollowup::NotConfirmed));
     assert!(drop_pre_broadcast_rows(
@@ -1090,6 +1134,55 @@ async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_connection_err
     assert!(
         cache.has_omr_metadata_enc(&tx_hash).unwrap(),
         "confirm connection error must keep pre-broadcast metadata until the TTL"
+    );
+}
+
+#[tokio::test]
+async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_rpc_error() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let tx = darkfi::tx::Transaction {
+        calls: vec![],
+        proofs: vec![],
+        signatures: vec![],
+    };
+    let tx_hash = *tx.hash().inner();
+    let raw_tx = darkfi_serial::serialize(&tx);
+    let url_str =
+        spawn_mock_darkfid_broadcast_ok_then_pending_rpc_error(hex::encode(tx_hash)).await;
+    let (_tx, rx) = tokio::sync::watch::channel(0u32);
+    let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
+        url::Url::parse(&url_str).unwrap(),
+    ));
+    let svc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        rpc,
+        "test".into(),
+        0x01,
+        10_000,
+        10_000,
+        DEFAULT_MAX_TX_BYTES,
+        rx,
+        Vec::new(),
+    );
+
+    let err = DarkFiLightWallet::send_transaction(
+        &svc,
+        Request::new(proto::RawTransaction {
+            data: raw_tx,
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: b"memo-for-indeterminate-confirm".to_vec(),
+            extra_omr_clues: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert!(
+        cache.has_omr_metadata_enc(&tx_hash).unwrap(),
+        "indeterminate confirm RPC error must keep pre-broadcast metadata until the TTL"
     );
 }
 

@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "darkfi-lightwalletd"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "async-stream",
  "async-trait",
