@@ -23,10 +23,10 @@ AND_FFI="$(cd "$LWD_DIR/../blackhawk/crates/blackhawk" && pwd)"
 LWD_URL="${LWD_URL:-http://127.0.0.1:9067}"
 NETWORK="${NETWORK:-testnet}"
 
-# ngrok and the Studio hostname are refused. Loopback is the only URL whose
+# Public Studio hostname is refused. Loopback is the only URL whose
 # listen socket is probed. Any other URL is used as given and is not probed.
-if [[ "$LWD_URL" == *ngrok* || "$LWD_URL" == *epidermis* ]]; then
-  echo "refusing ngrok LWD_URL=$LWD_URL — pass http://127.0.0.1:9067 or another non-ngrok URL"
+if [[ "$LWD_URL" == *testnet.lightwalletd.com* || "$LWD_URL" == *ngrok* ]]; then
+  echo "refusing public LWD_URL=$LWD_URL — pass http://127.0.0.1:9067"
   exit 1
 fi
 

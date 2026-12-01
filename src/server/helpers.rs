@@ -803,7 +803,7 @@ pub(super) fn parse_forwarded_hop(hop: &str) -> Option<IpAddr> {
 /// is a trusted proxy.
 ///
 /// Walks headers and comma-separated hops **right-to-left** and skips entries
-/// that match `trusted` (the proxies themselves). Both nginx and ngrok append
+/// that match `trusted` (the proxies themselves). nginx, cloudflared, and similar proxies append
 /// the immediate client IP at the right end (or as a later HTTP/2 header), so
 /// leftmost hops are client-controlled and must never be trusted. If an
 /// unparseable non-empty hop is encountered before an untrusted IP, stops and

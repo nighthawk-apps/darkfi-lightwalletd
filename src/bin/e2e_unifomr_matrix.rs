@@ -41,7 +41,7 @@ async fn connect(url: &str) -> Result<Client, String> {
         .timeout(std::time::Duration::from_secs(1800))
         .tcp_nodelay(true);
     // tonic does not auto-enable TLS from an https:// URL on Endpoint::connect;
-    // install system roots for remote Studio/ngrok (and any public LWD).
+    // install system roots for remote public LWD.
     if url.starts_with("https://") {
         let host = url
             .trim_start_matches("https://")

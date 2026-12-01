@@ -5,7 +5,7 @@
 #   ./scripts/e2e_tx_matrix.sh
 #   E2E_TX_HASHES="hash1 hash2" ./scripts/e2e_tx_matrix.sh
 #
-# Does not start/stop darkfid or lightwalletd. Refuses Studio/ngrok endpoints.
+# Does not start/stop darkfid or lightwalletd. Refuses public Studio endpoints.
 set -euo pipefail
 
 LWD_URL="${LWD_URL:-http://127.0.0.1:9067}"
@@ -13,7 +13,7 @@ DARKFID_RPC="${DARKFID_RPC:-127.0.0.1:18345}"
 EXPLORER="${EXPLORER:-https://explorer.testnet.dark.fi}"
 PROTO="${PROTO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/proto/lightwallet.proto}"
 
-if [[ "$LWD_URL" == *ngrok* || "$LWD_URL" == *epidermis* || "$LWD_URL" != *127.0.0.1* && "$LWD_URL" != *localhost* ]]; then
+if [[ "$LWD_URL" == *testnet.lightwalletd.com* || "$LWD_URL" == *ngrok* || "$LWD_URL" != *127.0.0.1* && "$LWD_URL" != *localhost* ]]; then
   echo "refusing remote/Studio LWD_URL=$LWD_URL — use http://127.0.0.1:9067"
   exit 1
 fi

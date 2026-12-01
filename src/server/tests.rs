@@ -1426,7 +1426,7 @@ fn per_ip_rate_limiting_isolates_clients_behind_trusted_loopback_proxy() {
         "client A must not bypass rate limit by spoofing leftmost XFF"
     );
 
-    // Client B behind the same ngrok loopback proxy gets its own fresh bucket.
+    // Client B behind the same tunnel loopback proxy gets its own fresh bucket.
     let mut meta_b = MetadataMap::new();
     meta_b.insert("x-forwarded-for", "203.0.113.20".parse().unwrap());
     let ip_b = resolve_peer_ip(loopback, &meta_b, &trusted);

@@ -1,6 +1,6 @@
 # darkfi-lightwalletd Operations Runbook
 
-Operational guide for running and maintaining the Nighthawk DarkFi testnet lightwallet infrastructure (Mac Studio `launchd` stack behind `ngrok`).
+Operational guide for the Nighthawk DarkFi testnet lightwallet stack on Mac Studio (loopback gRPC behind **Cloudflare Tunnel** to `testnet.lightwalletd.com`).
 
 ---
 
@@ -11,8 +11,9 @@ All four services run as user LaunchAgents under `~/Library/LaunchAgents/` (user
 | LaunchAgent Label | Purpose | Endpoint / Binding | Logs |
 |---|---|---|---|
 | `org.darkfi.darkfid` | DarkFi testnet full node (Tor P2P, RandomX validation, JSON-RPC, Stratum) | JSON-RPC `127.0.0.1:18345`<br>Stratum `127.0.0.1:18347` | `~/Library/Logs/darkfi/darkfid.*` |
-| `org.darkfi.lightwalletd` | Compact-block & OMR gRPC server (`~/bin/darkfi-lightwalletd`) | gRPC `127.0.0.1:9067` (cleartext loopback behind ngrok) | `~/Library/Logs/darkfi/lightwalletd.out.log`<br>`~/Library/Logs/darkfi/lightwalletd.err.log` |
-| `com.ngrok.lightwalletd` | Public HTTPS / HTTP/2 reverse tunnel to loopback gRPC | `https://epidermis-sandbox-marshland.ngrok-free.dev:443` → `127.0.0.1:9067` | `~/Library/Logs/darkfi/ngrok.*` |
+| `org.darkfi.lightwalletd` | Compact-block & OMR gRPC server | gRPC `127.0.0.1:9067` (h2c loopback) | `~/Library/Logs/darkfi/lightwalletd.*` |
+| `com.caddy.lightwalletd` | h2 TLS origin for cloudflared | `127.0.0.1:8443` → `9067` | `~/Library/Logs/darkfi/caddy.*` |
+| `com.cloudflare.lightwalletd` | Public HTTPS tunnel | `https://testnet.lightwalletd.com:443` → Caddy | `~/Library/Logs/darkfi/cloudflared.*` |
 | `org.darkfi.xmrig` | Testnet CPU miner connected to local Stratum | `127.0.0.1:18347` | `~/Library/Logs/darkfi/xmrig.*` |
 
 ### Service Supervision Commands
@@ -20,8 +21,7 @@ All four services run as user LaunchAgents under `~/Library/LaunchAgents/` (user
 Always manage `darkfid` and `lightwalletd` exclusively via `launchctl` — **never** run a second manual `darkfid` process alongside `org.darkfi.darkfid` (doing so causes `FjallError: Locked` restart loops).
 
 ```bash
-# Check status and PIDs of all DarkFi / ngrok agents
-launchctl list | grep -E 'darkfi|ngrok'
+launchctl list | grep -E 'darkfi|cloudflare|caddy'
 
 # Restart lightwalletd cleanly after a binary or config update
 launchctl kickstart -k "gui/$(id -u)/org.darkfi.lightwalletd"
@@ -49,9 +49,9 @@ RUSTUP_TOOLCHAIN=stable cargo build --release
 
 ---
 
-## 2. `trusted_proxies` & Rate Limits Behind `ngrok`
+## 2. `trusted_proxies` & rate limits behind the tunnel
 
-Because `ngrok` terminates TLS/HTTP2 and forwards gRPC connections over loopback (`127.0.0.1` / `::1`), `~/.config/darkfi/lightwalletd.toml` **must** list loopback in `trusted_proxies`:
+Because cloudflared/Caddy terminate TLS and forward gRPC over loopback, `~/.config/darkfi/lightwalletd.toml` **must** list loopback in `trusted_proxies`:
 
 ```toml
 grpc_listen = "127.0.0.1:9067"
@@ -66,9 +66,9 @@ max_streams_per_conn = 256
 
 ### How Peer Accounting Works
 - When the TCP source IP matches `trusted_proxies` (including IPv4-mapped IPv6 `::ffff:127.0.0.1`), `darkfi-lightwalletd` walks **all** `x-forwarded-for` HTTP/2 metadata headers and comma-separated hops **right-to-left**, skipping trusted proxy entries and selecting the **rightmost untrusted IP**.
-- Client-spoofed leftmost hops or prepended HTTP/2 `x-forwarded-for` headers are ignored, preventing attackers from bypassing per-IP rate limits behind `ngrok`.
+- Client-spoofed leftmost hops or prepended HTTP/2 `x-forwarded-for` headers are ignored, preventing attackers from bypassing per-IP rate limits behind the tunnel.
 - Direct connections from untrusted peers ignore `x-forwarded-for` completely and use the TCP peer address.
-- Without `trusted_proxies = ["127.0.0.1", "::1"]`, every external tester behind `ngrok` would share one `127.0.0.1` bucket and lock each other out during initial sync.
+- Without `trusted_proxies = ["127.0.0.1", "::1"]`, every external tester behind the tunnel would share one `127.0.0.1` bucket and lock each other out during initial sync.
 
 ### Observability (`lightwalletd::metrics`)
 Every 60 seconds, `darkfi-lightwalletd` emits a lock-free `INFO` summary line:
@@ -119,17 +119,17 @@ Safe cleanup targets when reclaiming space:
 
 Nighthawk clients enforce **fail-closed leaf DER SHA-256 certificate pinning** on remote `https://` endpoints (see [`TLS_PINNING.md`](TLS_PINNING.md)).
 
-- **Current live testnet endpoint:** `https://epidermis-sandbox-marshland.ngrok-free.dev:443`
-- **Current leaf pin:** `d8163009e3bb0bac39adbbfeb227827a91a590b96ec33f72576278c492be628e` (valid through **2027-02-22**; Let's Encrypt rotates `*.ngrok-free.dev` roughly every 60–90 days).
+- **Current live testnet endpoint:** `https://testnet.lightwalletd.com:443`
+- **Current leaf pin:** `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2` (Cloudflare Universal SSL edge cert; re-check after CF cert rotation).
 
 ### Step 1: Compute the Live Leaf DER SHA-256 Pin & Expiry
 
 ```bash
 # Using the helper script:
-./scripts/print_tls_pin.sh --host epidermis-sandbox-marshland.ngrok-free.dev:443
+./scripts/print_tls_pin.sh --host testnet.lightwalletd.com:443
 
 # Or directly with openssl (prints validity window + 64-hex lowercase DER SHA-256 pin):
-HOST="epidermis-sandbox-marshland.ngrok-free.dev"
+HOST="testnet.lightwalletd.com"
 openssl s_client -servername "$HOST" -connect "$HOST:443" </dev/null 2>/dev/null \
   | openssl x509 -noout -subject -issuer -dates
 
@@ -151,11 +151,11 @@ Clients that support dual-pin rotation accept both a **primary** pin and a **pre
      - `moonshine` (default testnet pin constant)
      - `docs/VERSION_LOCKSTEP.md` and Mac Studio `~/.local/share/darkfi/studio-lwd-endpoint.env`
    - Deploy the new certificate on the server and restart `lightwalletd` / TLS terminator.
-2. **After unexpected upstream rotation (e.g., Let's Encrypt `*.ngrok-free.dev` auto-renewal):**
+2. **After unexpected edge certificate rotation:**
    - Compute `NEW_PIN` with Step 1 immediately.
    - Move the expired pin to `previous` (or retire it once expired) and set `primary = NEW_PIN` in all four clients, `VERSION_LOCKSTEP.md`, and `studio-lwd-endpoint.env`.
 3. **Verify Fail-Closed Behavior:**
    - Confirm a client configured with `NEW_PIN` succeeds (`moonshine status` / `GetLightInfo`).
    - Confirm a client configured with a deliberately wrong 64-hex pin fails closed (non-zero exit, connection refused before gRPC RPCs execute).
 
-> **Long-term hardening:** Before the `2027-02-22` certificate expiry, consider migrating off `*.ngrok-free.dev` wildcard leaf pinning to a dedicated Nighthawk-controlled domain behind nginx/HAProxy with pinned SPKI or controlled ACME renewal windows.
+Enable **gRPC** for `lightwalletd.com` in the Cloudflare dashboard (**Network → gRPC**).

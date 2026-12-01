@@ -48,7 +48,7 @@ darkfi-sdk = { path = "../darkfi-nighthawk-testnet/src/sdk" }
 darkfi-serial = { path = "../darkfi-nighthawk-testnet/src/serial", features = ["async"] }
 
 # gRPC (tls feature for optional ServerTlsConfig)
-# tls-roots: system CA trust for remote HTTPS LWD (Studio ngrok / public TLS).
+# tls-roots: system CA trust for remote HTTPS LWD (public TLS endpoints).
 tonic = { version = "0.12", features = ["tls", "tls-roots"] }
 prost = "0.13"
 
