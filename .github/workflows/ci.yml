@@ -51,17 +51,17 @@ jobs:
         working-directory: darkfi-lightwalletd
         run: cargo clippy --all-targets --no-deps -- -D warnings
 
-      - name: Clippy (fhe-omr feature)
+      - name: Clippy (unifomr feature)
         working-directory: darkfi-lightwalletd
-        run: cargo clippy --all-targets --no-deps --features fhe-omr -- -D warnings
+        run: cargo clippy --all-targets --no-deps --features unifomr -- -D warnings
 
       - name: Test (default features)
         working-directory: darkfi-lightwalletd
         run: cargo test
 
-      - name: Test (fhe-omr feature)
+      - name: Test (unifomr feature)
         working-directory: darkfi-lightwalletd
-        run: cargo test --release --features fhe-omr
+        run: cargo test --release --features unifomr
 
       - name: Dependency advisory check (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2

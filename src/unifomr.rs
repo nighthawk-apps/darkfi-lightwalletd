@@ -7,7 +7,7 @@
  * `NoteForDetection` helpers layered on top.
  */
 
-#![cfg(feature = "fhe-omr")]
+#![cfg(feature = "unifomr")]
 
 pub use blackhawk_unifomr::*;
 

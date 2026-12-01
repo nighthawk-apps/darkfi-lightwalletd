@@ -43,7 +43,7 @@ max_detection_key_bytes = 41943040
 upload_budget_mib = 512
 max_uploads_per_ip = 2
 
-# UnifOMR (--features fhe-omr) worker & detection-key pool sizing.
+# UnifOMR (--features unifomr) worker & detection-key pool sizing.
 # Scale with CPU cores and RAM when serving experimental UnifOMR clients
 # (see README "Infrastructure sizing").
 fhe_workers = 2

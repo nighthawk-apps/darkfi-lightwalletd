@@ -64,21 +64,21 @@ pub(super) const MAX_DETECTION_KEYS_TOTAL_BYTES: usize = 80 * 1024 * 1024;
 pub(super) const DEFAULT_FHE_PERMITS: usize = 2;
 /// Max wait for the next DetectionKeyChunk. The FHE permit is not held
 /// during this read; a slow client must not occupy a worker slot.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) const DETECTION_KEY_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Whole detection-key upload default deadline, including every chunk.
 /// Overridden by `Config.upload_deadline_s` (300s default for ~120 MiB over Tor).
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
 /// Wait for an FHE worker before returning UNAVAILABLE.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) const FHE_PERMIT_WAIT: Duration = Duration::from_secs(10);
 /// Default in-flight detection-key upload budget.
 pub(super) const DEFAULT_UPLOAD_BUDGET_MIB: usize = 512;
 /// Default concurrent detection-key uploads from one IP.
 pub(super) const DEFAULT_MAX_UPLOADS_PER_IP: usize = 2;
 /// One IP must not hold both FHE permits via FetchPirBatch.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) const MAX_PIR_INFLIGHT_PER_IP: usize = 1;
 /// A client that stops reading ends the stream instead of pinning the task.
 pub(super) const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -88,13 +88,13 @@ pub(super) const BLOCK_RANGE_WAIT: Duration = Duration::from_secs(10);
 /// Process-wide cap on concurrent `SubscribeBlocks` streams.
 pub(super) const MAX_SUBSCRIBE_STREAMS: usize = 512;
 /// Max SealPIR stripe query ciphertexts (window ≤ stripes × BFV degree).
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub(super) const MAX_PIR_STRIPES: usize = 8;
 /// Max bytes per SealPIR query ciphertext (rejects multi-MB garbage; v2 symmetric query is ~61 KiB).
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub(super) const MAX_PIR_QUERY_CT_BYTES: usize = 256 * 1024;
 /// Max protobuf-encoded compact-block bytes materialized for one PIR window.
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub(super) const MAX_PIR_WINDOW_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 /// FetchPirBatch rate cap (streaming handles normal fetches in 2 RPCs; fallback unary stays allowed).
 pub(super) const PIR_RATE_LIMIT_PER_MIN: u32 = 4096;
@@ -178,14 +178,14 @@ impl ServiceMetrics {
         self.rate_limited.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub fn record_omr_digest(&self, elapsed_ms: u64) {
         self.omr_digest_requests.fetch_add(1, Ordering::Relaxed);
         self.omr_digest_ms_total
             .fetch_add(elapsed_ms, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub fn record_pir(&self, limbs: usize, elapsed_ms: u64) {
         self.pir_requests.fetch_add(1, Ordering::Relaxed);
         self.pir_limbs_total
@@ -274,7 +274,7 @@ pub(super) fn resolve_block_range(
 /// Stops at the tip and strictly before the first height missing from the
 /// cache, so clients advancing to `max(slot_heights)` never skip a hole.
 /// `None` means no height is evaluable (hole or tip below `start`).
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 #[allow(clippy::result_large_err)]
 pub(super) fn digest_evaluable_end(
     cache: &Cache,
@@ -303,7 +303,7 @@ pub(super) fn digest_evaluable_end(
 ///
 /// Default builds cannot run BFV keygen. A 32-byte hash would still tell a
 /// network observer that the address is unregistered.
-#[cfg_attr(feature = "fhe-omr", allow(dead_code))]
+#[cfg_attr(feature = "unifomr", allow(dead_code))]
 pub(super) fn padded_decoy_clue_public_key(
     payment_pubkey: &[u8; 32],
     pepper: &[u8; 32],
@@ -865,26 +865,26 @@ pub(super) fn resolve_peer_ip(
 ///
 /// Shared across concurrent detection-key evaluations via `Arc` so repeat digests
 /// skip sled reads, clue deserialization, BLAKE3 checksums, and BFV plaintext NTTs.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) struct FlattenedClueWindow {
     pub(super) prepared: Arc<crate::unifomr::PreparedClueWindow>,
     pub(super) slot_heights_wire: Vec<u8>,
     pub(super) truncated: bool,
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) struct ClueWindowEntry {
     pub(super) end_hash: [u8; 32],
     pub(super) window: Arc<FlattenedClueWindow>,
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) struct ClueWindowCache {
     pub(super) map: HashMap<(u32, u32), ClueWindowEntry>,
     pub(super) order: std::collections::VecDeque<(u32, u32)>,
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 impl ClueWindowCache {
     const CAP: usize = 8;
 
@@ -942,19 +942,19 @@ impl ClueWindowCache {
 ///
 /// Limb RPCs share this buffer. The end-block hash drops the entry after a
 /// reorg. Digest ciphertexts are not stored.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) struct PirWindowEntry {
     pub(super) end_hash: [u8; 32],
     pub(super) payloads: Arc<Vec<Vec<u8>>>,
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) struct PirWindowCache {
     pub(super) map: HashMap<(u32, u32), PirWindowEntry>,
     pub(super) order: std::collections::VecDeque<(u32, u32)>,
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 impl PirWindowCache {
     const CAP: usize = 4;
 
@@ -1010,7 +1010,7 @@ impl PirWindowCache {
 
 /// End-block hash for a PIR window, or the tip hash when `end` is the tip
 /// and the height index has no row yet.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) fn pir_window_end_hash(cache: &Cache, end: u32) -> [u8; 32] {
     if let Ok(Some(hash)) = cache.get_block_hash(end) {
         return hash;
@@ -1027,7 +1027,7 @@ pub(super) fn pir_window_end_hash(cache: &Cache, end: u32) -> [u8; 32] {
 /// `MAX_PIR_PAYLOAD_BYTES`, so limb 0 would be the overflow sentinel and
 /// the note could not be reassembled. Coin, encrypted note, metadata, and
 /// nullifiers stay on the wire.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) fn encode_compact_block_for_pir(block: &CompactBlock) -> Vec<u8> {
     use prost::Message;
     let mut proto_block = block.to_proto();
@@ -1040,7 +1040,7 @@ pub(super) fn encode_compact_block_for_pir(block: &CompactBlock) -> Vec<u8> {
 }
 
 /// Sled → bincode → clue-stripped prost for `[start, end]`, one payload per height.
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 #[allow(clippy::result_large_err)]
 pub(super) fn load_pir_window_payloads(
     cache: &Cache,
@@ -1092,7 +1092,7 @@ pub(super) enum TipFactValue {
     Difficulty(String),
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) struct UploadReservation {
     pub(super) _bytes: tokio::sync::OwnedSemaphorePermit,
     pub(super) _slot: SlotGuard,
@@ -1102,7 +1102,7 @@ pub(super) fn upload_budget_permits(mib: usize) -> usize {
     mib.saturating_mul(1024 * 1024).max(1)
 }
 
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub(super) struct SlotGuard {
     pub(super) peer: IpAddr,
     pub(super) slots: Arc<Mutex<HashMap<IpAddr, usize>>>,

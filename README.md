@@ -1,8 +1,8 @@
 # darkfi-lightwalletd
 
-Privacy-preserving light wallet server for the DarkFi network. The default binary serves compact blocks for trial decryption. Experimental UnifOMR is a separate build (`--features fhe-omr`).
+Privacy-preserving light wallet server for the DarkFi network. The default binary serves compact blocks for trial decryption. Experimental UnifOMR is a separate build (`--features unifomr`).
 
-**0.3.16.** Proto `2.2.0`: default compact-block quick scanning supports `omit_omr_clues` (`BlockRange`) to strip unused clue overhead on `GetCompactOutputBodies`; opt-in `--features fhe-omr` upgrades to **UnifOMR v2** (`unifomr-v2`: `~30.03 MiB` seeded raw-NTT det-keys, `40 KiB` digests, `2,573 B` clues, amortized `PreparedClueWindow` cache, parsed key pool) + 2-RPC streaming Batch PIR (`FetchPirBatchStream`). Aligns with Nighthawk Android/iOS 3.2.02, Desktop 3.2.2, Moonshine 3.2.2, and `blackhawk` 0.4.0. DarkFi pin is `b87318e80`.
+**0.3.16.** Proto `2.2.0`: default compact-block quick scanning supports `omit_omr_clues` (`BlockRange`) to strip unused clue overhead on `GetCompactOutputBodies`; opt-in `--features unifomr` upgrades to **UnifOMR v2** (`unifomr-v2`: `~30.03 MiB` seeded raw-NTT det-keys, `40 KiB` digests, `2,573 B` clues, amortized `PreparedClueWindow` cache, parsed key pool) + 2-RPC streaming Batch PIR (`FetchPirBatchStream`). Aligns with Nighthawk Android/iOS 3.2.02, Desktop 3.2.2, Moonshine 3.2.2, and `blackhawk` 0.4.0. DarkFi pin is `b87318e80`.
 
 ## Contents
 
@@ -34,9 +34,9 @@ The server:
 2. Strips ZK proofs, signatures, and PoW data into compact blocks
 3. Caches compact blocks in a local sled database
 4. Serves them to wallets over gRPC
-5. Serves those compact records for wallet trial decryption. Experimental UnifOMR detection runs only when the binary is built with `fhe-omr`.
+5. Serves those compact records for wallet trial decryption. Experimental UnifOMR detection runs only when the binary is built with `unifomr`.
 
-**Production clients use the default binary** (no `fhe-omr`). See [`docs/OPERATIONS.md`](docs/OPERATIONS.md), [`docs/verification-checklist.md`](docs/verification-checklist.md), and [`docs/connectivity-triage.md`](docs/connectivity-triage.md). UnifOMR limits stay in [`docs/unifomr_mvp_limits.md`](docs/unifomr_mvp_limits.md).
+**Production clients use the default binary** (no `unifomr`). See [`docs/OPERATIONS.md`](docs/OPERATIONS.md), [`docs/verification-checklist.md`](docs/verification-checklist.md), and [`docs/connectivity-triage.md`](docs/connectivity-triage.md). UnifOMR limits stay in [`docs/unifomr_mvp_limits.md`](docs/unifomr_mvp_limits.md).
 
 ---
 
@@ -86,7 +86,7 @@ Independent clone (pulls `darkfi-nighthawk-testnet` next to this repo, then buil
 
 ```bash
 DARKFI_DIR=/path/to/darkfi-nighthawk-testnet DARKFI_GIT_REF=<commit> ./scripts/fetch-darkfi.sh
-./scripts/build.sh --features fhe-omr      # experimental UnifOMR / FHE
+./scripts/build.sh --features unifomr      # experimental UnifOMR / FHE
 ```
 
 If `../darkfi-nighthawk-testnet` already exists (symlink to Android `third_party/darkfi` is OK):
@@ -183,7 +183,7 @@ Defined in `proto/lightwallet.proto`.
 | `GetUnifOmrDigest` | UnifOMR v2 Round 1 (`unifomr-v2`, scheme `0x05`) |
 | `FetchPirBatch` / `FetchPirBatchStream` | UnifOMR Round 2 unary & streaming Batch PIR (2-RPC retrieval) |
 | `RegisterCluePublicKey` / `GetCluePublicKey` | UnifOMR send-path registry (`2,596 B` seed-compressed keys) |
-| `GetOmrCapabilities` | Disabled in the default build. `"unifomr-v2"` only with `--features fhe-omr` |
+| `GetOmrCapabilities` | Disabled in the default build. `"unifomr-v2"` only with `--features unifomr` |
 | `GetNullifiers` / `GetNoteCommitments` | Spend / commitment sync |
 
 `GetUnifOmrDigest` and `RegisterDetectionKey` stream `DetectionKeyChunk` messages:
@@ -252,7 +252,7 @@ Defined in `proto/lightwallet.proto`.
 
 ### UnifOMR (scheme 0x05)
 
-- Experimental. Build with `--features fhe-omr`. The default binary does not serve it.
+- Experimental. Build with `--features unifomr`. The default binary does not serve it.
 - Cross-client crypto parity: Param2 RLWE `n=1024`, discrete Gaussian σ=0.5 (`CLUE_ERROR_BOUND=84`, `R_PRIME=149`, ℓ=2, digest mod-switch), length-prefixed SealPIR limbs
 - Flow: RegisterCluePublicKey → GetClue → SendTransaction(omr_clue) → GetUnifOmrDigest → FetchPirBatch
 - Empty OMR → clients may supplemental trial-decrypt (decoy directory ≠ failure)
@@ -286,7 +286,7 @@ Defined in `proto/lightwallet.proto`.
 ## Infrastructure sizing
 
 Two different loads. **Trial decryption** (default binary) is cheap per client and supports `omit_omr_clues` so clients never download unused OMR clues.
-**UnifOMR v2** (`--features fhe-omr`) cuts detection keys to **~30.03 MiB** on the wire (64 MiB parsed NTT RAM in the pool), **40 KiB** per 4,096-clue digest chunk, and **41.8 ms** per prepared chunk evaluation.
+**UnifOMR v2** (`--features unifomr`) cuts detection keys to **~30.03 MiB** on the wire (64 MiB parsed NTT RAM in the pool), **40 KiB** per 4,096-clue digest chunk, and **41.8 ms** per prepared chunk evaluation.
 
 Configurable caps (see `lightwalletd.toml.example`):
 
@@ -317,7 +317,7 @@ Configurable caps (see `lightwalletd.toml.example`):
 | NIC | **100–200 Mbps** | **500 Mbps–1 Gbps** |
 | Config | defaults fine | set `max_connections ≥ 1024` (or LB in front); keep block-range permits ≥ concurrent catch-up clients |
 
-### UnifOMR-enabled (`--features fhe-omr`) — minimum host specs
+### UnifOMR-enabled (`--features unifomr`) — minimum host specs
 
 UnifOMR stays **opt-in** on clients. Size for detection-key RAM and FHE CPU, not only TCP fan-out.
 
@@ -338,7 +338,7 @@ Hard limits until the crypto path shrinks keys:
 
 Lab / self-host starting point (≤100 wallets, few digests at once): 8-core ARM or x86, 32 GB RAM, 200 GB NVMe, 1 Gbps, `request_timeout_s ≥ 1800`, `fhe_workers=4`, reverse-proxy body ≥ 160 MB (`docs/deploy-hardening.md`).
 
-Measured UnifOMR v2 timings on Void Linux x86_64 (`cargo test --release --features fhe-omr --lib measure_hosting_timings -- --ignored --nocapture`, 2026-11-28):
+Measured UnifOMR v2 timings on Void Linux x86_64 (`cargo test --release --features unifomr --lib measure_hosting_timings -- --ignored --nocapture`, 2026-11-28):
 
 | Op | UnifOMR v1 (baseline) | UnifOMR v2 |
 |----|----------------------|------------|

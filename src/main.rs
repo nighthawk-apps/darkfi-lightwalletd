@@ -338,12 +338,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     info!(
         target: "lightwalletd",
         "UnifOMR v2 enabled (GetUnifOmrDigest + FetchPirBatch + FetchPirBatchStream)"
     );
-    #[cfg(not(feature = "fhe-omr"))]
+    #[cfg(not(feature = "unifomr"))]
     info!(
         target: "lightwalletd",
         "Trial decrypt is the default path (GetCompactOutputBodies, GetNullifiers, GetCompactDaoCalls). UnifOMR is not in this build."
@@ -527,12 +527,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             builder = builder.timeout(std::time::Duration::from_secs(request_timeout_s));
         }
 
-        let max_decode = if cfg!(feature = "fhe-omr") {
+        let max_decode = if cfg!(feature = "unifomr") {
             8 * 1024 * 1024
         } else {
             max_tx_bytes.saturating_add(512 * 1024).max(4 * 1024 * 1024)
         };
-        let max_encode = if cfg!(feature = "fhe-omr") {
+        let max_encode = if cfg!(feature = "unifomr") {
             32 * 1024 * 1024
         } else {
             16 * 1024 * 1024

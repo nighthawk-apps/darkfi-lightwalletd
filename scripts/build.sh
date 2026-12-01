@@ -4,7 +4,7 @@
 #
 # Usage:
 #   ./scripts/build.sh
-#   ./scripts/build.sh --features fhe-omr
+#   ./scripts/build.sh --features unifomr
 #   DARKFI_DIR=/path/to/darkfi-nighthawk-testnet ./scripts/build.sh
 #
 set -euo pipefail

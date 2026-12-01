@@ -34,42 +34,42 @@ pub struct LightWalletService {
     /// Concurrent `SubscribeBlocks` streams across every connection.
     pub(super) subscribe_permits: Arc<tokio::sync::Semaphore>,
     /// Limits concurrent FHE digest/registration `spawn_blocking` workers.
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) fhe_permits: Arc<tokio::sync::Semaphore>,
     /// Separate permit pool for millisecond `FetchPirBatch` limbs so multi-second
     /// digests do not starve Round-2 PIR fetches.
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) pir_permits: Arc<tokio::sync::Semaphore>,
     /// Whole detection-key upload deadline (configurable for Tor/Nym links).
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) upload_deadline: Duration,
     /// TCP peers from which `X-Forwarded-For` is trusted (empty = ignore the header).
     pub(super) trusted_proxies: Vec<String>,
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) max_detection_key_bytes: usize,
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) max_detection_keys_total_bytes: usize,
     pub(super) max_send_peer_entries: usize,
     /// In-memory detection keys. Not persisted. Handles are never logged.
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) detection_pool: Arc<Mutex<DetectionKeyPool>>,
     /// Wakes tests observing SubscribeBlocks enqueue attempts.
     pub(super) tip_notice: Arc<tokio::sync::Notify>,
     /// Flattened clue/note lists keyed by evaluated `(start, end)`. Not digests.
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     pub(super) clue_windows: Arc<Mutex<ClueWindowCache>>,
     /// Clue-stripped PIR payloads keyed by `(start, end)` plus end-block hash.
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     pub(super) pir_windows: Arc<Mutex<PirWindowCache>>,
     /// Byte budget for in-flight detection-key uploads (one permit per byte).
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) upload_bytes: Arc<tokio::sync::Semaphore>,
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) upload_slots: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) max_uploads_per_ip: usize,
     /// In-flight FetchPirBatch count per IP.
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     pub(super) pir_inflight: Arc<Mutex<HashMap<IpAddr, usize>>>,
     /// Concurrent `SubscribeBlocks` streams per peer IP.
     pub(super) subscribe_slots: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -82,14 +82,14 @@ pub struct LightWalletService {
     /// Lock-free atomic metrics counters for periodic INFO summaries.
     pub(super) metrics: Arc<ServiceMetrics>,
     /// Configurable TTL for registered detection-key handles.
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) detection_key_ttl_secs: u64,
     /// Bounded Rayon thread pool dedicated to FHE OMR/PIR compute.
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     pub(super) fhe_rayon_pool: Arc<rayon::ThreadPool>,
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 fn build_fhe_rayon_pool(threads: usize) -> rayon::ThreadPool {
     let n = if threads == 0 {
         std::thread::available_parallelism()
@@ -178,9 +178,9 @@ impl LightWalletService {
             subscribe_permits: Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBE_STREAMS)),
             fhe_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_FHE_PERMITS)),
             pir_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_FHE_PERMITS.max(4))),
-            #[cfg(feature = "fhe-omr")]
+            #[cfg(feature = "unifomr")]
             upload_deadline: UPLOAD_DEADLINE,
-            #[cfg(not(feature = "fhe-omr"))]
+            #[cfg(not(feature = "unifomr"))]
             upload_deadline: Duration::from_secs(300),
             trusted_proxies,
             max_detection_key_bytes: MAX_DETECTION_KEY_BYTES,
@@ -188,16 +188,16 @@ impl LightWalletService {
             max_send_peer_entries: MAX_SEND_PEER_ENTRIES,
             detection_pool: Arc::new(Mutex::new(DetectionKeyPool::new())),
             tip_notice: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(feature = "fhe-omr")]
+            #[cfg(feature = "unifomr")]
             clue_windows: Arc::new(Mutex::new(ClueWindowCache::new())),
-            #[cfg(feature = "fhe-omr")]
+            #[cfg(feature = "unifomr")]
             pir_windows: Arc::new(Mutex::new(PirWindowCache::new())),
             upload_bytes: Arc::new(tokio::sync::Semaphore::new(upload_budget_permits(
                 DEFAULT_UPLOAD_BUDGET_MIB,
             ))),
             upload_slots: Arc::new(Mutex::new(HashMap::new())),
             max_uploads_per_ip: DEFAULT_MAX_UPLOADS_PER_IP,
-            #[cfg(feature = "fhe-omr")]
+            #[cfg(feature = "unifomr")]
             pir_inflight: Arc::new(Mutex::new(HashMap::new())),
             subscribe_slots: Arc::new(Mutex::new(HashMap::new())),
             tip_facts: Arc::new(Mutex::new(None)),
@@ -205,7 +205,7 @@ impl LightWalletService {
             directory_attest_pubkey,
             metrics: Arc::new(ServiceMetrics::new()),
             detection_key_ttl_secs: detection_pool::DETECTION_KEY_TTL_SECS,
-            #[cfg(feature = "fhe-omr")]
+            #[cfg(feature = "unifomr")]
             fhe_rayon_pool: Arc::new(build_fhe_rayon_pool(0)),
         }
     }
@@ -261,11 +261,11 @@ impl LightWalletService {
         )));
         self.upload_deadline = Duration::from_secs(upload_deadline_s.max(1));
         self.detection_key_ttl_secs = detection_key_ttl_secs.max(1);
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             self.fhe_rayon_pool = Arc::new(build_fhe_rayon_pool(omr_rayon_threads));
         }
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         let _ = omr_rayon_threads;
     }
 
@@ -396,7 +396,7 @@ impl LightWalletService {
         Ok(false)
     }
 
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     #[allow(clippy::result_large_err)]
     pub(super) fn check_omr_rate_limit(&self, peer: IpAddr, n: u32) -> Result<(), Status> {
         if self.omr_rate_limiter.check_n(peer, n.max(1)) {
@@ -409,7 +409,7 @@ impl LightWalletService {
         }
     }
 
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     #[allow(clippy::result_large_err)]
     pub(super) fn check_pir_rate_limit(&self, peer: IpAddr) -> Result<(), Status> {
         if self.pir_rate_limiter.check_n(peer, 1) {
@@ -468,7 +468,7 @@ impl LightWalletService {
         }
     }
 
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     #[allow(clippy::result_large_err)]
     pub(super) fn try_slot(
         slots: &Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -490,7 +490,7 @@ impl LightWalletService {
         })
     }
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) fn reserve_upload(
         &self,
@@ -526,7 +526,7 @@ impl LightWalletService {
         })
     }
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) async fn acquire_fhe_permit(
         &self,
@@ -543,7 +543,7 @@ impl LightWalletService {
         }
     }
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) async fn acquire_pir_permit(
         &self,
@@ -560,7 +560,7 @@ impl LightWalletService {
         }
     }
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) fn begin_pir(&self, peer: IpAddr) -> Result<SlotGuard, Status> {
         Self::try_slot(&self.pir_inflight, peer, MAX_PIR_INFLIGHT_PER_IP).map_err(|_| {
@@ -666,20 +666,20 @@ impl LightWalletService {
         }
     }
 
-    /// Validate a sender-supplied UnifOMR clue (requires `fhe-omr`).
+    /// Validate a sender-supplied UnifOMR clue (requires `unifomr`).
     pub(super) fn validate_omr_clue(omr_clue: &[u8]) -> Result<(), String> {
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             crate::unifomr::validate_unifomr_clue(omr_clue)
         }
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         {
             let _ = omr_clue;
-            Err("UnifOMR clue validation requires the fhe-omr feature".into())
+            Err("UnifOMR clue validation requires the unifomr feature".into())
         }
     }
 
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     #[allow(clippy::result_large_err)]
     pub(super) fn pool_lock(&self) -> Result<std::sync::MutexGuard<'_, DetectionKeyPool>, Status> {
         self.detection_pool
@@ -687,7 +687,7 @@ impl LightWalletService {
             .map_err(|_| Status::internal("detection key pool unavailable"))
     }
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) fn cached_flattened_clues_from(
         cache: &Cache,
@@ -748,7 +748,7 @@ impl LightWalletService {
         Ok(window)
     }
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) async fn evaluate_wire_keys(
         &self,
@@ -781,7 +781,7 @@ impl LightWalletService {
     }
 
     /// Evaluate pre-parsed BFV detection keys using cached `PreparedClueWindow`.
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) async fn evaluate_parsed_keys(
         &self,
@@ -824,7 +824,9 @@ impl LightWalletService {
                 };
                 let digest = fhe_pool.install(|| -> Result<Vec<u8>, String> {
                     if parsed_keys.len() == 1 {
-                        detector.evaluate_prepared(&parsed_keys[0], &window.prepared)
+                        detector
+                            .evaluate_prepared(&parsed_keys[0], &window.prepared)
+                            .map_err(String::from)
                     } else {
                         let mut out = Vec::new();
                         for key in &parsed_keys {
@@ -856,7 +858,7 @@ impl LightWalletService {
 
     /// Read a detection-key upload. `enforce_range` is false for registration,
     /// which ignores start/end; the digest window is `PoolDigestRequest`.
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) async fn read_detection_key_upload(
         &self,
@@ -1003,7 +1005,7 @@ impl LightWalletService {
     }
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub(super) struct DetectionKeyUpload {
     pub(super) start: u32,
     pub(super) end: u32,

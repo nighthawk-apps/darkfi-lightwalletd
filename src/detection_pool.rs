@@ -27,7 +27,7 @@ pub const MAX_DETECTION_KEY_HANDLES: usize = 4096;
 pub const MAX_DETECTION_POOL_BYTES: u64 = 8 << 30;
 
 /// Same horizon as OMR clue hints.
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub const DETECTION_KEY_TTL_SECS: u64 = 86_400;
 
 /// Full-map expiry sweep interval. Lookup also expires the requested handle
@@ -42,24 +42,24 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// pool does not keep a second partial-decrypt implementation. Parsed BFV
 /// ciphertexts are dropped after that check; retaining them would fork the
 /// evaluator from the upload path.
-#[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
 pub const MAX_DETECTION_HANDLES_PER_PEER: usize = 4;
 
 #[derive(Clone)]
 pub struct PooledDetectionKey {
     pub keys: Vec<Arc<Vec<u8>>>,
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     pub parsed_keys: Vec<Arc<crate::unifomr::ParsedDetectionKey>>,
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub network_byte: u8,
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub expires_unix: u64,
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub byte_length: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
 pub enum PoolReject {
     Full,
     TooLarge,
@@ -68,20 +68,20 @@ pub enum PoolReject {
 
 pub struct DetectionKeyPool {
     entries: HashMap<[u8; 32], PooledDetectionKey>,
-    #[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     peers: HashMap<[u8; 32], std::net::IpAddr>,
-    #[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     lru_order: std::collections::VecDeque<[u8; 32]>,
-    #[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     max_handles: usize,
-    #[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     max_total_bytes: u64,
     total_bytes: u64,
     last_sweep: Instant,
 }
 
 fn retained_bytes(key: &PooledDetectionKey) -> u64 {
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     if !key.parsed_keys.is_empty() {
         return key
             .parsed_keys
@@ -160,7 +160,7 @@ impl DetectionKeyPool {
         Ok(handle)
     }
 
-    #[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     pub fn can_accept_for_peer(
         &mut self,
         byte_length: usize,
@@ -180,7 +180,7 @@ impl DetectionKeyPool {
         Ok(())
     }
 
-    #[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     pub fn insert_for_peer(
         &mut self,
         peer: std::net::IpAddr,
@@ -189,9 +189,9 @@ impl DetectionKeyPool {
         now_unix: u64,
     ) -> Result<[u8; 32], PoolReject> {
         self.sweep_expired(now_unix);
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         let has_key_data = !key.keys.is_empty() || !key.parsed_keys.is_empty();
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         let has_key_data = !key.keys.is_empty();
         if !has_key_data || key.keys.iter().any(|k| k.is_empty()) {
             return Err(PoolReject::Empty);
@@ -245,7 +245,7 @@ impl DetectionKeyPool {
         Ok(handle)
     }
 
-    #[cfg_attr(not(any(test, feature = "fhe-omr")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     fn remove_handle(&mut self, handle: &[u8; 32]) {
         if let Some(old) = self.entries.remove(handle) {
             self.total_bytes = self.total_bytes.saturating_sub(retained_bytes(&old));
@@ -254,7 +254,7 @@ impl DetectionKeyPool {
     }
 
     /// Clone the entry if it is still live. Expired and unknown handles yield `None`.
-    #[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub fn lookup(&mut self, handle: &[u8; 32], now_unix: u64) -> Option<PooledDetectionKey> {
         if self.last_sweep.elapsed() >= SWEEP_INTERVAL {
             self.sweep_expired(now_unix);
@@ -295,7 +295,7 @@ impl Default for DetectionKeyPool {
     }
 }
 
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -308,7 +308,7 @@ pub fn expiry_from(now_unix: u64) -> u64 {
     now_unix.saturating_add(DETECTION_KEY_TTL_SECS)
 }
 
-#[cfg_attr(not(feature = "fhe-omr"), allow(dead_code))]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub fn expiry_from_ttl(now_unix: u64, ttl_secs: u64) -> u64 {
     now_unix.saturating_add(ttl_secs.max(1))
 }
@@ -320,7 +320,7 @@ mod tests {
     fn key_expiring(at: u64) -> PooledDetectionKey {
         PooledDetectionKey {
             keys: vec![Arc::new(vec![0xAB, 0xCD])],
-            #[cfg(feature = "fhe-omr")]
+            #[cfg(feature = "unifomr")]
             parsed_keys: Vec::new(),
             network_byte: 1,
             expires_unix: at,

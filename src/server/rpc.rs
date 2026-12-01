@@ -921,7 +921,7 @@ impl DarkFiLightWallet for LightWalletService {
             block_height: height,
             block_target,
             difficulty,
-            omr_supported: cfg!(feature = "fhe-omr"),
+            omr_supported: cfg!(feature = "unifomr"),
             best_block_hash: hash.to_vec(),
             backend_version: format!(
                 "lightwalletd {} ({})",
@@ -937,7 +937,7 @@ impl DarkFiLightWallet for LightWalletService {
     /// Get OMR capabilities.
     ///
     /// The default server build reports UnifOMR disabled. Wallets then use
-    /// padded trial decryption. `fhe-omr` is the only build that advertises
+    /// padded trial decryption. `unifomr` is the only build that advertises
     /// the experimental scheme.
     async fn get_omr_capabilities(
         &self,
@@ -945,7 +945,7 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<proto::OmrCapabilities>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             Ok(Response::new(proto::OmrCapabilities {
                 enabled: true,
@@ -954,7 +954,7 @@ impl DarkFiLightWallet for LightWalletService {
                 max_range_per_request: 10_000,
             }))
         }
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         {
             Ok(Response::new(proto::OmrCapabilities {
                 enabled: false,
@@ -1066,14 +1066,14 @@ impl DarkFiLightWallet for LightWalletService {
         request: Request<tonic::Streaming<proto::DetectionKeyChunk>>,
     ) -> Result<Response<proto::OmrDigestResponse>, Status> {
         self.metrics.record_request();
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         {
             let _ = request;
             return Err(Status::unimplemented(
-                "UnifOMR requires the fhe-omr feature",
+                "UnifOMR requires the unifomr feature",
             ));
         }
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             let peer = self.peer_rate_ip(&request);
             let upload = self
@@ -1094,14 +1094,14 @@ impl DarkFiLightWallet for LightWalletService {
         request: Request<tonic::Streaming<proto::DetectionKeyChunk>>,
     ) -> Result<Response<proto::DetectionKeyHandle>, Status> {
         self.metrics.record_request();
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         {
             let _ = request;
             return Err(Status::unimplemented(
-                "UnifOMR requires the fhe-omr feature",
+                "UnifOMR requires the unifomr feature",
             ));
         }
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             let peer = self.peer_rate_ip(&request);
             let upload = self
@@ -1179,14 +1179,14 @@ impl DarkFiLightWallet for LightWalletService {
         request: Request<proto::PoolDigestRequest>,
     ) -> Result<Response<proto::OmrDigestResponse>, Status> {
         self.metrics.record_request();
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         {
             let _ = request;
             return Err(Status::unimplemented(
-                "UnifOMR requires the fhe-omr feature",
+                "UnifOMR requires the unifomr feature",
             ));
         }
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             let peer = self.peer_rate_ip(&request);
             let req = request.into_inner();
@@ -1234,14 +1234,14 @@ impl DarkFiLightWallet for LightWalletService {
         request: Request<proto::BatchPirRequest>,
     ) -> Result<Response<proto::BatchPirResponse>, Status> {
         self.metrics.record_request();
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         {
             let _ = request;
             return Err(Status::unimplemented(
-                "Batch PIR requires the fhe-omr feature",
+                "Batch PIR requires the unifomr feature",
             ));
         }
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             let peer = self.peer_rate_ip(&request);
             self.check_pir_rate_limit(peer)?;
@@ -1351,14 +1351,14 @@ impl DarkFiLightWallet for LightWalletService {
         request: Request<proto::BatchPirRequest>,
     ) -> Result<Response<Self::FetchPirBatchStreamStream>, Status> {
         self.metrics.record_request();
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         {
             let _ = request;
             return Err(Status::unimplemented(
-                "Batch PIR requires the fhe-omr feature",
+                "Batch PIR requires the unifomr feature",
             ));
         }
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             let peer = self.peer_rate_ip(&request);
             self.check_pir_rate_limit(peer)?;
@@ -1530,7 +1530,7 @@ impl DarkFiLightWallet for LightWalletService {
             &req.ownership_proof,
         )
         .map_err(Status::invalid_argument)?;
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         {
             crate::unifomr::deserialize_public_key(&req.clue_public_key).map_err(|e| {
                 Status::invalid_argument(format!("invalid UnifOMR clue public key: {e}"))
@@ -1573,7 +1573,7 @@ impl DarkFiLightWallet for LightWalletService {
             .get_or_create_directory_attest_secret()
             .map_err(cache_status)?;
 
-        #[cfg(feature = "fhe-omr")]
+        #[cfg(feature = "unifomr")]
         let (clue_public_key, key_version) = {
             let registered = self
                 .cache
@@ -1596,7 +1596,7 @@ impl DarkFiLightWallet for LightWalletService {
                 }
             }
         };
-        #[cfg(not(feature = "fhe-omr"))]
+        #[cfg(not(feature = "unifomr"))]
         let (clue_public_key, key_version) = {
             match self
                 .cache

@@ -77,7 +77,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 cd "$LWD_DIR"
-cargo build -q --release --bin e2e_unifomr_matrix --features fhe-omr
+cargo build -q --release --bin e2e_unifomr_matrix --features unifomr
 
 E2E_LWD_URL="$LWD_URL" E2E_NETWORK="$NETWORK" \
   ./target/release/e2e_unifomr_matrix | tee "$WORK/e2e_unifomr_matrix.log"

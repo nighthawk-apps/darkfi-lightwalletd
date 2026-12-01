@@ -26,15 +26,15 @@ path = "src/main.rs"
 [[bin]]
 name = "e2e_unifomr_matrix"
 path = "src/bin/e2e_unifomr_matrix.rs"
-required-features = ["fhe-omr"]
+required-features = ["unifomr"]
 
 [features]
 # Trial decryption is the default build: compact outputs, nullifiers, and DAO
 # calls. Experimental UnifOMR is opt-in:
-#   cargo build --features fhe-omr
+#   cargo build --features unifomr
 default = []
 # Enable UnifOMR (GetUnifOmrDigest + FetchPirBatch). Not part of the default binary.
-fhe-omr = ["dep:blackhawk-unifomr", "dep:fhe", "dep:fhe-traits", "dep:rayon"]
+unifomr = ["dep:blackhawk-unifomr", "dep:fhe", "dep:fhe-traits", "dep:rayon"]
 # Enable live testnet 0.3 integration tests (requires running darkfid + lightwalletd).
 #   cargo test --features testnet-e2e
 testnet-e2e = []

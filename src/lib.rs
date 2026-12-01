@@ -48,12 +48,12 @@ pub mod limited_incoming;
 pub mod omr_detector;
 pub mod omr_envelope;
 pub mod omr_traits;
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub mod pir_server;
 pub mod rate_limit;
 pub mod rpc_client;
 pub mod server;
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 pub mod unifomr;
 /// Generated protobuf types
 #[allow(clippy::result_large_err)]

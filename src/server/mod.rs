@@ -29,9 +29,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tonic::{Request, Response, Status};
 
-// PoolReject is named by the fhe-omr handlers. The default build and unit
+// PoolReject is named by the unifomr handlers. The default build and unit
 // tests still import it with the other pool types.
-#[cfg_attr(not(feature = "fhe-omr"), allow(unused_imports))]
+#[cfg_attr(not(feature = "unifomr"), allow(unused_imports))]
 use crate::detection_pool::{self, DetectionKeyPool, PoolReject, PooledDetectionKey};
 
 use crate::{

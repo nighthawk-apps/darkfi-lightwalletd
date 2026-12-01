@@ -20,7 +20,7 @@
 //!
 //! Full gRPC matrix lives in `e2e_unifomr_matrix`.
 
-#![cfg(feature = "fhe-omr")]
+#![cfg(feature = "unifomr")]
 
 use darkfi_lightwalletd::unifomr::{
     clue_keypair_from_wallet, flatten_messages, serialize_clue, validate_unifomr_clue, ClueNote,

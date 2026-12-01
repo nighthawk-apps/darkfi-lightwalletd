@@ -1,16 +1,16 @@
 #[allow(unused_imports)]
 use super::*;
 
-#[cfg(not(feature = "fhe-omr"))]
+#[cfg(not(feature = "unifomr"))]
 #[test]
 fn trial_decrypt_is_the_default_build() {
-    const { assert!(!cfg!(feature = "fhe-omr")) };
+    const { assert!(!cfg!(feature = "unifomr")) };
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 #[test]
 fn unifomr_stays_behind_an_explicit_feature() {
-    const { assert!(cfg!(feature = "fhe-omr")) };
+    const { assert!(cfg!(feature = "unifomr")) };
 }
 
 #[test]
@@ -356,7 +356,7 @@ async fn checkpoint_snapshot_at_or_below_birthday_and_tree_state_miss() {
     assert_eq!(missing.code(), tonic::Code::NotFound);
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 #[tokio::test]
 async fn pool_digest_missing_and_expired_handles_are_not_found() {
     let dir = tempfile::tempdir().unwrap();
@@ -392,7 +392,7 @@ async fn pool_digest_missing_and_expired_handles_are_not_found() {
         pool.insert(
             PooledDetectionKey {
                 keys: vec![Arc::new(vec![1, 2, 3])],
-                #[cfg(feature = "fhe-omr")]
+                #[cfg(feature = "unifomr")]
                 parsed_keys: Vec::new(),
                 network_byte: 1,
                 expires_unix: 10,
@@ -601,7 +601,7 @@ async fn compact_output_bodies_are_one_per_output_in_a_padded_range() {
     assert_eq!(omitted[1].coin, coin_b.to_vec());
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 #[test]
 fn clue_window_cache_keeps_notes_not_digest_bytes() {
     let mut cache = ClueWindowCache::new();
@@ -625,7 +625,7 @@ fn clue_window_cache_keeps_notes_not_digest_bytes() {
     assert!(cache.get(0, 1023, [8u8; 32]).is_none());
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 #[test]
 fn pir_window_cache_reuses_stripped_payload_arc() {
     let mut cache = PirWindowCache::new();
@@ -637,7 +637,7 @@ fn pir_window_cache_reuses_stripped_payload_arc() {
     assert!(cache.get(10, 11, [0u8; 32]).is_none());
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 #[test]
 fn pir_encode_strips_omr_clue_under_payload_cap() {
     use prost::Message;
@@ -899,7 +899,7 @@ async fn get_tree_state_and_omr_capabilities_enforce_rpc_rate_limit() {
     assert_eq!(err_caps.code(), tonic::Code::ResourceExhausted);
 }
 
-#[cfg(not(feature = "fhe-omr"))]
+#[cfg(not(feature = "unifomr"))]
 #[tokio::test]
 async fn pool_digest_returns_unimplemented_without_fhe_feature() {
     let dir = tempfile::tempdir().unwrap();
@@ -1134,13 +1134,13 @@ async fn register_clue_public_key_enforces_payload_and_entry_caps() {
     .unwrap_err();
     assert_eq!(err_proof.code(), tonic::Code::InvalidArgument);
 
-    // Entry cap enforced (using valid key bytes when fhe-omr is enabled).
-    #[cfg(feature = "fhe-omr")]
+    // Entry cap enforced (using valid key bytes when unifomr is enabled).
+    #[cfg(feature = "unifomr")]
     let clue_bytes = {
         let (_, cpk) = crate::unifomr::clue_keypair_from_wallet(&[0x11u8; 32], 0x01).unwrap();
         crate::unifomr::serialize_public_key(&cpk)
     };
-    #[cfg(not(feature = "fhe-omr"))]
+    #[cfg(not(feature = "unifomr"))]
     let clue_bytes = vec![0xCCu8; 32];
 
     let proof1 =
@@ -1191,12 +1191,12 @@ async fn register_clue_public_key_enforces_payload_and_entry_caps() {
     .await
     .expect("idempotent refresh of existing entry must succeed when full");
 
-    #[cfg(feature = "fhe-omr")]
+    #[cfg(feature = "unifomr")]
     let rotated_clue = {
         let (_, cpk) = crate::unifomr::clue_keypair_from_wallet(&[0x22u8; 32], 0x01).unwrap();
         crate::unifomr::serialize_public_key(&cpk)
     };
-    #[cfg(not(feature = "fhe-omr"))]
+    #[cfg(not(feature = "unifomr"))]
     let rotated_clue = vec![0xDDu8; 32];
 
     let proof1_v2 =
@@ -1495,7 +1495,7 @@ async fn service_metrics_counts_requests_rate_limits_and_active_streams() {
     assert_eq!(metrics.snapshot().active_streams, 0);
 }
 
-#[cfg(feature = "fhe-omr")]
+#[cfg(feature = "unifomr")]
 #[tokio::test]
 async fn unifomr_v2_pooled_digest_and_streaming_pir_e2e() {
     use prost::Message;

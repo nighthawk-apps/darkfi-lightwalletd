@@ -7,7 +7,7 @@
  * O(1)-per-height `payload_limb` extraction for server PIR windows.
  */
 
-#![cfg(feature = "fhe-omr")]
+#![cfg(feature = "unifomr")]
 
 pub use blackhawk_unifomr::batch_pir::{
     assemble_payloads, bytes_to_limbs, decode_length_prefixed_limbs, derive_pir_seed,

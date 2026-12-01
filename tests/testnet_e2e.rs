@@ -63,7 +63,7 @@ async fn testnet_lwd_health_check() {
     );
     assert!(
         info.omr_supported,
-        "omr_supported should be true (built with fhe-omr)"
+        "omr_supported should be true (built with unifomr)"
     );
     println!(
         "✅ LWD health: chain={} height={} omr={}",
@@ -129,15 +129,15 @@ async fn testnet_clue_pk_register_and_fetch() {
     let pay_kp = darkfi_sdk::crypto::Keypair::random(&mut Pcg32::new(0x7E57));
     let test_pubkey = pay_kp.public.to_bytes().to_vec();
 
-    // Clue public key must be a valid UnifOMR RLWE pk when fhe-omr is enabled.
-    #[cfg(feature = "fhe-omr")]
+    // Clue public key must be a valid UnifOMR RLWE pk when unifomr is enabled.
+    #[cfg(feature = "unifomr")]
     let clue_pk = {
         let wallet = [0x7Eu8; 32];
         let (_sk, pk) =
             darkfi_lightwalletd::unifomr::clue_keypair_from_wallet(&wallet, 0x01).unwrap();
         darkfi_lightwalletd::unifomr::serialize_public_key(&pk)
     };
-    #[cfg(not(feature = "fhe-omr"))]
+    #[cfg(not(feature = "unifomr"))]
     let clue_pk = vec![0xAB; 128];
 
     let key_version = std::time::SystemTime::now()
