@@ -169,7 +169,8 @@ ORIGIN
   auto_https off
   admin off
 }
-https://127.0.0.1:${port} {
+https://127.0.0.1:${port}, https://${LWD_PUBLIC_HOST}:${port} {
+  bind 127.0.0.1
   tls ${cert} ${key}
   reverse_proxy h2c://127.0.0.1:${LWD_PORT}
 }
