@@ -36,7 +36,11 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Maximum pooled detection-key handles retained concurrently for one peer IP.
 #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
-pub const MAX_DETECTION_HANDLES_PER_PEER: usize = 4;
+pub const MAX_DETECTION_HANDLES_PER_PEER: usize = 2;
+
+/// Approximate parsed RAM size of one UnifOMR v2 detection key (~64 MiB).
+#[cfg(feature = "unifomr")]
+pub const ESTIMATED_PARSED_KEY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Validated detection key retained for later `GetUnifOmrDigestFromPool` calls.
 ///
@@ -67,7 +71,9 @@ pub enum PoolReject {
 pub struct DetectionKeyPool {
     entries: HashMap<[u8; 32], PooledDetectionKey>,
     #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
-    peers: HashMap<[u8; 32], std::net::IpAddr>,
+    peers: HashMap<[u8; 32], [u8; 32]>,
+    #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
+    peer_pepper: [u8; 32],
     #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     lru_order: std::collections::VecDeque<[u8; 32]>,
     #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
@@ -76,6 +82,22 @@ pub struct DetectionKeyPool {
     max_total_bytes: u64,
     total_bytes: u64,
     last_sweep: Instant,
+}
+
+#[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
+fn hash_pool_peer_ip(pepper: &[u8; 32], peer: std::net::IpAddr) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(pepper);
+    match peer {
+        std::net::IpAddr::V4(v4) => {
+            hasher.update(&[4]);
+            hasher.update(&v4.octets());
+        }
+        std::net::IpAddr::V6(v6) => {
+            hasher.update(&[6]);
+            hasher.update(&v6.octets());
+        }
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn retained_bytes(key: &PooledDetectionKey) -> u64 {
@@ -102,9 +124,12 @@ impl DetectionKeyPool {
     }
 
     pub fn with_limits(max_handles: usize, max_total_bytes: u64) -> Self {
+        let mut peer_pepper = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut peer_pepper);
         Self {
             entries: HashMap::new(),
             peers: HashMap::new(),
+            peer_pepper,
             lru_order: std::collections::VecDeque::new(),
             max_handles: max_handles.max(1),
             max_total_bytes,
@@ -178,6 +203,21 @@ impl DetectionKeyPool {
         Ok(())
     }
 
+    #[cfg(feature = "unifomr")]
+    pub fn can_accept_parsed_bytes(
+        &mut self,
+        raw_bytes: usize,
+        estimated_parsed_bytes: u64,
+        max_raw_bytes: usize,
+        now_unix: u64,
+    ) -> Result<(), PoolReject> {
+        self.can_accept_for_peer(raw_bytes, max_raw_bytes, now_unix)?;
+        if estimated_parsed_bytes > self.max_total_bytes {
+            return Err(PoolReject::Full);
+        }
+        Ok(())
+    }
+
     #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     pub fn insert_for_peer(
         &mut self,
@@ -204,13 +244,15 @@ impl DetectionKeyPool {
         if bytes > self.max_total_bytes {
             return Err(PoolReject::Full);
         }
+        let peer_hash = hash_pool_peer_ip(&self.peer_pepper, peer);
         // Evict this peer's oldest handle if they already hold the per-peer maximum.
-        while self.peers.values().filter(|&&p| p == peer).count() >= MAX_DETECTION_HANDLES_PER_PEER
+        while self.peers.values().filter(|&&p| p == peer_hash).count()
+            >= MAX_DETECTION_HANDLES_PER_PEER
         {
             let pos = self
                 .lru_order
                 .iter()
-                .position(|h| self.peers.get(h) == Some(&peer));
+                .position(|h| self.peers.get(h) == Some(&peer_hash));
             match pos.and_then(|i| self.lru_order.remove(i)) {
                 Some(h) => self.remove_handle(&h),
                 None => break,
@@ -237,7 +279,7 @@ impl DetectionKeyPool {
         if let Some(old) = self.entries.insert(handle, key) {
             self.total_bytes = self.total_bytes.saturating_sub(retained_bytes(&old));
         }
-        self.peers.insert(handle, peer);
+        self.peers.insert(handle, peer_hash);
         self.lru_order.push_back(handle);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         Ok(handle)
@@ -257,13 +299,32 @@ impl DetectionKeyPool {
         if self.last_sweep.elapsed() >= SWEEP_INTERVAL {
             self.sweep_expired(now_unix);
         }
-        match self.entries.get(handle) {
-            Some(entry) if entry.expires_unix > now_unix => Some(entry.clone()),
-            Some(_) => {
+        enum Action {
+            Hit(PooledDetectionKey),
+            Expired,
+            Missing,
+        }
+        let action = match self.entries.get(handle) {
+            Some(entry) if entry.expires_unix > now_unix => Action::Hit(entry.clone()),
+            Some(_) => Action::Expired,
+            None => Action::Missing,
+        };
+        match action {
+            Action::Hit(entry) => {
+                if let Some(pos) = self.lru_order.iter().position(|h| h == handle) {
+                    self.lru_order.remove(pos);
+                }
+                self.lru_order.push_back(*handle);
+                Some(entry)
+            }
+            Action::Expired => {
                 self.remove_handle(handle);
+                if let Some(pos) = self.lru_order.iter().position(|h| h == handle) {
+                    self.lru_order.remove(pos);
+                }
                 None
             }
-            None => None,
+            Action::Missing => None,
         }
     }
 
@@ -412,5 +473,28 @@ mod tests {
         for handle in &handles[1..] {
             assert!(pool.lookup(handle, 0).is_some());
         }
+    }
+
+    #[test]
+    fn lookup_refreshes_lru_order() {
+        let mut pool = DetectionKeyPool::with_limits(2, 1024);
+        let peer1: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let peer2: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        let peer3: std::net::IpAddr = "192.0.2.3".parse().unwrap();
+
+        let h1 = pool
+            .insert_for_peer(peer1, key_expiring(100), 512, 0)
+            .unwrap();
+        let h2 = pool
+            .insert_for_peer(peer2, key_expiring(100), 512, 0)
+            .unwrap();
+        // Touch h1 so h2 becomes the least recently used handle.
+        assert!(pool.lookup(&h1, 0).is_some());
+        let h3 = pool
+            .insert_for_peer(peer3, key_expiring(100), 512, 0)
+            .unwrap();
+        assert!(pool.lookup(&h1, 0).is_some(), "recently looked up h1 must survive eviction");
+        assert!(pool.lookup(&h2, 0).is_none(), "idle h2 must be evicted first");
+        assert!(pool.lookup(&h3, 0).is_some());
     }
 }

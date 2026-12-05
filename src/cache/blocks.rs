@@ -46,6 +46,7 @@ impl Cache {
             max_clue_pubkey_entries: AtomicUsize::new(MAX_CLUE_PUBKEY_ENTRIES),
             omr_metadata_enc_count: AtomicUsize::new(0),
             max_omr_metadata_enc_entries: AtomicUsize::new(MAX_OMR_METADATA_ENC_ENTRIES),
+            omr_clue_hints_count: AtomicUsize::new(0),
         };
         cache.retire_obsolete_names()?;
         cache
@@ -64,6 +65,9 @@ impl Cache {
         cache
             .omr_metadata_enc_count
             .store(cache.omr_metadata_enc.len(), Ordering::Relaxed);
+        cache
+            .omr_clue_hints_count
+            .store(cache.omr_clue_hints.len(), Ordering::Relaxed);
         // Best-effort prune of orphan hints left from previous runs (S21).
         // Also drops legacy omr_metadata_enc rows that have no TTL meta.
         let _ = cache.prune_expired_omr_clue_hints();
@@ -119,6 +123,23 @@ impl Cache {
         }
         if self.tree_exists(OLD_CLUE_TREE_V1) {
             self.db.drop_tree(OLD_CLUE_TREE_V1)?;
+        }
+        // Migrate legacy b"v3"-prefixed clue pubkey rows once on startup so
+        // `parse_clue_pubkey_value` does not have to guess whether `[0x76, 0x33]`
+        // is a legacy tag or `key_version & 0xFFFF == 0x3376`.
+        let mut legacy_v3: Vec<(sled::IVec, Vec<u8>)> = Vec::new();
+        for item in self.omr_clue_pubkeys.iter() {
+            let (k, v) = item?;
+            if v.len() >= 14 && &v[..2] == b"v3" && Self::parse_clue_pubkey_value(&v).is_none() {
+                if let Some((ver, _, _)) = Self::parse_clue_pubkey_value(&v[2..]) {
+                    if ver != 0 {
+                        legacy_v3.push((k, v[2..].to_vec()));
+                    }
+                }
+            }
+        }
+        for (k, stripped) in legacy_v3 {
+            self.omr_clue_pubkeys.insert(k, stripped)?;
         }
         Ok(())
     }
@@ -505,37 +526,85 @@ impl Cache {
         if clue.is_empty() {
             return Ok(());
         }
+        if output_index == Some(u32::MAX) {
+            return Err(LightWalletError::CacheError(
+                "invalid output_index".into(),
+            ));
+        }
         self.prune_expired_omr_clue_hints()?;
         self.drop_omr_clue_hint_if_expired(tx_hash)?;
 
-        let existing = self.omr_clue_hints.get(tx_hash.as_slice())?;
-        if existing.is_none() && self.omr_clue_hints.len() >= MAX_OMR_METADATA_ENC_ENTRIES {
-            return Err(LightWalletError::CacheError(
-                "omr clue hint registry is full".into(),
-            ));
-        }
-        let mut clues = match existing {
-            Some(bytes) => decode_omr_clue_hints(&bytes),
-            None => Vec::new(),
-        };
         const MAX_CLUE_HINTS_PER_TX: usize = 65;
-        if clues.len() >= MAX_CLUE_HINTS_PER_TX {
-            return Err(LightWalletError::CacheError(
-                "per-tx OMR clue hint limit exceeded".into(),
-            ));
-        }
-        // First writer wins per output index. A second clue for the same
-        // index is ignored so a payment clue cannot be replaced by change.
-        if clues.iter().any(|(idx, _)| *idx == output_index) {
-            return Ok(());
-        }
-        clues.push((output_index, clue.clone()));
-        let stored = encode_omr_clue_hints(&clues);
-        self.omr_clue_hints
-            .insert(tx_hash.as_slice(), stored.as_slice())?;
+        let mut reserved_slot = false;
         let now = omr_hint_unix_now();
-        self.omr_clue_hint_meta
-            .insert(tx_hash.as_slice(), &now.to_le_bytes())?;
+
+        loop {
+            let existing = self.omr_clue_hints.get(tx_hash.as_slice())?;
+            if existing.is_none() && !reserved_slot {
+                self.reserve_omr_clue_hint_slot()?;
+                reserved_slot = true;
+            }
+            let mut clues = match existing.as_ref() {
+                Some(bytes) => decode_omr_clue_hints(bytes),
+                None => Vec::new(),
+            };
+            if clues.len() >= MAX_CLUE_HINTS_PER_TX {
+                if reserved_slot {
+                    self.release_omr_clue_hint_slot();
+                }
+                return Err(LightWalletError::CacheError(
+                    "per-tx OMR clue hint limit exceeded".into(),
+                ));
+            }
+            // First writer wins per output index. A second clue for the same
+            // index is ignored so a payment clue cannot be replaced by change.
+            if clues.iter().any(|(idx, _)| *idx == output_index) {
+                if reserved_slot {
+                    self.release_omr_clue_hint_slot();
+                }
+                return Ok(());
+            }
+            clues.push((output_index, clue.clone()));
+            let stored = encode_omr_clue_hints(&clues);
+
+            // TTL meta is written before the hint so a concurrent sweep or crash
+            // cannot leave an un-expirable orphan row.
+            if let Err(e) = self
+                .omr_clue_hint_meta
+                .insert(tx_hash.as_slice(), &now.to_le_bytes())
+            {
+                if reserved_slot {
+                    self.release_omr_clue_hint_slot();
+                }
+                return Err(e.into());
+            }
+
+            match self.omr_clue_hints.compare_and_swap(
+                tx_hash.as_slice(),
+                existing.as_deref(),
+                Some(stored.as_slice()),
+            ) {
+                Ok(Ok(())) => {
+                    if reserved_slot && existing.is_some() {
+                        self.release_omr_clue_hint_slot();
+                    }
+                    break;
+                }
+                Ok(Err(_)) => {
+                    // Concurrent writer modified this tx's hint list; retry CAS.
+                    continue;
+                }
+                Err(e) => {
+                    if reserved_slot {
+                        if existing.is_none() {
+                            let _ = self.omr_clue_hint_meta.remove(tx_hash.as_slice());
+                        }
+                        self.release_omr_clue_hint_slot();
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
         // Avoid per-hint sled.flush (P8); callers / insert_compact_block flush.
         debug!(
             target: "lightwalletd::cache",
@@ -544,6 +613,36 @@ impl Cache {
             output_index,
         );
         Ok(())
+    }
+
+    pub(super) fn reserve_omr_clue_hint_slot(&self) -> Result<()> {
+        let cap = self.max_omr_metadata_enc_entries.load(Ordering::Relaxed);
+        let mut cur = self.omr_clue_hints_count.load(Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return Err(LightWalletError::CacheError(
+                    "omr clue hint registry is full".into(),
+                ));
+            }
+            match self.omr_clue_hints_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn release_omr_clue_hint_slot(&self) {
+        #[allow(deprecated)]
+        let _ =
+            self.omr_clue_hints_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    cur.checked_sub(1)
+                });
     }
 
     /// Store recipient-encrypted OMR metadata for a pending transaction.
@@ -564,6 +663,11 @@ impl Cache {
     ) -> Result<()> {
         if metadata_enc.is_empty() {
             return Ok(());
+        }
+        if output_index == Some(u32::MAX) {
+            return Err(LightWalletError::CacheError(
+                "invalid output_index".into(),
+            ));
         }
         if metadata_enc.len() > MAX_OMR_METADATA_ENC_BYTES {
             return Err(LightWalletError::CacheError(format!(
@@ -715,9 +819,19 @@ impl Cache {
 
     /// Drop a clue hint (e.g. its transaction was rejected by darkfid).
     pub fn remove_omr_clue_hint(&self, tx_hash: &[u8; 32]) -> Result<()> {
-        self.omr_clue_hints.remove(tx_hash.as_slice())?;
-        self.omr_clue_hint_meta.remove(tx_hash.as_slice())?;
+        self.delete_omr_clue_hint(tx_hash.as_slice())?;
         Ok(())
+    }
+
+    pub(super) fn delete_omr_clue_hint(&self, key: &[u8]) -> Result<bool> {
+        let removed = self.omr_clue_hints.remove(key)?;
+        self.omr_clue_hint_meta.remove(key)?;
+        if removed.is_some() {
+            self.release_omr_clue_hint_slot();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Remove only specific output indices inserted by one failed SendTransaction call,
@@ -726,22 +840,37 @@ impl Cache {
         if indices.is_empty() {
             return Ok(());
         }
-        let Some(bytes) = self.omr_clue_hints.get(tx_hash.as_slice())? else {
-            return Ok(());
-        };
-        let mut clues = decode_omr_clue_hints(&bytes);
-        let orig_len = clues.len();
-        clues.retain(|(idx, _)| !idx.is_some_and(|i| indices.contains(&i)));
-        if clues.len() == orig_len {
-            return Ok(());
+        loop {
+            let Some(bytes) = self.omr_clue_hints.get(tx_hash.as_slice())? else {
+                return Ok(());
+            };
+            let mut clues = decode_omr_clue_hints(&bytes);
+            let orig_len = clues.len();
+            clues.retain(|(idx, _)| !idx.is_some_and(|i| indices.contains(&i)));
+            if clues.len() == orig_len {
+                return Ok(());
+            }
+            let next = if clues.is_empty() {
+                None
+            } else {
+                Some(encode_omr_clue_hints(&clues))
+            };
+            match self.omr_clue_hints.compare_and_swap(
+                tx_hash.as_slice(),
+                Some(bytes.as_ref()),
+                next.as_deref(),
+            ) {
+                Ok(Ok(())) => {
+                    if next.is_none() {
+                        let _ = self.omr_clue_hint_meta.remove(tx_hash.as_slice());
+                        self.release_omr_clue_hint_slot();
+                    }
+                    return Ok(());
+                }
+                Ok(Err(_)) => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-        if clues.is_empty() {
-            return self.remove_omr_clue_hint(tx_hash);
-        }
-        let stored = encode_omr_clue_hints(&clues);
-        self.omr_clue_hints
-            .insert(tx_hash.as_slice(), stored.as_slice())?;
-        Ok(())
     }
 }
 

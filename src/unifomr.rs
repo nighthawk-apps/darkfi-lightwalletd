@@ -13,8 +13,8 @@ pub use blackhawk_unifomr::*;
 
 // Re-export ownership helpers so callers can use `unifomr::sign_clue_pk_ownership`.
 pub use crate::clue_ownership::{
-    clue_pk_ownership_message, decoy_ownership_proof, directory_attest_message,
-    pad_ownership_proof, sign_clue_pk_ownership, sign_directory_attestation, unpad_ownership_proof,
+    clue_pk_ownership_message, directory_attest_message, pad_ownership_proof,
+    sign_clue_pk_ownership, sign_directory_attestation, unpad_ownership_proof,
     verify_clue_pk_ownership, verify_directory_attestation, CLUE_PK_OWNERSHIP_DOMAIN,
     DIRECTORY_ATTEST_DOMAIN, OWNERSHIP_PROOF_WIRE_LEN,
 };

@@ -32,66 +32,77 @@ impl Cache {
                 "clue key_version 0 is rejected".into(),
             ));
         }
-        let existing = self.omr_clue_pubkeys.get(payment_pubkey.as_slice())?;
-        let mut reserved_slot = false;
-        if let Some(ref existing) = existing {
-            if let Some((stored_version, _stored_proof, stored_clue)) =
-                Self::parse_clue_pubkey_value(existing)
-            {
-                if key_version < stored_version {
-                    return Err(LightWalletError::CacheError(format!(
-                        "stale clue registration: key_version {key_version} < registered {stored_version}"
-                    )));
-                }
-                if key_version == stored_version && stored_clue.as_slice() != clue_pk {
-                    return Err(LightWalletError::CacheError(
-                        "clue public key already registered at this key_version".into(),
-                    ));
-                }
-            }
-        } else {
-            let cap = self.max_clue_pubkey_entries.load(Ordering::Relaxed);
-            let mut cur = self.clue_pubkey_count.load(Ordering::Acquire);
-            loop {
-                if cur >= cap {
-                    return Err(LightWalletError::CacheError(
-                        "clue public key registry is full".into(),
-                    ));
-                }
-                match self.clue_pubkey_count.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
-            reserved_slot = true;
-        }
         let mut value = Vec::with_capacity(8 + 4 + ownership_proof.len() + clue_pk.len());
         value.extend_from_slice(&key_version.to_le_bytes());
         value.extend_from_slice(&(ownership_proof.len() as u32).to_le_bytes());
         value.extend_from_slice(ownership_proof);
         value.extend_from_slice(clue_pk);
-        let prev = match self
-            .omr_clue_pubkeys
-            .insert(payment_pubkey.as_slice(), value)
-        {
-            Ok(prev) => prev,
-            Err(e) => {
-                if reserved_slot {
-                    self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
+
+        let mut reserved_slot = false;
+        loop {
+            let existing = self.omr_clue_pubkeys.get(payment_pubkey.as_slice())?;
+            if let Some(ref existing_bytes) = existing {
+                if let Some((stored_version, _stored_proof, stored_clue)) =
+                    Self::parse_clue_pubkey_value(existing_bytes)
+                {
+                    if key_version < stored_version {
+                        if reserved_slot {
+                            self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        return Err(LightWalletError::CacheError(format!(
+                            "stale clue registration: key_version {key_version} < registered {stored_version}"
+                        )));
+                    }
+                    if key_version == stored_version && stored_clue.as_slice() != clue_pk {
+                        if reserved_slot {
+                            self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        return Err(LightWalletError::CacheError(
+                            "clue public key already registered at this key_version".into(),
+                        ));
+                    }
                 }
-                return Err(e.into());
+            } else if !reserved_slot {
+                let cap = self.max_clue_pubkey_entries.load(Ordering::Relaxed);
+                let mut cur = self.clue_pubkey_count.load(Ordering::Acquire);
+                loop {
+                    if cur >= cap {
+                        return Err(LightWalletError::CacheError(
+                            "clue public key registry is full".into(),
+                        ));
+                    }
+                    match self.clue_pubkey_count.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                reserved_slot = true;
             }
-        };
-        if reserved_slot && prev.is_some() {
-            // Raced with a concurrent insert of the same key; release our extra count.
-            self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
-        } else if !reserved_slot && prev.is_none() {
-            self.clue_pubkey_count.fetch_add(1, Ordering::AcqRel);
+
+            match self.omr_clue_pubkeys.compare_and_swap(
+                payment_pubkey.as_slice(),
+                existing.as_deref(),
+                Some(value.as_slice()),
+            ) {
+                Ok(Ok(())) => {
+                    if reserved_slot && existing.is_some() {
+                        self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    break;
+                }
+                Ok(Err(_)) => continue,
+                Err(e) => {
+                    if reserved_slot {
+                        self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    return Err(e.into());
+                }
+            }
         }
         Ok(())
     }
@@ -110,23 +121,18 @@ impl Cache {
     /// Parse stored clue-directory value → `(key_version, ownership_proof, clue_pk)`.
     ///
     /// Format: `key_version u64 LE || proof_len u32 LE || proof || clue_pk`.
-    /// Older rows may start with the `b"v3"` tag; those bytes are skipped.
     pub(super) fn parse_clue_pubkey_value(v: &[u8]) -> Option<(u64, Vec<u8>, Vec<u8>)> {
-        let v = if v.len() >= 2 && &v[..2] == b"v3" {
-            &v[2..]
-        } else {
-            v
-        };
         if v.len() < 8 + 4 {
             return None;
         }
         let key_version = u64::from_le_bytes(v[0..8].try_into().ok()?);
         let proof_len = u32::from_le_bytes(v[8..12].try_into().ok()?) as usize;
-        if 12 + proof_len > v.len() {
+        let end = 12usize.checked_add(proof_len)?;
+        if end > v.len() {
             return None;
         }
-        let proof = v[12..12 + proof_len].to_vec();
-        let clue = v[12 + proof_len..].to_vec();
+        let proof = v[12..end].to_vec();
+        let clue = v[end..].to_vec();
         if clue.is_empty() || proof.is_empty() {
             return None;
         }
@@ -256,8 +262,22 @@ impl Cache {
             }
         }
         for key in expired {
-            self.omr_clue_hints.remove(key.as_slice())?;
-            self.omr_clue_hint_meta.remove(key.as_slice())?;
+            self.delete_omr_clue_hint(key.as_slice())?;
+        }
+
+        // Sweep orphan clue hints that lack TTL meta (crash between meta and hint).
+        let mut orphan_hints = Vec::new();
+        for item in self.omr_clue_hints.iter() {
+            let (key, _) = item?;
+            if self.omr_clue_hint_meta.get(key.as_ref())?.is_none() {
+                orphan_hints.push(key.to_vec());
+            }
+        }
+        for key in orphan_hints {
+            if self.omr_clue_hint_meta.get(key.as_slice())?.is_some() {
+                continue;
+            }
+            self.delete_omr_clue_hint(key.as_slice())?;
         }
 
         let mut expired_meta = Vec::new();
@@ -298,8 +318,7 @@ impl Cache {
         if !omr_hint_meta_expired(value.as_ref(), omr_hint_unix_now()) {
             return Ok(false);
         }
-        self.omr_clue_hints.remove(tx_hash.as_slice())?;
-        self.omr_clue_hint_meta.remove(tx_hash.as_slice())?;
+        self.delete_omr_clue_hint(tx_hash.as_slice())?;
         Ok(true)
     }
 
@@ -342,8 +361,7 @@ impl Cache {
                 if let Some(stored_bytes) = self.omr_clue_hints.get(tx_hash.as_slice())? {
                     let clues = decode_omr_clue_hints(&stored_bytes);
                     if clues.is_empty() || clues.iter().all(|(_, c)| c.is_empty()) {
-                        self.omr_clue_hints.remove(tx_hash.as_slice())?;
-                        self.omr_clue_hint_meta.remove(tx_hash.as_slice())?;
+                        self.delete_omr_clue_hint(tx_hash.as_slice())?;
                     } else {
                         for (output_index, clue) in clues {
                             if clue.is_empty() {
@@ -457,11 +475,14 @@ pub(super) fn decode_omr_clue_hints(stored: &[u8]) -> Vec<(Option<u32>, Vec<u8>)
     while rest.len() >= 8 {
         let idx = u32::from_le_bytes(rest[0..4].try_into().unwrap_or([0; 4]));
         let len = u32::from_le_bytes(rest[4..8].try_into().unwrap_or([0; 4])) as usize;
-        if rest.len() < 8 + len {
+        let Some(end) = 8usize.checked_add(len) else {
+            break;
+        };
+        if rest.len() < end {
             break;
         }
-        let clue = rest[8..8 + len].to_vec();
-        rest = &rest[8 + len..];
+        let clue = rest[8..end].to_vec();
+        rest = &rest[end..];
         let index = if idx == u32::MAX { None } else { Some(idx) };
         out.push((index, clue));
     }

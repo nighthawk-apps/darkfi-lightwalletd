@@ -16,9 +16,10 @@ use darkfi_lightwalletd::proto::{
     CluePublicKeyRegistration, DetectionKeyChunk, Empty, PaymentPubkey,
 };
 use darkfi_lightwalletd::unifomr::{
-    build_omr_clue_from_pk, clue_keypair_from_wallet, clue_public_key_wire_len,
+    build_omr_clue_from_pk, clue_keypair_from_wallet, clue_public_key_wire_len, decoy_key_version,
     deserialize_public_key, serialize_public_key, sign_clue_pk_ownership, unpack_slot_heights,
-    verify_clue_pk_ownership, verify_directory_attestation, UnifOmrClient, SCHEME_UNIFOMR,
+    unpad_ownership_proof, verify_clue_pk_ownership, verify_directory_attestation, UnifOmrClient,
+    SCHEME_UNIFOMR,
 };
 use darkfi_sdk::crypto::Keypair;
 
@@ -79,10 +80,7 @@ async fn register(
     pay: &[u8; 32],
     clue_pk: &[u8],
 ) -> Result<(), String> {
-    let key_version = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(1);
+    let key_version = decoy_key_version();
     let ownership_proof = sign_clue_pk_ownership(pay_sk, network, key_version, pay, clue_pk);
     client
         .register_clue_public_key(CluePublicKeyRegistration {
@@ -149,13 +147,14 @@ fn expect_registered_clue(
         fail(label, &format!("directory attestation verify failed: {e}"));
         return;
     }
-    if verify_clue_pk_ownership(network, key_version, payment_pk, clue_pk, ownership_proof).is_ok()
-    {
-        fail(
-            label,
-            "lookup proof must not verify as a payment-key Schnorr",
-        );
-        return;
+    if let Ok(raw_proof) = unpad_ownership_proof(ownership_proof) {
+        if verify_clue_pk_ownership(network, key_version, payment_pk, clue_pk, raw_proof).is_ok() {
+            fail(
+                label,
+                "lookup proof must not verify as a payment-key Schnorr",
+            );
+            return;
+        }
     }
     match deserialize_public_key(clue_pk) {
         Ok(pk) => {
@@ -225,10 +224,11 @@ fn expect_decoy_no_leak(
         );
         return;
     }
-    if verify_clue_pk_ownership(network, key_version, payment_pk, clue_pk, ownership_proof).is_ok()
-    {
-        fail(label, "decoy must not verify as a payment-key Schnorr");
-        return;
+    if let Ok(raw_proof) = unpad_ownership_proof(ownership_proof) {
+        if verify_clue_pk_ownership(network, key_version, payment_pk, clue_pk, raw_proof).is_ok() {
+            fail(label, "decoy must not verify as a payment-key Schnorr");
+            return;
+        }
     }
     match deserialize_public_key(clue_pk) {
         Ok(_) => pass(label),

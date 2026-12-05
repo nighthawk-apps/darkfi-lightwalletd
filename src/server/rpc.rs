@@ -418,6 +418,16 @@ impl DarkFiLightWallet for LightWalletService {
                 MAX_EXTRA_OMR_CLUES
             )));
         }
+        if req.omr_clue_output_index == u32::MAX
+            && (!req.omr_clue.is_empty()
+                || !req.omr_metadata_enc.is_empty()
+                || req.data.starts_with(crate::omr_envelope::OMR_ENVELOPE_TAG))
+        {
+            return Err(Status::invalid_argument("invalid output_index"));
+        }
+        if req.extra_omr_clues.iter().any(|c| c.output_index == u32::MAX) {
+            return Err(Status::invalid_argument("invalid output_index"));
+        }
         let (tx_data, mut omr_clue, mut metadata_enc) =
             if req.data.starts_with(crate::omr_envelope::OMR_ENVELOPE_TAG) {
                 let env = crate::omr_envelope::parse_envelope(&req.data).ok_or_else(|| {
@@ -1016,6 +1026,9 @@ impl DarkFiLightWallet for LightWalletService {
                 "omr_clue and omr_metadata_enc cannot both be empty",
             ));
         }
+        if req.omr_clue_output_index == u32::MAX {
+            return Err(Status::invalid_argument("invalid output_index"));
+        }
         if req.omr_metadata_enc.len() > MAX_OMR_METADATA_ENC_BYTES {
             return Err(Status::invalid_argument(format!(
                 "omr_metadata_enc too large: {} bytes (max {MAX_OMR_METADATA_ENC_BYTES})",
@@ -1099,10 +1112,11 @@ impl DarkFiLightWallet for LightWalletService {
         }
         #[cfg(feature = "unifomr")]
         {
-            let _stream_guard = self.acquire_stream_guard()?;
             let peer = self.peer_rate_ip(&request);
+            let slot = self.begin_detection_key_upload(peer)?;
+            let _stream_guard = self.acquire_stream_guard()?;
             let upload = self
-                .read_detection_key_upload(request.into_inner(), peer, true)
+                .read_detection_key_upload(request.into_inner(), peer, slot, true)
                 .await?;
             let _reservation = upload.reservation;
             let permit = self.acquire_fhe_permit().await?;
@@ -1128,10 +1142,11 @@ impl DarkFiLightWallet for LightWalletService {
         }
         #[cfg(feature = "unifomr")]
         {
-            let _stream_guard = self.acquire_stream_guard()?;
             let peer = self.peer_rate_ip(&request);
+            let slot = self.begin_detection_key_upload(peer)?;
+            let _stream_guard = self.acquire_stream_guard()?;
             let upload = self
-                .read_detection_key_upload(request.into_inner(), peer, false)
+                .read_detection_key_upload(request.into_inner(), peer, slot, false)
                 .await?;
             let _reservation = upload.reservation;
             let network_byte = self.network_byte;
@@ -1143,8 +1158,15 @@ impl DarkFiLightWallet for LightWalletService {
                 ));
             }
             let raw_bytes: usize = upload.keys.iter().map(|k| k.len()).sum();
+            let estimated_parsed_bytes =
+                (upload.keys.len() as u64).saturating_mul(detection_pool::ESTIMATED_PARSED_KEY_BYTES);
             self.pool_lock()?
-                .can_accept_for_peer(raw_bytes, max_total_bytes, detection_pool::unix_now())
+                .can_accept_parsed_bytes(
+                    raw_bytes,
+                    estimated_parsed_bytes,
+                    max_total_bytes,
+                    detection_pool::unix_now(),
+                )
                 .map_err(|e| match e {
                     PoolReject::Full => Status::resource_exhausted("detection key pool is full"),
                     PoolReject::TooLarge => {
@@ -1394,8 +1416,10 @@ impl DarkFiLightWallet for LightWalletService {
         #[cfg(feature = "unifomr")]
         {
             const STREAM_BATCH_LIMBS: usize = 32;
+            const MAX_PIR_STREAM_DURATION: Duration = Duration::from_secs(300);
 
             let peer = self.peer_rate_ip(&request);
+            self.check_pir_rate_limit(peer)?;
             let req = request.into_inner();
 
             if req.query_ciphertexts.is_empty() {
@@ -1442,12 +1466,15 @@ impl DarkFiLightWallet for LightWalletService {
                     crate::pir_server::MAX_PIR_LIMBS
                 )));
             }
-            // Charge proportionally to requested limbs so a max-size 32,768-limb
-            // stream consumes a full 4,096-unit burst instead of 1 unit.
+            // Charge proportionally to requested limbs × stripes so a multi-stripe
+            // burst cannot amplify BFV evaluations beyond the PIR rate budget.
             let rate_cost = (limb_count.min(u32::MAX as usize) as u32)
+                .saturating_mul(num_stripes as u32)
                 .div_ceil(8)
                 .max(1);
-            self.check_pir_rate_limit_n(peer, rate_cost)?;
+            if rate_cost > 1 {
+                self.check_pir_rate_limit_n(peer, rate_cost - 1)?;
+            }
             let stream_guard = self.acquire_stream_guard()?;
             let pir_slot = self.begin_pir(peer)?;
             let tip = self
@@ -1462,16 +1489,18 @@ impl DarkFiLightWallet for LightWalletService {
                 )));
             }
 
-            let permit = self.acquire_pir_permit().await?;
+            let parse_permit = self.acquire_pir_permit().await?;
             let cache = Arc::clone(&self.cache);
             let pir_windows = Arc::clone(&self.pir_windows);
             let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
             let metrics = Arc::clone(&self.metrics);
+            let pir_permits = Arc::clone(&self.pir_permits);
             let queries = req.query_ciphertexts;
 
             let (payloads, server, parsed) = tokio::task::spawn_blocking({
                 let fhe_pool = Arc::clone(&fhe_pool);
                 move || {
+                    let _permit = parse_permit;
                     let end_hash = pir_window_end_hash(&cache, end);
                     let cached = pir_windows
                         .lock()
@@ -1512,22 +1541,53 @@ impl DarkFiLightWallet for LightWalletService {
 
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             tokio::spawn(async move {
-                let _permit = permit;
                 let _pir_slot = pir_slot;
                 let _stream_guard = stream_guard;
                 let started = Instant::now();
+                let stream_deadline = tokio::time::Instant::now() + MAX_PIR_STREAM_DURATION;
                 let mut sent_limbs = 0usize;
                 let mut batch_start = limb_start;
                 while batch_start < limb_end {
                     if tx.is_closed() {
                         break;
                     }
+                    if tokio::time::Instant::now() >= stream_deadline {
+                        let _ = send_stream(
+                            &tx,
+                            Err(Status::deadline_exceeded("PIR stream exceeded deadline")),
+                        )
+                        .await;
+                        break;
+                    }
                     let batch_end = (batch_start + STREAM_BATCH_LIMBS).min(limb_end);
+                    let batch_permit = match tokio::time::timeout(
+                        FHE_PERMIT_WAIT,
+                        Arc::clone(&pir_permits).acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(_)) => {
+                            let _ =
+                                send_stream(&tx, Err(Status::unavailable("PIR workers unavailable")))
+                                    .await;
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = send_stream(
+                                &tx,
+                                Err(Status::unavailable("timed out waiting for a PIR worker")),
+                            )
+                            .await;
+                            break;
+                        }
+                    };
                     let payloads = Arc::clone(&payloads);
                     let server = Arc::clone(&server);
                     let parsed = Arc::clone(&parsed);
                     let fhe_pool = Arc::clone(&fhe_pool);
                     let rows = match tokio::task::spawn_blocking(move || {
+                        let _permit = batch_permit;
                         let limb_dbs: Vec<Vec<u64>> = (batch_start..batch_end)
                             .map(|idx| crate::pir_server::limb_column(&payloads, idx))
                             .collect();
@@ -1672,21 +1732,27 @@ impl DarkFiLightWallet for LightWalletService {
                 .cache
                 .get_clue_public_key_entry(&pk)
                 .map_err(cache_status)?;
+            let pepper = self
+                .cache
+                .get_or_create_clue_dir_pepper()
+                .map_err(cache_status)?;
+            let pk_c = pk;
+            // Always run decoy keygen on spawn_blocking for both hits and misses
+            // so CPU load or blocking-pool contention does not leak registration.
+            let decoy = tokio::task::spawn_blocking(move || {
+                crate::unifomr::decoy_clue_public_key(&pk_c, &pepper)
+            })
+            .await
+            .map_err(|e| {
+                tracing::error!(target: "lightwalletd::server", "decoy keygen join error: {e}");
+                Status::internal("clue directory lookup failed")
+            })?;
             match registered {
-                Some((ver, _stored_proof, real)) => (real, ver),
-                None => {
-                    let pepper = self
-                        .cache
-                        .get_or_create_clue_dir_pepper()
-                        .map_err(cache_status)?;
-                    let pk_c = pk;
-                    let clue = tokio::task::spawn_blocking(move || {
-                        crate::unifomr::decoy_clue_public_key(&pk_c, &pepper)
-                    })
-                    .await
-                    .map_err(|e| Status::internal(format!("decoy keygen join error: {e}")))?;
-                    (clue, crate::unifomr::decoy_key_version())
+                Some((ver, _stored_proof, real)) => {
+                    drop(decoy);
+                    (real, ver)
                 }
+                None => (decoy, crate::unifomr::decoy_key_version()),
             }
         };
         #[cfg(not(feature = "unifomr"))]

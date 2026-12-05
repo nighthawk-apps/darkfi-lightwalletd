@@ -177,4 +177,6 @@ pub struct Cache {
     pub(super) omr_metadata_enc_count: AtomicUsize,
     /// Maximum number of distinct tx hashes permitted in `omr_metadata_enc`.
     pub(super) max_omr_metadata_enc_entries: AtomicUsize,
+    /// Approximate live entry count in `omr_clue_hints` (avoids O(N) sled scans on insert).
+    pub(super) omr_clue_hints_count: AtomicUsize,
 }

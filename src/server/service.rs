@@ -594,38 +594,33 @@ impl LightWalletService {
 
     #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
-    pub(super) fn reserve_upload(
+    pub(super) fn begin_detection_key_upload(&self, peer: IpAddr) -> Result<SlotGuard, Status> {
+        self.check_omr_rate_limit(peer, 1)?;
+        Self::try_slot(&self.upload_slots, peer, self.max_uploads_per_ip).map_err(|_| {
+            Status::resource_exhausted(
+                "too many concurrent detection-key uploads from this address",
+            )
+        })
+    }
+
+    #[cfg(feature = "unifomr")]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn reserve_upload_bytes(
         &self,
-        peer: IpAddr,
-        num_keys: u32,
-    ) -> Result<UploadReservation, Status> {
-        // Total buffered upload bytes are capped at `max_detection_keys_total_bytes`.
-        let declared = (num_keys as usize)
-            .saturating_mul(self.max_detection_key_bytes)
-            .min(self.max_detection_keys_total_bytes);
-        let declared = u32::try_from(declared).map_err(|_| {
+        bytes: usize,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Status> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let count = u32::try_from(bytes).map_err(|_| {
             Status::resource_exhausted("detection-key upload exceeds the byte budget")
         })?;
-        if declared == 0 {
-            return Err(Status::resource_exhausted(
-                "detection-key upload exceeds the byte budget",
-            ));
-        }
-        let slot =
-            Self::try_slot(&self.upload_slots, peer, self.max_uploads_per_ip).map_err(|_| {
-                Status::resource_exhausted(
-                    "too many concurrent detection-key uploads from this address",
-                )
-            })?;
-        let bytes = Arc::clone(&self.upload_bytes)
-            .try_acquire_many_owned(declared)
+        let permit = Arc::clone(&self.upload_bytes)
+            .try_acquire_many_owned(count)
             .map_err(|_| {
                 Status::resource_exhausted("detection-key upload byte budget exhausted")
             })?;
-        Ok(UploadReservation {
-            _bytes: bytes,
-            _slot: slot,
-        })
+        Ok(Some(permit))
     }
 
     #[cfg(feature = "unifomr")]
@@ -810,18 +805,35 @@ impl LightWalletService {
                 }
             }
         }
-        let notes = cache
-            .get_encrypted_notes_range(start, end)
-            .map_err(cache_status)?;
+        let mut prev: Option<CompactBlock> = None;
         let expected = (end.saturating_sub(start)).saturating_add(1) as usize;
-        if notes.len() != expected
-            || cache
-                .get_compact_block(end)
+        let mut notes = Vec::with_capacity(expected.min(1024));
+        for height in start..=end {
+            let block = cache
+                .get_compact_block(height)
                 .map_err(cache_status)?
-                .is_none()
-        {
-            return Err(Status::aborted("chain discontinuity during OMR clue read"));
+                .ok_or_else(|| Status::aborted("chain discontinuity during OMR clue read"))?;
+            if let Some(ref p) = prev {
+                check_successor(p, &block)?;
+            }
+            let block_notes = block
+                .txs
+                .iter()
+                .flat_map(|tx| {
+                    tx.outputs.iter().map(|o| crate::omr_detector::NoteForDetection {
+                        encrypted_note: if o.omr_clue.is_empty() {
+                            o.encrypted_note.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        omr_clue: o.omr_clue.clone(),
+                    })
+                })
+                .collect();
+            notes.push((height, block_notes));
+            prev = Some(block);
         }
+        drop(prev);
         let end_hash_after = cache
             .get_block_hash(end)
             .map_err(cache_status)?
@@ -830,13 +842,29 @@ impl LightWalletService {
             return Err(Status::aborted("chain tip shifted during OMR clue read"));
         }
         let clue_notes = crate::unifomr::block_notes_from_detection(&notes);
+        drop(notes);
         let (mut messages, mut slot_heights) = crate::unifomr::flatten_messages(&clue_notes);
+        drop(clue_notes);
         let truncated =
-            crate::unifomr::cap_messages_to_whole_heights(&mut messages, &mut slot_heights);
+            crate::unifomr::cap_messages_to_whole_heights(&mut messages, &mut slot_heights)
+                .map_err(|e| {
+                    tracing::warn!(
+                        target: "lightwalletd::server",
+                        "OMR window message cap exceeded ({start}..={end}): {e}"
+                    );
+                    Status::resource_exhausted("OMR window message cap exceeded")
+                })?;
         let slot_heights_wire = crate::unifomr::pack_slot_heights(&slot_heights);
+        drop(slot_heights);
         let prepared = fhe_pool
             .install(|| detector.prepare_window(&messages))
-            .map_err(|e| Status::internal(format!("prepare UnifOMR window: {e}")))?;
+            .map_err(|e| {
+                tracing::error!(
+                    target: "lightwalletd::server",
+                    "prepare UnifOMR window failed ({start}..={end}): {e}"
+                );
+                Status::internal("failed to prepare UnifOMR window")
+            })?;
         let window = Arc::new(FlattenedClueWindow {
             prepared: Arc::new(prepared),
             slot_heights_wire,
@@ -902,14 +930,16 @@ impl LightWalletService {
         let cache = Arc::clone(&self.cache);
         let clue_windows = Arc::clone(&self.clue_windows);
         let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
-        let metrics = Arc::clone(&self.metrics);
         let network_byte = self.network_byte;
+        let started = Instant::now();
+        #[allow(clippy::result_large_err)]
         let (encrypted_digest, truncated, slot_heights_wire) =
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let started = Instant::now();
-                let detector = crate::unifomr::UnifOmrDetector::new(network_byte)
-                    .map_err(|e| e.to_string())?;
+                let detector = crate::unifomr::UnifOmrDetector::new(network_byte).map_err(|e| {
+                    tracing::error!(target: "lightwalletd::server", "UnifOMR init error: {e}");
+                    Status::internal("UnifOMR detector initialization failed")
+                })?;
                 let window = match eval_end {
                     Some(eval_end) => Self::cached_flattened_clues_from(
                         &cache,
@@ -918,10 +948,15 @@ impl LightWalletService {
                         &fhe_pool,
                         start,
                         eval_end,
-                    )
-                    .map_err(|s| s.message().to_string())?,
+                    )?,
                     None => {
-                        let empty_prepared = detector.prepare_window(&[])?;
+                        let empty_prepared = detector.prepare_window(&[]).map_err(|e| {
+                            tracing::error!(
+                                target: "lightwalletd::server",
+                                "UnifOMR empty prepare error: {e}"
+                            );
+                            Status::internal("failed to prepare empty UnifOMR window")
+                        })?;
                         Arc::new(FlattenedClueWindow {
                             prepared: Arc::new(empty_prepared),
                             slot_heights_wire: Vec::new(),
@@ -929,32 +964,37 @@ impl LightWalletService {
                         })
                     }
                 };
-                let digest = fhe_pool.install(|| -> Result<Vec<u8>, String> {
-                    if parsed_keys.len() == 1 {
-                        detector
-                            .evaluate_prepared(&parsed_keys[0], &window.prepared)
-                            .map_err(String::from)
-                    } else {
-                        let mut out = Vec::new();
-                        for key in &parsed_keys {
-                            let d = detector.evaluate_prepared(key, &window.prepared)?;
-                            out.extend_from_slice(&(d.len() as u32).to_le_bytes());
-                            out.extend_from_slice(&d);
+                let digest = fhe_pool
+                    .install(|| -> Result<Vec<u8>, String> {
+                        if parsed_keys.len() == 1 {
+                            detector
+                                .evaluate_prepared(&parsed_keys[0], &window.prepared)
+                                .map_err(String::from)
+                        } else {
+                            let mut out = Vec::new();
+                            for key in &parsed_keys {
+                                let d = detector.evaluate_prepared(key, &window.prepared)?;
+                                out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+                                out.extend_from_slice(&d);
+                            }
+                            Ok(out)
                         }
-                        Ok(out)
-                    }
-                })?;
-                let elapsed = started.elapsed();
-                metrics.record_omr_digest(elapsed.as_millis() as u64);
-                const MIN_RESPONSE_TIME: Duration = Duration::from_millis(100);
-                if elapsed < MIN_RESPONSE_TIME {
-                    std::thread::sleep(MIN_RESPONSE_TIME - elapsed);
-                }
-                Ok::<_, String>((digest, window.truncated, window.slot_heights_wire.clone()))
+                    })
+                    .map_err(|e| Status::invalid_argument(format!("UnifOMR detection error: {e}")))?;
+                Ok::<_, Status>((digest, window.truncated, window.slot_heights_wire.clone()))
             })
             .await
-            .map_err(|e| Status::internal(format!("UnifOMR worker join error: {e}")))?
-            .map_err(|e| Status::invalid_argument(format!("UnifOMR detection error: {e}")))?;
+            .map_err(|e| {
+                tracing::error!(target: "lightwalletd::server", "UnifOMR worker join error: {e}");
+                Status::internal("UnifOMR worker failed")
+            })??;
+
+        let elapsed = started.elapsed();
+        self.metrics.record_omr_digest(elapsed.as_millis() as u64);
+        const MIN_RESPONSE_TIME: Duration = Duration::from_millis(100);
+        if elapsed < MIN_RESPONSE_TIME {
+            tokio::time::sleep(MIN_RESPONSE_TIME - elapsed).await;
+        }
 
         Ok(proto::OmrDigestResponse {
             encrypted_digest,
@@ -971,6 +1011,7 @@ impl LightWalletService {
         &self,
         mut stream: tonic::Streaming<proto::DetectionKeyChunk>,
         peer: IpAddr,
+        slot: SlotGuard,
         enforce_range: bool,
     ) -> Result<DetectionKeyUpload, Status> {
         use tokio_stream::StreamExt;
@@ -984,7 +1025,7 @@ impl LightWalletService {
         let mut total_key_bytes = 0usize;
         let mut chunk_count = 0usize;
         const MAX_DETECTION_CHUNKS: usize = 4096;
-        let mut reservation: Option<UploadReservation> = None;
+        let mut byte_permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
         let upload_deadline_secs = self.upload_deadline.as_secs();
         let deadline = tokio::time::Instant::now() + self.upload_deadline;
 
@@ -995,11 +1036,16 @@ impl LightWalletService {
                     "UnifOMR detection-key upload exceeded {upload_deadline_secs}s"
                 )));
             }
-            let wait = DETECTION_KEY_CHUNK_IDLE_TIMEOUT.min(remaining);
+            let idle_cap = if header_received {
+                DETECTION_KEY_CHUNK_IDLE_TIMEOUT
+            } else {
+                FIRST_CHUNK_IDLE_TIMEOUT
+            };
+            let wait = idle_cap.min(remaining);
             let next = tokio::time::timeout(wait, stream.next())
                 .await
                 .map_err(|_| {
-                    if wait < DETECTION_KEY_CHUNK_IDLE_TIMEOUT {
+                    if wait < idle_cap {
                         Status::deadline_exceeded(format!(
                             "UnifOMR detection-key upload exceeded {upload_deadline_secs}s"
                         ))
@@ -1033,8 +1079,9 @@ impl LightWalletService {
                 if enforce_range {
                     reject_oversized_window(start, end)?;
                 }
-                self.check_omr_rate_limit(peer, num_keys)?;
-                reservation = Some(self.reserve_upload(peer, num_keys)?);
+                if num_keys > 1 {
+                    self.check_omr_rate_limit(peer, num_keys - 1)?;
+                }
                 keys.reserve(num_keys as usize);
             } else if chunk.data.is_empty() && !chunk.key_done {
                 return Err(Status::invalid_argument(
@@ -1049,6 +1096,9 @@ impl LightWalletService {
                      (max {})",
                     self.max_detection_keys_total_bytes
                 )));
+            }
+            if let Some(permit) = self.reserve_upload_bytes(chunk.data.len())? {
+                byte_permits.push(permit);
             }
             current_key.extend_from_slice(&chunk.data);
 
@@ -1102,7 +1152,10 @@ impl LightWalletService {
         // The upload is network I/O. The FHE permit is taken by the caller
         // after this returns, so a slow body cannot pin a worker slot.
         // `reservation` is held by the caller until the buffered keys are done.
-        let reservation = reservation.ok_or_else(|| Status::invalid_argument("Empty stream"))?;
+        let reservation = UploadReservation {
+            _bytes: byte_permits,
+            _slot: slot,
+        };
         Ok(DetectionKeyUpload {
             start,
             end,

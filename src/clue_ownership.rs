@@ -51,13 +51,6 @@ pub fn unpad_ownership_proof(wire: &[u8]) -> Result<&[u8], String> {
     Ok(&wire[2..2 + len])
 }
 
-/// Random decoy proof blob (same length as padded real proofs).
-pub fn decoy_ownership_proof() -> Vec<u8> {
-    let mut out = vec![0u8; OWNERSHIP_PROOF_WIRE_LEN];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut out);
-    out
-}
-
 /// Build the signed message for RegisterCluePublicKey ownership proofs.
 ///
 /// `domain || network || key_version (u64 LE) || payment_pubkey || clue_public_key`

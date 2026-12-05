@@ -62,6 +62,9 @@ pub(super) const MAX_DETECTION_KEY_BYTES: usize = 40 * 1024 * 1024;
 pub(super) const MAX_DETECTION_KEYS_TOTAL_BYTES: usize = 80 * 1024 * 1024;
 /// Concurrent FHE worker slots (GetUnifOmrDigest / FetchPirBatch).
 pub(super) const DEFAULT_FHE_PERMITS: usize = 2;
+/// Max wait for the first DetectionKeyChunk before header is parsed.
+#[cfg(feature = "unifomr")]
+pub(super) const FIRST_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Max wait for the next DetectionKeyChunk. The FHE permit is not held
 /// during this read; a slow client must not occupy a worker slot.
 #[cfg(feature = "unifomr")]
@@ -386,21 +389,53 @@ pub(super) fn digest_evaluable_end(
     Ok((Some(last), tip >= end))
 }
 
-/// Decoy clue key of the same wire length as a real UnifOMR public key.
+/// Decoy clue key of the same wire length and format as a real UnifOMR v2 public key.
 ///
-/// Default builds cannot run BFV keygen. A 32-byte hash would still tell a
-/// network observer that the address is unregistered.
+/// Default builds cannot run BFV keygen, so we emit a structurally valid
+/// v2 header (`[0x02, 0x05, 0x00, 0x04]`), 32-byte `a_seed`, and 1024
+/// coefficients `< CLUE_Q (1_032_193)` packed 20-bit LE.
 #[cfg_attr(feature = "unifomr", allow(dead_code))]
 pub(super) fn padded_decoy_clue_public_key(
     payment_pubkey: &[u8; 32],
     pepper: &[u8; 32],
 ) -> Vec<u8> {
+    const CLUE_Q: u32 = 1_032_193;
+    const CLUE_N: usize = 1024;
+    // Rejection-sampling threshold for uniform 32-bit -> [0, CLUE_Q).
+    const REJECT_THRESHOLD: u32 = (u32::MAX / CLUE_Q) * CLUE_Q;
+
     let mut hasher = blake3::Hasher::new_keyed(pepper);
-    hasher.update(b"unifomr-clue-decoy-v1");
+    hasher.update(b"unifomr-clue-decoy-v2");
     hasher.update(payment_pubkey);
-    let mut dummy = vec![0u8; CLUE_PUBLIC_KEY_WIRE_LEN];
-    hasher.finalize_xof().fill(&mut dummy);
-    dummy
+    let mut xof = hasher.finalize_xof();
+
+    let mut out = Vec::with_capacity(CLUE_PUBLIC_KEY_WIRE_LEN);
+    // [CLUE_VERSION=2, SCHEME_UNIFOMR=5, CLUE_N=1024u16 LE]
+    out.extend_from_slice(&[0x02, 0x05, 0x00, 0x04]);
+
+    let mut a_seed = [0u8; 32];
+    xof.fill(&mut a_seed);
+    out.extend_from_slice(&a_seed);
+
+    let mut coeffs = [0u32; CLUE_N];
+    let mut buf = [0u8; 4];
+    for c in &mut coeffs {
+        loop {
+            xof.fill(&mut buf);
+            let word = u32::from_le_bytes(buf);
+            if word < REJECT_THRESHOLD {
+                *c = word % CLUE_Q;
+                break;
+            }
+        }
+    }
+
+    for pair in coeffs.as_chunks::<2>().0 {
+        let packed: u64 = (pair[0] as u64) | ((pair[1] as u64) << 20);
+        out.extend_from_slice(&packed.to_le_bytes()[..5]);
+    }
+    debug_assert_eq!(out.len(), CLUE_PUBLIC_KEY_WIRE_LEN);
+    out
 }
 
 /// Expand `[start, end]` into a padded bucket the server will accept.
@@ -1186,27 +1221,33 @@ pub(super) fn load_pir_window_payloads(
     start: u32,
     end: u32,
 ) -> Result<Arc<Vec<Vec<u8>>>, Status> {
-    let blocks = cache
-        .get_compact_blocks_range(start, end)
-        .map_err(cache_status)?;
-    let expected = (end.saturating_sub(start)).saturating_add(1) as usize;
-    if blocks.len() != expected {
-        return Err(Status::aborted("chain discontinuity during PIR read"));
+    if start > end {
+        return Err(Status::invalid_argument(format!(
+            "Invalid height range: start={start} > end={end}"
+        )));
     }
+    let expected = (end.saturating_sub(start)).saturating_add(1) as usize;
+    let mut payloads = Vec::with_capacity(expected.min(1024));
     let mut prev: Option<CompactBlock> = None;
-    let mut payloads = Vec::with_capacity(blocks.len());
-    for block in blocks {
+    let mut encoded_total: usize = 0;
+
+    for height in start..=end {
+        let block = cache
+            .get_compact_block(height)
+            .map_err(cache_status)?
+            .ok_or_else(|| Status::aborted("chain discontinuity during PIR read"))?;
         if let Some(ref p) = prev {
             check_successor(p, &block)?;
         }
-        payloads.push(encode_compact_block_for_pir(&block));
+        let encoded = encode_compact_block_for_pir(&block);
+        encoded_total = encoded_total.saturating_add(encoded.len());
+        if encoded_total > MAX_PIR_WINDOW_ENCODED_BYTES {
+            return Err(Status::resource_exhausted(format!(
+                "PIR window encoded size {encoded_total} exceeds {MAX_PIR_WINDOW_ENCODED_BYTES}"
+            )));
+        }
+        payloads.push(encoded);
         prev = Some(block);
-    }
-    let encoded_total: usize = payloads.iter().map(|p| p.len()).sum();
-    if encoded_total > MAX_PIR_WINDOW_ENCODED_BYTES {
-        return Err(Status::resource_exhausted(format!(
-            "PIR window encoded size {encoded_total} exceeds {MAX_PIR_WINDOW_ENCODED_BYTES}"
-        )));
     }
     Ok(Arc::new(payloads))
 }
@@ -1233,7 +1274,7 @@ pub(super) enum TipFactValue {
 
 #[cfg(feature = "unifomr")]
 pub(super) struct UploadReservation {
-    pub(super) _bytes: tokio::sync::OwnedSemaphorePermit,
+    pub(super) _bytes: Vec<tokio::sync::OwnedSemaphorePermit>,
     pub(super) _slot: SlotGuard,
 }
 
