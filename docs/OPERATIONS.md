@@ -74,10 +74,10 @@ max_streams_per_conn = 256
 Every 60 seconds, `darkfi-lightwalletd` emits a lock-free `INFO` summary line:
 
 ```text
-INFO lightwalletd::metrics: summary: rpc_requests=1420 (+84) rate_limited=0 (+0) active_streams=2 tip_height=91840 tip_age=7s
+INFO lightwalletd::metrics: summary: rpc_requests=1420 (+84) rate_limited=0 (+0) active_streams=2 stream_rejected=0 sendtx_rejected=0 tip_height=91840 tip_age=7s
 ```
 
-- Watch `rate_limited` deltas during tester bursts; raise `rpc_rate_limit_per_min` if legitimate wallets hit `RESOURCE_EXHAUSTED`.
+- Watch `rate_limited`, `stream_rejected`, and `sendtx_rejected` deltas during tester bursts; raise `rpc_rate_limit_per_min`, `max_concurrent_stream_rpcs`, or `max_concurrent_sendtx_mib` if healthy wallets hit `RESOURCE_EXHAUSTED` or `UNAVAILABLE`.
 - Watch `tip_age`: if `tip_age` grows beyond ~120s, check `org.darkfi.darkfid` health (`ChainPoller` backs off exponentially up to `max_backoff_secs = 300s` when `darkfid` is unreachable and logs an error after 5 minutes).
 
 ---

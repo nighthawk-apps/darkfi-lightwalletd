@@ -19,9 +19,7 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tonic::transport::Channel;
 
-mod proto {
-    tonic::include_proto!("darkfi.lightwallet");
-}
+use darkfi_lightwalletd::proto;
 use proto::dark_fi_light_wallet_client::DarkFiLightWalletClient;
 
 /// Max gRPC message size for UnifOMR keys.

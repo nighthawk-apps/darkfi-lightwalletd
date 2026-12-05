@@ -1,6 +1,6 @@
 [package]
 name = "darkfi-lightwalletd"
-version = "0.3.18"
+version = "0.3.19"
 homepage = "https://nighthawkapps.com"
 description = "DarkFi lightwallet server — compact blocks for trial-decrypt sync. UnifOMR is optional."
 authors = ["Nighthawk Apps <contact@nighthawkapps.com>"]
@@ -34,7 +34,7 @@ required-features = ["unifomr"]
 #   cargo build --features unifomr
 default = []
 # Enable UnifOMR (GetUnifOmrDigest + FetchPirBatch). Not part of the default binary.
-unifomr = ["dep:blackhawk-unifomr", "dep:fhe", "dep:fhe-traits", "dep:rayon"]
+unifomr = ["dep:blackhawk-unifomr", "dep:fhe", "dep:fhe-traits", "dep:rayon", "dep:async-stream"]
 # Enable live testnet 0.3 integration tests (requires running darkfid + lightwalletd).
 #   cargo test --features testnet-e2e
 testnet-e2e = []
@@ -47,20 +47,19 @@ darkfi_dao_contract = { path = "../darkfi-nighthawk-testnet/src/contract/dao", f
 darkfi-sdk = { path = "../darkfi-nighthawk-testnet/src/sdk" }
 darkfi-serial = { path = "../darkfi-nighthawk-testnet/src/serial", features = ["async"] }
 
-# gRPC (tls feature for optional ServerTlsConfig)
-# tls-roots: system CA trust for remote HTTPS LWD (public TLS endpoints).
-tonic = { version = "0.12", features = ["tls", "tls-roots"] }
-prost = "0.13"
+# gRPC (tls-ring feature for optional ServerTlsConfig)
+# tls-native-roots: system CA trust for remote HTTPS LWD (public TLS endpoints).
+tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots"] }
+tonic-prost = "0.14"
+prost = "0.14"
 
 # Async runtime
-async-trait = "0.1.92"
 futures = "0.3.34"
 
 # Blockchain store / cache
 sled = "0.34"
 
 # Serialization / Encoding
-bs58 = "0.5.1"
 tinyjson = "2.5.1"
 url = "2.5.8"
 
@@ -73,7 +72,7 @@ blake3 = "1.8.7"
 
 # Config
 serde = { version = "1.0.229", features = ["derive"] }
-toml = "0.9.12"
+toml = "1.2"
 
 # Misc
 thiserror = "2.0.21"
@@ -86,7 +85,7 @@ rayon = { version = "1.12", optional = true }
 rand = "0.9.4"
 tokio-stream = "0.1.18"
 bincode = "1.3"
-async-stream = "0.3.6"
+async-stream = { version = "0.3.6", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -94,7 +93,7 @@ tempfile = "3"
 # *.zk.bin files that a pin checkout does not ship. Cache/unit tests use tempfile only.
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-prost-build = "0.14"
 
 [lints.rust]
 warnings = "deny"

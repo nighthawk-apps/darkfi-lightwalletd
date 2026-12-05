@@ -15,11 +15,14 @@ all-features = false
 # operator resync from darkfid, so sled 0.34 + bincode 1.3 are retained for the
 # current release series.
 ignore = [
+    # Curve25519-dalek 5.0.0 -> 5.1.0 upgraded cleanly; 4.1.3 is pinned via
+    # monero v0.21.0 -> darkfi 0.5.0. Per RUSTSEC-2026-0620, 4.0.0-4.1.3 only
+    # activates the buggy AVX-512 backend when compiled on nightly rustc
+    # (lightwalletd builds on stable rustc, using serial/AVX2 backends).
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.x upgraded to 5.1.0; 4.1.3 via pinned monero 0.21.0 -> darkfi 0.5.0 only hits AVX-512 bug on nightly builds" },
+
     # Direct legacy cache serialization dep (paired with sled 0.34 cache format).
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is unmaintained; retained with sled 0.34 until CACHE_FORMAT_VERSION storage migration" },
-
-    # Transitive via tonic 0.12.3 (tracked for tonic 0.13+ upgrade).
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 pulled transitively by tonic 0.12.3" },
 
     # Transitive via sled 0.34 / parking_lot_core.
     { id = "RUSTSEC-2025-0057", reason = "fxhash 0.2.1 pulled transitively by sled 0.34 / pinned darkfi" },
@@ -38,7 +41,6 @@ ignore = [
     { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1.1 via pinned darkfi 0.5.0 / arti-client 0.48.0" },
     { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38.2 via rusqlite -> tor-dirmgr -> arti-client 0.48.0 in darkfi 0.5.0; lightwalletd does not use SQLite" },
     { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 via pinned darkfi 0.5.0 / arti-client 0.48.0" },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 and 5.0.0 AVX-512 scalar bug via pinned darkfi 0.5.0; lightwalletd does not select that backend" },
 ]
 
 [sources]

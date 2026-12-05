@@ -1,7 +1,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .codec_path("crate::bounded_codec::BoundedProstCodec")
         .compile_protos(&["proto/lightwallet.proto"], &["proto/"])?;
 
     let git = std::process::Command::new("git")

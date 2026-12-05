@@ -139,6 +139,28 @@ pub struct Config {
     /// Max Rayon worker threads dedicated to FHE OMR/PIR compute (0 = auto <= 16).
     #[serde(default = "default_omr_rayon_threads")]
     pub omr_rayon_threads: usize,
+
+    /// Process-wide cap on concurrent active streaming RPCs across all connections (0 = disabled).
+    #[serde(default = "default_max_concurrent_stream_rpcs")]
+    pub max_concurrent_stream_rpcs: usize,
+
+    /// Aggregate in-flight `SendTransaction` payload memory budget in MiB (0 = disabled).
+    #[serde(default = "default_max_concurrent_sendtx_mib")]
+    pub max_concurrent_sendtx_mib: usize,
+
+    /// Optional `[limits]` TOML table overrides for operator convenience.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// Optional `[limits]` table in `lightwalletd.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    /// Overrides top-level `max_concurrent_stream_rpcs` when set.
+    pub max_concurrent_stream_rpcs: Option<usize>,
+    /// Overrides top-level `max_concurrent_sendtx_mib` when set.
+    pub max_concurrent_sendtx_mib: Option<usize>,
 }
 
 fn default_darkfid_endpoint() -> String {
@@ -253,6 +275,14 @@ fn default_omr_rayon_threads() -> usize {
     0
 }
 
+fn default_max_concurrent_stream_rpcs() -> usize {
+    400
+}
+
+fn default_max_concurrent_sendtx_mib() -> usize {
+    16
+}
+
 /// Expand a leading `~/` to the user home directory.
 pub fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
@@ -321,6 +351,9 @@ impl Default for Config {
             upload_deadline_s: default_upload_deadline_s(),
             detection_key_ttl_secs: default_detection_key_ttl_secs(),
             omr_rayon_threads: default_omr_rayon_threads(),
+            max_concurrent_stream_rpcs: default_max_concurrent_stream_rpcs(),
+            max_concurrent_sendtx_mib: default_max_concurrent_sendtx_mib(),
+            limits: LimitsConfig::default(),
         }
     }
 }
@@ -383,11 +416,31 @@ impl Config {
         if self.poll_interval == 0 {
             return Err("poll_interval must be >= 1".into());
         }
+        if let Some(v) = self.limits.max_concurrent_stream_rpcs {
+            self.max_concurrent_stream_rpcs = v;
+        }
+        if let Some(v) = self.limits.max_concurrent_sendtx_mib {
+            self.max_concurrent_sendtx_mib = v;
+        }
         if self.darkfid_endpoint.trim().is_empty() {
             return Err("darkfid_endpoint must not be empty".into());
         }
+        url::Url::parse(self.darkfid_endpoint.trim())
+            .map_err(|e| format!("invalid darkfid_endpoint `{}`: {e}", self.darkfid_endpoint))?;
         if self.grpc_listen.trim().is_empty() {
             return Err("grpc_listen must not be empty".into());
+        }
+        self.grpc_listen
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| format!("invalid grpc_listen `{}`: {e}", self.grpc_listen))?;
+        if self.tls_cert_path.is_some() != self.tls_key_path.is_some() {
+            return Err("both tls_cert_path and tls_key_path must be set together".into());
+        }
+        for proxy in &self.trusted_proxies {
+            if !crate::server::is_valid_proxy_entry(proxy) {
+                return Err(format!("invalid trusted_proxies entry `{proxy}`"));
+            }
         }
         if self.max_tx_bytes == 0 {
             return Err("max_tx_bytes must be >= 1".into());
@@ -576,5 +629,92 @@ mod tests {
         .finalize()
         .unwrap();
         assert_eq!(cfg.cache_path, "/var/lib/lwd-testnet");
+    }
+
+    #[test]
+    fn example_toml_parses_and_finalizes() {
+        std::env::set_var("HOME", "/tmp/lwd-home-test");
+        let cfg = toml::from_str::<Config>(include_str!("../lightwalletd.toml.example"))
+            .unwrap()
+            .finalize()
+            .unwrap();
+        assert_eq!(cfg.max_concurrent_stream_rpcs, 400);
+        assert_eq!(cfg.max_concurrent_sendtx_mib, 16);
+    }
+
+    #[test]
+    fn limits_section_and_top_level_zero_work() {
+        let top_zero = toml::from_str::<Config>(
+            r#"
+network = "testnet"
+chain_name = "darkfi-testnet"
+max_concurrent_stream_rpcs = 0
+max_concurrent_sendtx_mib = 0
+"#,
+        )
+        .unwrap()
+        .finalize()
+        .unwrap();
+        assert_eq!(top_zero.max_concurrent_stream_rpcs, 0);
+        assert_eq!(top_zero.max_concurrent_sendtx_mib, 0);
+
+        let table_cfg = toml::from_str::<Config>(
+            r#"
+network = "testnet"
+chain_name = "darkfi-testnet"
+
+[limits]
+max_concurrent_stream_rpcs = 250
+max_concurrent_sendtx_mib = 8
+"#,
+        )
+        .unwrap()
+        .finalize()
+        .unwrap();
+        assert_eq!(table_cfg.max_concurrent_stream_rpcs, 250);
+        assert_eq!(table_cfg.max_concurrent_sendtx_mib, 8);
+    }
+
+    #[test]
+    fn finalize_rejects_bad_listen_endpoint_tls_and_proxy() {
+        assert!(Config {
+            grpc_listen: "not-an-addr".into(),
+            ..Config::default()
+        }
+        .finalize()
+        .is_err());
+
+        assert!(Config {
+            darkfid_endpoint: "not a url".into(),
+            ..Config::default()
+        }
+        .finalize()
+        .is_err());
+
+        assert!(Config {
+            tls_cert_path: Some("/tmp/cert.pem".into()),
+            tls_key_path: None,
+            ..Config::default()
+        }
+        .finalize()
+        .is_err());
+
+        for bad_proxy in ["127.0.0", "10.0.0.0/33", "::1/129", "abc/24"] {
+            assert!(
+                Config {
+                    trusted_proxies: vec![bad_proxy.into()],
+                    ..Config::default()
+                }
+                .finalize()
+                .is_err(),
+                "expected {bad_proxy} to fail validation"
+            );
+        }
+        assert!(Config {
+            trusted_proxies: vec!["127.0.0.1".into(), "10.0.0.0/8".into(), "::1/128".into()],
+            ..Config::default()
+        }
+        .finalize()
+        .is_ok());
     }
 }

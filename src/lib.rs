@@ -36,6 +36,7 @@
 //! - Proxies transaction submission back to darkfid
 
 pub mod block_processor;
+pub mod bounded_codec;
 pub mod cache;
 pub mod chain_poller;
 pub mod clue_ownership;

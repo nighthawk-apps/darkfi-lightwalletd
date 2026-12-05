@@ -24,7 +24,12 @@ rpc_rate_limit_per_min = 120
 # Connection / DoS limits
 max_connections = 512
 max_streams_per_conn = 256
+# Global cap across all active streaming RPCs (0 = disabled). Keep below nginx/HAProxy
+# aggregate stream limits so bursts fail cleanly with UNAVAILABLE.
+max_concurrent_stream_rpcs = 400
 max_tx_bytes = 2000000
+# Aggregate memory cap (in MiB) across all concurrent SendTransaction calls (0 = disabled).
+max_concurrent_sendtx_mib = 16
 # UnifOMR v2 detection keys are ~30.03 MiB; request timeout leaves headroom
 # for large Tor streams and streaming Batch PIR. Must match nginx/HAProxy timeouts.
 request_timeout_s = 300

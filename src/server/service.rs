@@ -33,6 +33,10 @@ pub struct LightWalletService {
     pub(super) block_range_permits: Arc<tokio::sync::Semaphore>,
     /// Concurrent `SubscribeBlocks` streams across every connection.
     pub(super) subscribe_permits: Arc<tokio::sync::Semaphore>,
+    /// Global process-wide concurrency cap across all active streaming RPCs (`None` = disabled).
+    pub(super) stream_permits: Option<Arc<tokio::sync::Semaphore>>,
+    /// Global aggregate byte budget for concurrent `SendTransaction` payloads.
+    pub(super) sendtx_budget: Arc<SendTxBudget>,
     /// Limits concurrent FHE digest/registration `spawn_blocking` workers.
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) fhe_permits: Arc<tokio::sync::Semaphore>,
@@ -176,6 +180,14 @@ impl LightWalletService {
             tip_notify,
             block_range_permits: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCK_RANGE_STREAMS)),
             subscribe_permits: Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBE_STREAMS)),
+            stream_permits: Some(Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_CONCURRENT_STREAM_RPCS,
+            ))),
+            sendtx_budget: Arc::new(SendTxBudget::new(
+                DEFAULT_MAX_CONCURRENT_SENDTX_MIB
+                    .saturating_mul(1024 * 1024)
+                    .max(max_tx_bytes),
+            )),
             fhe_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_FHE_PERMITS)),
             pir_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_FHE_PERMITS.max(4))),
             #[cfg(feature = "unifomr")]
@@ -270,6 +282,74 @@ impl LightWalletService {
         }
         #[cfg(not(feature = "unifomr"))]
         let _ = omr_rayon_threads;
+    }
+
+    /// Override global concurrent streaming RPC cap and aggregate in-flight `SendTransaction` memory budget.
+    pub fn apply_stream_and_sendtx_limits(
+        &mut self,
+        max_concurrent_stream_rpcs: usize,
+        max_concurrent_sendtx_mib: usize,
+    ) {
+        self.stream_permits = if max_concurrent_stream_rpcs == 0 {
+            None
+        } else {
+            Some(Arc::new(tokio::sync::Semaphore::new(
+                max_concurrent_stream_rpcs,
+            )))
+        };
+        let budget_bytes = if max_concurrent_sendtx_mib == 0 {
+            0
+        } else {
+            max_concurrent_sendtx_mib
+                .saturating_mul(1024 * 1024)
+                .max(self.max_tx_bytes)
+        };
+        self.sendtx_budget = Arc::new(SendTxBudget::new(budget_bytes));
+    }
+
+    /// Acquire a global streaming RPC slot and register `active_streams` (RAII guarded).
+    #[allow(clippy::result_large_err)]
+    pub(super) fn acquire_stream_guard(&self) -> Result<ActiveStreamGuard, Status> {
+        let permit = match &self.stream_permits {
+            Some(sem) => match Arc::clone(sem).try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    self.metrics.record_stream_rejected();
+                    tracing::warn!(
+                        target: "lightwalletd::server",
+                        active_streams = self.metrics.active_streams.load(Ordering::Relaxed),
+                        "global streaming RPC cap reached; rejecting stream"
+                    );
+                    return Err(Status::unavailable(
+                        "too many active streaming requests; retry shortly",
+                    ));
+                }
+            },
+            None => None,
+        };
+        Ok(self.metrics.track_stream_with_permit(permit))
+    }
+
+    /// Reserve `bytes` against the aggregate in-flight `SendTransaction` memory budget.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn acquire_sendtx_budget(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<SendTxBudgetGuard>, Status> {
+        self.sendtx_budget.try_reserve(bytes).map_err(|()| {
+            self.metrics.record_sendtx_rejected();
+            tracing::warn!(
+                target: "lightwalletd::server",
+                bytes,
+                "concurrent SendTransaction byte budget full; rejecting tx"
+            );
+            Status::unavailable("too many transactions being sent at once; retry shortly")
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sendtx_budget_bytes_for_test(&mut self, limit_bytes: usize) {
+        self.sendtx_budget = Arc::new(SendTxBudget::new(limit_bytes));
     }
 
     pub(super) fn peer_ip<T>(&self, request: &Request<T>) -> IpAddr {

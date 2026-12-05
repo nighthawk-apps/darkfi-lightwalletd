@@ -380,6 +380,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.detection_key_ttl_secs,
         config.omr_rayon_threads,
     );
+    service.apply_stream_and_sendtx_limits(
+        config.max_concurrent_stream_rpcs,
+        config.max_concurrent_sendtx_mib,
+    );
 
     // Periodic 60s INFO metrics summary using lock-free atomic counters.
     let service_metrics = service.metrics();
@@ -411,12 +415,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format_tip_age(metrics_cache.tip_fetched_unix().ok().unwrap_or(0), now_unix);
             info!(
                 target: "lightwalletd::metrics",
-                "summary: rpc_requests={} (+{}) rate_limited={} (+{}) active_streams={} omr_digests={} omr_ms={} pir_reqs={} pir_limbs={} pir_ms={} tip_height={} tip_age={}",
+                "summary: rpc_requests={} (+{}) rate_limited={} (+{}) active_streams={} stream_rejected={} sendtx_rejected={} omr_digests={} omr_ms={} pir_reqs={} pir_limbs={} pir_ms={} tip_height={} tip_age={}",
                 snap.rpc_requests,
                 req_delta,
                 snap.rate_limited,
                 rl_delta,
                 snap.active_streams,
+                snap.stream_rejected,
+                snap.sendtx_rejected,
                 snap.omr_digest_requests,
                 snap.omr_digest_ms_total,
                 snap.pir_requests,
@@ -454,11 +460,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!(
         target: "lightwalletd",
-        "Starting gRPC server on {grpc_addr} (omr_rate={}/min rpc_rate={}/min max_conn={} max_tx={})",
+        "Starting gRPC server on {grpc_addr} (omr_rate={}/min rpc_rate={}/min max_conn={} max_stream_rpcs={} max_tx={} max_sendtx_mib={})",
         config.omr_rate_limit_per_min,
         config.rpc_rate_limit_per_min,
         config.max_connections,
-        config.max_tx_bytes
+        config.max_concurrent_stream_rpcs,
+        config.max_tx_bytes,
+        config.max_concurrent_sendtx_mib
     );
 
     let max_connections = config.max_connections as usize;
@@ -518,8 +526,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
         }
-        builder = builder.concurrency_limit_per_connection(max_streams.max(1));
+        let max_h2_streams = u32::try_from(max_streams.max(1)).unwrap_or(u32::MAX);
         builder = builder
+            .concurrency_limit_per_connection(max_streams.max(1))
+            .max_concurrent_streams(Some(max_h2_streams))
+            .http2_max_header_list_size(Some(16 * 1024))
+            .http2_max_pending_accept_reset_streams(Some(20))
+            .http2_max_local_error_reset_streams(Some(64))
             .http2_adaptive_window(Some(true))
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
@@ -529,9 +542,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let max_decode = if cfg!(feature = "unifomr") {
-            8 * 1024 * 1024
+            max_tx_bytes
+                .saturating_add(4 * 1024 * 1024 + 512 * 1024)
+                .max(8 * 1024 * 1024)
         } else {
-            max_tx_bytes.saturating_add(512 * 1024).max(4 * 1024 * 1024)
+            max_tx_bytes.saturating_add(256 * 1024).max(2 * 1024 * 1024)
         };
         let max_encode = if cfg!(feature = "unifomr") {
             32 * 1024 * 1024

@@ -2,7 +2,7 @@
 
 Privacy-preserving gRPC light-wallet server for the **DarkFi** network. Indexes blocks from `darkfid` into compact blocks in sled and serves light clients over gRPC.
 
-**0.3.18** · gRPC proto `2.2.0` · DarkFi pin `b87318e80` · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.2` · Aligns with Nighthawk Android `3.2.06`, iOS `3.2.06`, Desktop `3.2.6`, and Moonshine `3.2.6`. Public testnet clients use `https://testnet.lightwalletd.com`.
+**0.3.19** · gRPC proto `2.2.0` · DarkFi pin `b87318e80` · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.3` · Aligns with Nighthawk Android `3.2.06`, iOS `3.2.06`, Desktop `3.2.6`, and Moonshine `3.2.6`. Public testnet clients use `https://testnet.lightwalletd.com`.
 
 ## Overview
 
@@ -45,6 +45,7 @@ Generate self-signed or Let's Encrypt certs and leaf SHA-256 TLS pin for non-loo
 - [Extended README](docs/readme-extended.md) — architecture, full config & client wiring, gRPC API & wire constants, feature/privacy matrices, infrastructure sizing, and UnifOMR v2 benchmarks
 - [Operations guide](docs/OPERATIONS.md) · [TLS pinning](docs/TLS_PINNING.md) · [Deploy hardening](docs/deploy-hardening.md) · [Connectivity triage](docs/connectivity-triage.md)
 - [UnifOMR limits](docs/unifomr_mvp_limits.md) · [Sync speed plan](docs/wallet-sync-speed-plan.md) · [Verification checklist](docs/verification-checklist.md)
+- [Changelog](CHANGELOG.md) · [Contributing & Releasing](CONTRIBUTING.md)
 
 ## Related projects
 

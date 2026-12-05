@@ -151,6 +151,7 @@ impl futures::Stream for LimitedTcpIncoming {
                         else {
                             unreachable!()
                         };
+                        let _ = stream.set_nodelay(true);
                         let n = this.connections.fetch_add(1, Ordering::Relaxed) + 1;
                         tracing::debug!(
                             target: "lightwalletd::grpc",

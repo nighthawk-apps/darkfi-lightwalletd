@@ -167,7 +167,9 @@ Default **trial decryption** is cheap per client and supports `omit_omr_clues`. 
 |---|---|---|
 | Max TCP connections | 512 | `max_connections` |
 | Max streams / connection | 256 | `max_streams_per_conn` |
+| Global concurrent stream RPCs | 400 | `max_concurrent_stream_rpcs` |
 | Concurrent block-range streams | 200 | `MAX_BLOCK_RANGE_STREAMS` |
+| In-flight SendTransaction budget | 16 MiB | `max_concurrent_sendtx_mib` |
 | OMR RPCs / min / IP | 30 | `omr_rate_limit_per_min` |
 | Concurrent FHE digests | 2 | `fhe_workers` |
 | Concurrent PIR workers | `max(fhe_workers, 4)` | derived from `fhe_workers` |

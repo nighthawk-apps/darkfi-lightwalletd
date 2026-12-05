@@ -54,7 +54,7 @@ pub(super) fn snapshot_integrity_hash(
 /// the entire cache into memory.
 pub(super) const MAX_BLOCKS_PER_REQUEST: u32 = 10_000;
 /// Max heights in a sparse GetCompactBlocksAtHeights request.
-pub(super) const MAX_SPARSE_HEIGHTS: usize = 512;
+pub(crate) const MAX_SPARSE_HEIGHTS: usize = 512;
 /// Max serialized detection key size before parse (S24 / DoS).
 /// Param2 UnifOMR v2 (D=4096, single 60-bit Q_0, seeded raw-NTT) det-keys measure ~30.03 MiB.
 pub(super) const MAX_DETECTION_KEY_BYTES: usize = 40 * 1024 * 1024;
@@ -87,29 +87,31 @@ pub(super) const MAX_BLOCK_RANGE_STREAMS: usize = 200;
 pub(super) const BLOCK_RANGE_WAIT: Duration = Duration::from_secs(10);
 /// Process-wide cap on concurrent `SubscribeBlocks` streams.
 pub(super) const MAX_SUBSCRIBE_STREAMS: usize = 512;
+/// Default global cap on concurrent streaming RPCs across all handlers (0 = disabled).
+pub(crate) const DEFAULT_MAX_CONCURRENT_STREAM_RPCS: usize = 400;
+/// Default aggregate in-flight `SendTransaction` memory budget in MiB (0 = disabled).
+pub(crate) const DEFAULT_MAX_CONCURRENT_SENDTX_MIB: usize = 16;
 /// Max SealPIR stripe query ciphertexts (window ≤ stripes × BFV degree).
-#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
-pub(super) const MAX_PIR_STRIPES: usize = 8;
+pub(crate) const MAX_PIR_STRIPES: usize = 8;
 /// Max bytes per SealPIR query ciphertext (rejects multi-MB garbage; v2 symmetric query is ~61 KiB).
-#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
-pub(super) const MAX_PIR_QUERY_CT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_PIR_QUERY_CT_BYTES: usize = 256 * 1024;
 /// Max protobuf-encoded compact-block bytes materialized for one PIR window.
 #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub(super) const MAX_PIR_WINDOW_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 /// FetchPirBatch rate cap (streaming handles normal fetches in 2 RPCs; fallback unary stays allowed).
 pub(super) const PIR_RATE_LIMIT_PER_MIN: u32 = 4096;
 /// Max opaque recipient OMR metadata on SendTransaction / RegisterOmrClue.
-pub(super) const MAX_OMR_METADATA_ENC_BYTES: usize = 4096;
+pub(crate) const MAX_OMR_METADATA_ENC_BYTES: usize = 4096;
 /// Extra OMR clue hints on SendTransaction. DarkFi allows 20 calls per
 /// transaction; 64 leaves room for a few outputs per call and still stops
 /// the quadratic hint rewrite.
-pub(super) const MAX_EXTRA_OMR_CLUES: usize = 64;
+pub(crate) const MAX_EXTRA_OMR_CLUES: usize = 64;
 /// Serialized UnifOMR v2 clue public key (`n = 1024`: 4 B header + 32 B seed_a + 2560 B packed b).
 pub(super) const CLUE_PUBLIC_KEY_WIRE_LEN: usize = 4 + 32 + (1024usize * 20).div_ceil(8);
 /// Upper bound on `CluePublicKeyRegistration.clue_public_key` before signature verify.
-pub(super) const MAX_CLUE_PUBLIC_KEY_BYTES: usize = 8192;
+pub(crate) const MAX_CLUE_PUBLIC_KEY_BYTES: usize = 8192;
 /// Upper bound on `CluePublicKeyRegistration.ownership_proof` before signature verify.
-pub(super) const MAX_OWNERSHIP_PROOF_BYTES: usize = 4096;
+pub(crate) const MAX_OWNERSHIP_PROOF_BYTES: usize = 4096;
 /// Compact-block wire version reported by GetLightInfo.
 /// Bump when the compact format or RPC contract changes.
 /// 2.2.0: UnifOMR v2 (`unifomr-v2`), `omit_omr_clues` on BlockRange, streaming `FetchPirBatchStream`.
@@ -145,6 +147,8 @@ pub struct ServiceMetrics {
     pub(super) rpc_requests: AtomicU64,
     pub(super) rate_limited: AtomicU64,
     pub(super) active_streams: AtomicUsize,
+    pub(super) stream_rejected: AtomicU64,
+    pub(super) sendtx_rejected: AtomicU64,
     pub(super) omr_digest_requests: AtomicU64,
     pub(super) omr_digest_ms_total: AtomicU64,
     pub(super) pir_requests: AtomicU64,
@@ -158,6 +162,8 @@ pub struct MetricsSnapshot {
     pub rpc_requests: u64,
     pub rate_limited: u64,
     pub active_streams: usize,
+    pub stream_rejected: u64,
+    pub sendtx_rejected: u64,
     pub omr_digest_requests: u64,
     pub omr_digest_ms_total: u64,
     pub pir_requests: u64,
@@ -176,6 +182,14 @@ impl ServiceMetrics {
 
     pub fn record_rate_limited(&self) {
         self.rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_stream_rejected(&self) {
+        self.stream_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_sendtx_rejected(&self) {
+        self.sendtx_rejected.fetch_add(1, Ordering::Relaxed);
     }
 
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
@@ -198,6 +212,8 @@ impl ServiceMetrics {
             rpc_requests: self.rpc_requests.load(Ordering::Relaxed),
             rate_limited: self.rate_limited.load(Ordering::Relaxed),
             active_streams: self.active_streams.load(Ordering::Relaxed),
+            stream_rejected: self.stream_rejected.load(Ordering::Relaxed),
+            sendtx_rejected: self.sendtx_rejected.load(Ordering::Relaxed),
             omr_digest_requests: self.omr_digest_requests.load(Ordering::Relaxed),
             omr_digest_ms_total: self.omr_digest_ms_total.load(Ordering::Relaxed),
             pir_requests: self.pir_requests.load(Ordering::Relaxed),
@@ -206,21 +222,92 @@ impl ServiceMetrics {
         }
     }
 
-    pub(super) fn track_stream(self: &Arc<Self>) -> ActiveStreamGuard {
+    pub(super) fn track_stream_with_permit(
+        self: &Arc<Self>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> ActiveStreamGuard {
         self.active_streams.fetch_add(1, Ordering::Relaxed);
         ActiveStreamGuard {
             metrics: Arc::clone(self),
+            _permit: permit,
         }
     }
 }
 
 pub(super) struct ActiveStreamGuard {
     pub(super) metrics: Arc<ServiceMetrics>,
+    pub(super) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self.metrics.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Global byte budget bounding aggregate in-flight `SendTransaction` payloads.
+#[derive(Debug)]
+pub(super) struct SendTxBudget {
+    in_flight: AtomicUsize,
+    limit_bytes: usize,
+}
+
+impl SendTxBudget {
+    pub(super) fn new(limit_bytes: usize) -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            limit_bytes,
+        }
+    }
+
+    pub(super) fn try_reserve(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Result<Option<SendTxBudgetGuard>, ()> {
+        if self.limit_bytes == 0 || bytes == 0 {
+            return Ok(None);
+        }
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return Err(());
+            };
+            if next > self.limit_bytes {
+                return Err(());
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Some(SendTxBudgetGuard {
+                        budget: Arc::clone(self),
+                        bytes,
+                    }));
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_flight_bytes(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct SendTxBudgetGuard {
+    budget: Arc<SendTxBudget>,
+    bytes: usize,
+}
+
+impl Drop for SendTxBudgetGuard {
+    fn drop(&mut self) {
+        self.budget
+            .in_flight
+            .fetch_sub(self.bytes, Ordering::Release);
     }
 }
 
@@ -755,6 +842,27 @@ pub(super) fn rate_limit_ip(ip: IpAddr) -> IpAddr {
             IpAddr::V6(Ipv6Addr::from(masked))
         }
     }
+}
+
+/// Validate an exact IP or IPv4/IPv6 CIDR entry for `trusted_proxies`.
+pub fn is_valid_proxy_entry(entry: &str) -> bool {
+    let entry = entry.trim();
+    if entry.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let Some((base, bits)) = entry.split_once('/') else {
+        return false;
+    };
+    let Ok(bits) = bits.parse::<u32>() else {
+        return false;
+    };
+    if base.parse::<Ipv4Addr>().is_ok() {
+        return bits <= 32;
+    }
+    if base.parse::<Ipv6Addr>().is_ok() {
+        return bits <= 128;
+    }
+    false
 }
 
 /// True if `ip` matches an allow-list entry (exact address or IPv4/IPv6 CIDR).

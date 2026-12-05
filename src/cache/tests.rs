@@ -5,22 +5,33 @@ use crate::compact_block::{CompactBlock, CompactOutput, CompactTx};
 /// sled's db flock is released when the last tree drops, which can lag
 /// a few milliseconds behind `drop` while other tests are saturating the
 /// machine. Retry only that contention.
-fn reopen_cache(path: &str) -> Cache {
+fn retry_on_sled_lock<T, E: std::fmt::Display>(
+    path: &str,
+    mut open: impl FnMut() -> std::result::Result<T, E>,
+) -> T {
     let mut last = None;
     for _ in 0..40 {
-        match Cache::new(path) {
-            Ok(cache) => return cache,
+        match open() {
+            Ok(val) => return val,
             Err(e) => {
                 let msg = e.to_string();
                 if !msg.contains("could not acquire lock") {
-                    panic!("reopen {path}: {e}");
+                    panic!("reopen {path}: {msg}");
                 }
-                last = Some(e);
+                last = Some(msg);
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
         }
     }
     panic!("sled lock not released for {path}: {last:?}");
+}
+
+fn reopen_cache(path: &str) -> Cache {
+    retry_on_sled_lock(path, || Cache::new(path))
+}
+
+fn reopen_sled(path: &str) -> sled::Db {
+    retry_on_sled_lock(path, || sled::open(path))
 }
 
 /// Generate a deterministic 32-byte coin value that is always a valid
@@ -110,12 +121,12 @@ fn missing_tip_block_is_repaired_on_open() {
         assert_eq!(cache.get_tip().unwrap().unwrap().0, 2);
     }
     {
-        let db = sled::open(&path).unwrap();
+        let db = reopen_sled(&path);
         let blocks = db.open_tree("lightwalletd_compact_blocks").unwrap();
         blocks.remove(2u32.to_be_bytes()).unwrap();
         db.flush().unwrap();
     }
-    let cache = Cache::new(&path).unwrap();
+    let cache = reopen_cache(&path);
     let (height, _) = cache.get_tip().unwrap().unwrap();
     assert_eq!(height, 1);
     assert!(cache.get_compact_block(2).unwrap().is_none());
@@ -148,7 +159,7 @@ fn interrupted_rewind_resumes_on_open() {
         cache.insert_compact_block(&make_test_block(2)).unwrap();
     }
     {
-        let db = sled::open(&path).unwrap();
+        let db = reopen_sled(&path);
         let meta = db.open_tree(META_TREE).unwrap();
         meta.insert(META_REWINDING_TO, &1u32.to_be_bytes()).unwrap();
         db.flush().unwrap();
@@ -1138,7 +1149,7 @@ fn open_reconciles_tip_merkle_mismatch_and_empty_reset_clears_merkle() {
 
     // Now delete all compact blocks to trigger repair_missing_tip empty reset.
     {
-        let db = sled::open(&path).unwrap();
+        let db = reopen_sled(&path);
         db.open_tree(COMPACT_BLOCKS_TREE).unwrap().clear().unwrap();
         db.flush().unwrap();
     }

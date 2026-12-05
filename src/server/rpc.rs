@@ -18,8 +18,8 @@ impl DarkFiLightWallet for LightWalletService {
         let range = request.into_inner();
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
-        let stream_guard = self.metrics.track_stream();
         Ok(Response::new(spawn_output_bodies(
             Arc::clone(&self.cache),
             start,
@@ -43,8 +43,8 @@ impl DarkFiLightWallet for LightWalletService {
         let range = request.into_inner();
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
-        let stream_guard = self.metrics.track_stream();
         Ok(Response::new(spawn_outputs_by_func(
             Arc::clone(&self.cache),
             start,
@@ -69,8 +69,8 @@ impl DarkFiLightWallet for LightWalletService {
         let range = request.into_inner();
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
-        let stream_guard = self.metrics.track_stream();
         Ok(Response::new(spawn_dao_calls(
             Arc::clone(&self.cache),
             start,
@@ -90,8 +90,8 @@ impl DarkFiLightWallet for LightWalletService {
         let range = request.into_inner();
         let (start, end) = resolve_block_range(&self.cache, range.start_height, range.end_height)?;
 
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
-        let stream_guard = self.metrics.track_stream();
         Ok(Response::new(spawn_compact_range(
             Arc::clone(&self.cache),
             start,
@@ -150,8 +150,9 @@ impl DarkFiLightWallet for LightWalletService {
         heights.sort_unstable();
         heights.dedup();
 
-        // Acquire a block-range permit before running blocking sled reads, and
-        // hold it until streaming completes.
+        // Acquire a global stream slot and block-range permit before running
+        // blocking sled reads, and hold both until streaming completes.
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
         let cache = Arc::clone(&self.cache);
         #[allow(clippy::result_large_err)]
@@ -175,7 +176,6 @@ impl DarkFiLightWallet for LightWalletService {
         .map_err(|e| Status::internal(format!("block fetch worker join error: {e}")))??;
 
         let (tx, rx) = tokio::sync::mpsc::channel(128);
-        let stream_guard = self.metrics.track_stream();
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -260,6 +260,7 @@ impl DarkFiLightWallet for LightWalletService {
             .map_err(|_| {
                 Status::resource_exhausted("too many active SubscribeBlocks streams; retry later")
             })?;
+        let stream_guard = self.acquire_stream_guard()?;
         let cache = Arc::clone(&self.cache);
         let rpc = Arc::clone(&self.rpc_client);
         let tip_facts = Arc::clone(&self.tip_facts);
@@ -267,7 +268,6 @@ impl DarkFiLightWallet for LightWalletService {
         let mut tip_rx = self.tip_notify.clone();
         let notice = Arc::clone(&self.tip_notice);
         let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBE_TIP_BUFFER);
-        let stream_guard = self.metrics.track_stream();
 
         tokio::spawn(async move {
             let _peer_slot = peer_slot;
@@ -404,6 +404,20 @@ impl DarkFiLightWallet for LightWalletService {
         self.check_rpc_rate_limit(&request)?;
         let peer = self.peer_rate_ip(&request);
         let mut req = request.into_inner();
+        let extra_clue_bytes: usize = req.extra_omr_clues.iter().map(|c| c.omr_clue.len()).sum();
+        let in_flight_bytes = req
+            .data
+            .len()
+            .saturating_add(req.omr_clue.len())
+            .saturating_add(req.omr_metadata_enc.len())
+            .saturating_add(extra_clue_bytes);
+        if req.extra_omr_clues.len() > MAX_EXTRA_OMR_CLUES {
+            return Err(Status::invalid_argument(format!(
+                "extra_omr_clues length {} exceeds limit {}",
+                req.extra_omr_clues.len(),
+                MAX_EXTRA_OMR_CLUES
+            )));
+        }
         let (tx_data, mut omr_clue, mut metadata_enc) =
             if req.data.starts_with(crate::omr_envelope::OMR_ENVELOPE_TAG) {
                 let env = crate::omr_envelope::parse_envelope(&req.data).ok_or_else(|| {
@@ -427,14 +441,10 @@ impl DarkFiLightWallet for LightWalletService {
                     std::mem::take(&mut req.omr_metadata_enc),
                 )
             };
-        if req.extra_omr_clues.len() > MAX_EXTRA_OMR_CLUES {
-            return Err(Status::invalid_argument(format!(
-                "extra_omr_clues length {} exceeds limit {}",
-                req.extra_omr_clues.len(),
-                MAX_EXTRA_OMR_CLUES
-            )));
-        }
 
+        if tx_data.is_empty() {
+            return Err(Status::invalid_argument("transaction data cannot be empty"));
+        }
         if tx_data.len() > self.max_tx_bytes {
             return Err(Status::invalid_argument(format!(
                 "transaction size {} exceeds limit {}",
@@ -442,6 +452,9 @@ impl DarkFiLightWallet for LightWalletService {
                 self.max_tx_bytes
             )));
         }
+        // Reserve global in-flight payload bytes across deserialize, OMR clue
+        // validation, broadcast_tx, and mempool confirm (RAII released on drop).
+        let _sendtx_guard = self.acquire_sendtx_budget(in_flight_bytes)?;
 
         // Pre-compute tx hash so we can index OMR clues & metadata before the block lands.
         let tx_hash_for_clue = darkfi_serial::deserialize::<darkfi::tx::Transaction>(&tx_data)
@@ -675,8 +688,8 @@ impl DarkFiLightWallet for LightWalletService {
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
 
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
-        let stream_guard = self.metrics.track_stream();
         Ok(Response::new(spawn_compact_range(
             Arc::clone(&self.cache),
             start,
@@ -708,8 +721,8 @@ impl DarkFiLightWallet for LightWalletService {
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
 
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
-        let stream_guard = self.metrics.track_stream();
         Ok(Response::new(spawn_compact_range(
             Arc::clone(&self.cache),
             start,
@@ -809,6 +822,7 @@ impl DarkFiLightWallet for LightWalletService {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
         let preferred = request.into_inner().preferred_height;
+        let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
         let found = if preferred == 0 {
             self.cache.latest_snapshot().map_err(cache_status)?
@@ -829,7 +843,6 @@ impl DarkFiLightWallet for LightWalletService {
         let state_root = blake3::hash(&tree_data).as_bytes().to_vec();
         let snapshot_hash = snapshot_integrity_hash(tree_height, &tree_data, &[]).to_vec();
         let (tx, rx) = tokio::sync::mpsc::channel(16);
-        let stream_guard = self.metrics.track_stream();
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -842,6 +855,9 @@ impl DarkFiLightWallet for LightWalletService {
             };
 
             for i in 0..total_chunks {
+                if tx.is_closed() {
+                    break;
+                }
                 let start = i * CHUNK_SIZE;
                 let end = std::cmp::min(start + CHUNK_SIZE, tree_data.len());
                 let chunk_data = if tree_data.is_empty() {
@@ -877,7 +893,13 @@ impl DarkFiLightWallet for LightWalletService {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
         let contract_id = request.into_inner().id;
-        if contract_id.is_empty() || contract_id.len() > MAX_CONTRACT_ID_CHARS {
+        if contract_id.is_empty()
+            || contract_id.len() > MAX_CONTRACT_ID_CHARS
+            || !contract_id.is_ascii()
+            || contract_id
+                .bytes()
+                .any(|b| b <= b' ' || b == b'\\' || b == b'"' || b == 0x7f)
+        {
             return Err(Status::invalid_argument("invalid contract id"));
         }
 
@@ -1077,6 +1099,7 @@ impl DarkFiLightWallet for LightWalletService {
         }
         #[cfg(feature = "unifomr")]
         {
+            let _stream_guard = self.acquire_stream_guard()?;
             let peer = self.peer_rate_ip(&request);
             let upload = self
                 .read_detection_key_upload(request.into_inner(), peer, true)
@@ -1105,6 +1128,7 @@ impl DarkFiLightWallet for LightWalletService {
         }
         #[cfg(feature = "unifomr")]
         {
+            let _stream_guard = self.acquire_stream_guard()?;
             let peer = self.peer_rate_ip(&request);
             let upload = self
                 .read_detection_key_upload(request.into_inner(), peer, false)
@@ -1424,6 +1448,7 @@ impl DarkFiLightWallet for LightWalletService {
                 .div_ceil(8)
                 .max(1);
             self.check_pir_rate_limit_n(peer, rate_cost)?;
+            let stream_guard = self.acquire_stream_guard()?;
             let pir_slot = self.begin_pir(peer)?;
             let tip = self
                 .cache
@@ -1486,7 +1511,6 @@ impl DarkFiLightWallet for LightWalletService {
             .map_err(|e| *e)?;
 
             let (tx, rx) = tokio::sync::mpsc::channel(64);
-            let stream_guard = self.metrics.track_stream();
             tokio::spawn(async move {
                 let _permit = permit;
                 let _pir_slot = pir_slot;

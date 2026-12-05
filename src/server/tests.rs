@@ -1555,6 +1555,8 @@ async fn service_metrics_counts_requests_rate_limits_and_active_streams() {
             rpc_requests: 0,
             rate_limited: 0,
             active_streams: 0,
+            stream_rejected: 0,
+            sendtx_rejected: 0,
             omr_digest_requests: 0,
             omr_digest_ms_total: 0,
             pir_requests: 0,
@@ -1785,4 +1787,363 @@ async fn unifomr_v2_pooled_digest_and_streaming_pir_e2e() {
     assert!(recovered.txs[0].outputs[0].omr_clue.is_empty());
 
     server_handle.abort();
+}
+
+/// Raw protobuf wire wrapper for sending crafted over-limit / amplification
+/// payloads over a real HTTP/2 gRPC connection to exercise `BoundedProstCodec`.
+#[derive(Clone, Default, Debug)]
+struct RawWireMessage(Vec<u8>);
+
+impl prost::Message for RawWireMessage {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut)
+    where
+        Self: Sized,
+    {
+        buf.put_slice(&self.0);
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: prost::encoding::WireType,
+        buf: &mut impl prost::bytes::Buf,
+        ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError>
+    where
+        Self: Sized,
+    {
+        prost::encoding::skip_field(wire_type, tag, buf, ctx)
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[tokio::test]
+async fn bounded_codec_rejects_amplified_wire_payloads_over_grpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let mut prev = [0u8; 32];
+    for h in 0..=5 {
+        let mut b = test_block(h, 0);
+        b.prev_hash = prev;
+        prev = b.hash;
+        cache.insert_compact_block(&b).unwrap();
+    }
+    let (svc, _) = test_service(Arc::clone(&cache));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server_handle = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(proto::dark_fi_light_wallet_server::DarkFiLightWalletServer::new(svc))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    // 1. Packed HeightList with 513 zero uint32s (~517 wire bytes) rejected pre-decode.
+    let mut height_bomb = vec![(1 << 3) | 2, 0x81, 0x04];
+    height_bomb.resize(height_bomb.len() + MAX_SPARSE_HEIGHTS + 1, 0x00);
+    let mut grpc = tonic::client::Grpc::new(channel.clone());
+    grpc.ready().await.unwrap();
+    let err = grpc
+        .server_streaming(
+            tonic::Request::new(RawWireMessage(height_bomb)),
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetCompactBlocksAtHeights",
+            ),
+            crate::bounded_codec::BoundedProstCodec::<RawWireMessage, proto::CompactBlock>::default(
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 2. RawTransaction with 65 empty extra_omr_clues (~130 wire bytes) rejected pre-decode.
+    let mut clue_bomb = vec![(1 << 3) | 2, 2, 0x01, 0x02];
+    for _ in 0..=MAX_EXTRA_OMR_CLUES {
+        clue_bomb.push((5 << 3) | 2);
+        clue_bomb.push(0x00);
+    }
+    grpc.ready().await.unwrap();
+    let err = grpc
+        .unary(
+            tonic::Request::new(RawWireMessage(clue_bomb)),
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/SendTransaction",
+            ),
+            crate::bounded_codec::BoundedProstCodec::<RawWireMessage, proto::SendResponse>::default(
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 3. BatchPirRequest with 9 empty query ciphertexts rejected pre-decode.
+    let mut pir_bomb = Vec::new();
+    for _ in 0..=MAX_PIR_STRIPES {
+        pir_bomb.push((1 << 3) | 2);
+        pir_bomb.push(0x00);
+    }
+    grpc.ready().await.unwrap();
+    let err = grpc
+        .unary(
+            tonic::Request::new(RawWireMessage(pir_bomb)),
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirBatch",
+            ),
+            crate::bounded_codec::BoundedProstCodec::<RawWireMessage, proto::BatchPirResponse>::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 4. Oversized BlockRange (> 64 B) rejected pre-decode.
+    let range_bomb = vec![0x08u8; 65];
+    grpc.ready().await.unwrap();
+    let err = grpc
+        .server_streaming(
+            tonic::Request::new(RawWireMessage(range_bomb)),
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                "/darkfi.lightwallet.DarkFiLightWallet/GetBlockRange",
+            ),
+            crate::bounded_codec::BoundedProstCodec::<RawWireMessage, proto::CompactBlock>::default(
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 5. Typed client checks handler rejections for empty SendTransaction data & bad LookupZkas.
+    let mut client =
+        proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::new(channel.clone());
+    let err = client
+        .send_transaction(proto::RawTransaction {
+            data: vec![],
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: vec![],
+            extra_omr_clues: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let err = client
+        .lookup_zkas(proto::ContractId {
+            id: "abc\nnewline".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    let _ = <RawWireMessage as prost::Message>::encoded_len;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn global_stream_cap_governs_streams_and_frees_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let mut prev = [0u8; 32];
+    for h in 0..=200 {
+        let mut b = test_block(h, 0);
+        b.prev_hash = prev;
+        prev = b.hash;
+        cache.insert_compact_block(&b).unwrap();
+    }
+
+    let (mut svc, _tip) = test_service(Arc::clone(&cache));
+    svc.apply_stream_and_sendtx_limits(3, 16);
+    let metrics = svc.metrics();
+
+    // Hold 3 active streams: 2 SubscribeBlocks + 1 backpressured GetBlockRange (201 blocks > 128 chan buf).
+    let s1 = DarkFiLightWallet::subscribe_blocks(&svc, Request::new(proto::Empty {}))
+        .await
+        .unwrap();
+    let _s2 = DarkFiLightWallet::subscribe_blocks(&svc, Request::new(proto::Empty {}))
+        .await
+        .unwrap();
+    let _s3 = DarkFiLightWallet::get_block_range(
+        &svc,
+        Request::new(proto::BlockRange {
+            start_height: 0,
+            end_height: 200,
+            omit_omr_clues: false,
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(metrics.snapshot().active_streams, 3);
+
+    // 4th stream fails immediately with UNAVAILABLE across all streaming RPCs.
+    let err = DarkFiLightWallet::get_block_range(
+        &svc,
+        Request::new(proto::BlockRange {
+            start_height: 0,
+            end_height: 200,
+            omit_omr_clues: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert_eq!(metrics.snapshot().stream_rejected, 1);
+
+    let err_sub = DarkFiLightWallet::subscribe_blocks(&svc, Request::new(proto::Empty {}))
+        .await
+        .unwrap_err();
+    assert_eq!(err_sub.code(), tonic::Code::Unavailable);
+    assert_eq!(metrics.snapshot().stream_rejected, 2);
+
+    // Dropping one active stream frees both active_streams and the global permit.
+    drop(s1);
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(metrics.snapshot().active_streams, 2);
+
+    let _s4 = DarkFiLightWallet::get_checkpoint_snapshot(
+        &svc,
+        Request::new(proto::CheckpointRequest {
+            preferred_height: 0,
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+async fn spawn_gated_darkfid(
+    hash_hex: String,
+    release_rx: tokio::sync::watch::Receiver<usize>,
+) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hash_hex = hash_hex.clone();
+            let mut rx = release_rx.clone();
+            let calls = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let id = line
+                    .parse::<tinyjson::JsonValue>()
+                    .ok()
+                    .and_then(|v| v.get::<HashMap<String, tinyjson::JsonValue>>().cloned())
+                    .and_then(|m| m.get("id").and_then(|i| i.get::<f64>().copied()))
+                    .unwrap_or(1.0) as i64;
+                if line.contains("\"tx.broadcast\"") {
+                    let seq = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    while *rx.borrow() < seq {
+                        if rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    let resp =
+                        format!(r#"{{"jsonrpc":"2.0","result":"{hash_hex}","id":{id}}}"#) + "\n";
+                    let _ = w.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        format!(r#"{{"jsonrpc":"2.0","result":"{hash_hex}","id":{id}}}"#) + "\n";
+                    let _ = w.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), calls)
+}
+
+#[tokio::test]
+async fn sendtx_byte_budget_bounds_concurrent_in_flight_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let expected_hash = [0xEFu8; 32];
+    let hash_hex = hex::encode(expected_hash);
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(0usize);
+    let (url_str, calls) = spawn_gated_darkfid(hash_hex, gate_rx).await;
+
+    let parsed = url::Url::parse(&url_str).unwrap();
+    let rpc_client = Arc::new(DarkfidRpcClient::new_simple(parsed));
+    let (_tip_tx, tip_rx) = tokio::sync::watch::channel(0u32);
+    let mut svc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        rpc_client,
+        "darkfi-testnet".to_string(),
+        0x01,
+        10_000,
+        10_000,
+        DEFAULT_MAX_TX_BYTES,
+        tip_rx,
+        Vec::new(),
+    );
+    svc.set_sendtx_budget_bytes_for_test(1000);
+    let svc = Arc::new(svc);
+
+    let make_req = |len: usize| {
+        Request::new(proto::RawTransaction {
+            data: vec![0x55; len],
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: vec![],
+            extra_omr_clues: vec![],
+        })
+    };
+
+    // Launch two concurrent 450-byte sends (900 <= 1000); both block at broadcast gate.
+    let s1 = {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move { svc.send_transaction(make_req(450)).await })
+    };
+    let s2 = {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move { svc.send_transaction(make_req(450)).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(svc.sendtx_budget.in_flight_bytes(), 900);
+
+    // 3rd send requiring 200 bytes (total 1100 > 1000) fails immediately with UNAVAILABLE.
+    let err = svc.send_transaction(make_req(200)).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert_eq!(svc.metrics().snapshot().sendtx_rejected, 1);
+
+    // Release 1st send -> frees 450 bytes on completion.
+    gate_tx.send(1).unwrap();
+    let res1 = s1.await.unwrap();
+    assert!(res1.is_ok());
+    assert_eq!(svc.sendtx_budget.in_flight_bytes(), 450);
+
+    // Now another 450-byte send fits (450 + 450 <= 1000) and runs cleanly.
+    gate_tx.send(3).unwrap();
+    let res2 = s2.await.unwrap();
+    assert!(res2.is_ok());
+    let res3 = svc.send_transaction(make_req(450)).await;
+    assert!(res3.is_ok());
+    assert_eq!(svc.sendtx_budget.in_flight_bytes(), 0);
 }
