@@ -79,8 +79,10 @@ cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$LWD_PUBLIC_HOST" 2
   || cloudflared tunnel route dns "$TUNNEL_NAME" "$LWD_PUBLIC_HOST"
 
 CONFIG="$CF_DIR/${TUNNEL_NAME}.yml"
+# QUIC drops gRPC trailers on the edge↔connector hop; force HTTP/2 (cloudflared #491).
 cat >"$CONFIG" <<EOF
 # Managed by darkfi-lightwalletd/scripts/setup-cloudflare-tunnel.sh
+protocol: http2
 tunnel: ${TUNNEL_ID}
 credentials-file: ${CREDS}
 
@@ -90,6 +92,8 @@ ingress:
     originRequest:
       http2Origin: true
       noTLSVerify: true
+      originServerName: ${LWD_PUBLIC_HOST}
+      httpHostHeader: ${LWD_PUBLIC_HOST}
       connectTimeout: 30s
       keepAliveTimeout: 90s
       keepAliveConnections: 100
@@ -120,6 +124,11 @@ cat >"$PLIST" <<EOF
   <string>${LOG_DIR}/cloudflared.out.log</string>
   <key>StandardErrorPath</key>
   <string>${LOG_DIR}/cloudflared.err.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TUNNEL_TRANSPORT_PROTOCOL</key>
+    <string>http2</string>
+  </dict>
 </dict>
 </plist>
 EOF
@@ -140,9 +149,11 @@ echo ""
 echo "Pin the PUBLIC edge cert (what clients see):"
 echo "  ${ROOT}/scripts/print_tls_pin.sh --host ${LWD_PUBLIC_HOST}:443"
 echo ""
+echo "Dashboard (required once per zone): Network → gRPC → On for lightwalletd.com"
+echo ""
 echo "Smoke test (after DNS propagates):"
 echo "  grpcurl -import-path ${ROOT}/proto -proto lightwallet.proto \\"
-echo "    ${LWD_PUBLIC_HOST}:443 darkfi.DarkFiLightWallet/GetLightInfo"
+echo "    ${LWD_PUBLIC_HOST}:443 darkfi.lightwallet.DarkFiLightWallet/GetLightInfo"
 
 setup_caddy_origin() {
   local port="$1"
@@ -172,7 +183,12 @@ ORIGIN
 https://127.0.0.1:${port}, https://${LWD_PUBLIC_HOST}:${port} {
   bind 127.0.0.1
   tls ${cert} ${key}
-  reverse_proxy h2c://127.0.0.1:${LWD_PORT}
+  reverse_proxy h2c://127.0.0.1:${LWD_PORT} {
+    flush_interval -1
+    transport http {
+      versions h2c 2
+    }
+  }
 }
 CADDY
   echo "Caddy origin config: $caddyfile (start with: caddy run --config $caddyfile)"

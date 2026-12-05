@@ -34,6 +34,35 @@ launchctl bootout "gui/$(id -u)/org.darkfi.lightwalletd"
 launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.darkfi.lightwalletd.plist"
 ```
 
+### Cloudflare Tunnel gRPC (public `testnet.lightwalletd.com`)
+
+Wallets hit **`https://testnet.lightwalletd.com:443`** with gRPC over HTTP/2. Three requirements:
+
+1. **Zone setting:** Cloudflare dashboard → **Network** → **gRPC** → **On** (for `lightwalletd.com`).
+2. **Connector transport:** `cloudflared` must use **HTTP/2 to the edge**, not QUIC (QUIC drops gRPC trailers → clients see `server closed the stream without sending trailers`). The repo script sets `protocol: http2` in `~/.cloudflared/nighthawk-lwd-testnet.yml` and `TUNNEL_TRANSPORT_PROTOCOL=http2` in `com.cloudflare.lightwalletd` LaunchAgent.
+3. **Origin hop:** Prefer `LWD_ORIGIN_TLS_PORT=8443 ./scripts/setup-cloudflare-tunnel.sh --with-caddy` so cloudflared → **Caddy TLS (h2)** → **lightwalletd h2c :9067**. Caddy template uses `flush_interval -1` and `transport http { versions h2c 2 }`.
+
+Regenerate tunnel + Caddy after pulling this repo:
+
+```bash
+cd ~/GitHub/darkfi-lightwalletd
+LWD_PUBLIC_HOST=testnet.lightwalletd.com ./scripts/setup-cloudflare-tunnel.sh --with-caddy
+```
+
+Smoke from any host:
+
+```bash
+grpcurl -import-path proto -proto lightwallet.proto \
+  testnet.lightwalletd.com:443 darkfi.lightwallet.DarkFiLightWallet/GetLightInfo
+```
+
+Loopback origin (Studio only):
+
+```bash
+grpcurl -insecure -import-path proto -proto lightwallet.proto \
+  127.0.0.1:8443 darkfi.lightwallet.DarkFiLightWallet/GetLightInfo
+```
+
 ### Build & Deploy `darkfi-lightwalletd` on Mac Studio
 
 Use the **stable** Rust toolchain on macOS (nightly breaks `branches 0.4.6`):
