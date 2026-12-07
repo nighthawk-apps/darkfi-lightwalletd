@@ -493,8 +493,14 @@ mod tests {
         let h3 = pool
             .insert_for_peer(peer3, key_expiring(100), 512, 0)
             .unwrap();
-        assert!(pool.lookup(&h1, 0).is_some(), "recently looked up h1 must survive eviction");
-        assert!(pool.lookup(&h2, 0).is_none(), "idle h2 must be evicted first");
+        assert!(
+            pool.lookup(&h1, 0).is_some(),
+            "recently looked up h1 must survive eviction"
+        );
+        assert!(
+            pool.lookup(&h2, 0).is_none(),
+            "idle h2 must be evicted first"
+        );
         assert!(pool.lookup(&h3, 0).is_some());
     }
 }

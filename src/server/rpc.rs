@@ -425,7 +425,11 @@ impl DarkFiLightWallet for LightWalletService {
         {
             return Err(Status::invalid_argument("invalid output_index"));
         }
-        if req.extra_omr_clues.iter().any(|c| c.output_index == u32::MAX) {
+        if req
+            .extra_omr_clues
+            .iter()
+            .any(|c| c.output_index == u32::MAX)
+        {
             return Err(Status::invalid_argument("invalid output_index"));
         }
         let (tx_data, mut omr_clue, mut metadata_enc) =
@@ -660,7 +664,16 @@ impl DarkFiLightWallet for LightWalletService {
                     "Transaction broadcast failed: {e}"
                 );
                 // Rejected txs must not park clue hints or metadata for the full TTL.
-                if drop_pre_broadcast_rows(PreBroadcastFollowup::BroadcastFailed) {
+                // Only a JSON-RPC answer is a rejection. A transport or parse
+                // failure may follow darkfid accepting the tx; a retry is then
+                // a duplicate, so dropping here would lose the clue for good.
+                let followup = match e {
+                    crate::error::LightWalletError::RpcError(_) => {
+                        PreBroadcastFollowup::BroadcastFailed
+                    }
+                    _ => PreBroadcastFollowup::BroadcastIndeterminate,
+                };
+                if drop_pre_broadcast_rows(followup) {
                     if let Some(hash) = tx_hash_for_clue {
                         cleanup_pre_broadcast(&hash);
                     }
@@ -1158,8 +1171,8 @@ impl DarkFiLightWallet for LightWalletService {
                 ));
             }
             let raw_bytes: usize = upload.keys.iter().map(|k| k.len()).sum();
-            let estimated_parsed_bytes =
-                (upload.keys.len() as u64).saturating_mul(detection_pool::ESTIMATED_PARSED_KEY_BYTES);
+            let estimated_parsed_bytes = (upload.keys.len() as u64)
+                .saturating_mul(detection_pool::ESTIMATED_PARSED_KEY_BYTES);
             self.pool_lock()?
                 .can_accept_parsed_bytes(
                     raw_bytes,
@@ -1568,9 +1581,11 @@ impl DarkFiLightWallet for LightWalletService {
                     {
                         Ok(Ok(p)) => p,
                         Ok(Err(_)) => {
-                            let _ =
-                                send_stream(&tx, Err(Status::unavailable("PIR workers unavailable")))
-                                    .await;
+                            let _ = send_stream(
+                                &tx,
+                                Err(Status::unavailable("PIR workers unavailable")),
+                            )
+                            .await;
                             break;
                         }
                         Err(_) => {

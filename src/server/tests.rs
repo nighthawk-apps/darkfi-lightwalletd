@@ -1088,6 +1088,133 @@ fn confirm_connection_error_keeps_pre_broadcast_rows() {
     assert!(drop_pre_broadcast_rows(
         PreBroadcastFollowup::BroadcastFailed
     ));
+    assert!(!drop_pre_broadcast_rows(
+        PreBroadcastFollowup::BroadcastIndeterminate
+    ));
+}
+
+/// Reads `tx.broadcast`, then closes without a reply (darkfid may have taken the tx).
+async fn spawn_mock_darkfid_broadcast_no_reply() -> String {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn send_transaction_keeps_pre_broadcast_metadata_when_broadcast_reply_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let tx = darkfi::tx::Transaction {
+        calls: vec![],
+        proofs: vec![],
+        signatures: vec![],
+    };
+    let tx_hash = *tx.hash().inner();
+    let raw_tx = darkfi_serial::serialize(&tx);
+    let url_str = spawn_mock_darkfid_broadcast_no_reply().await;
+    let (_tx, rx) = tokio::sync::watch::channel(0u32);
+    let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
+        url::Url::parse(&url_str).unwrap(),
+    ));
+    let svc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        rpc,
+        "test".into(),
+        0x01,
+        10_000,
+        10_000,
+        DEFAULT_MAX_TX_BYTES,
+        rx,
+        Vec::new(),
+    );
+
+    let resp = DarkFiLightWallet::send_transaction(
+        &svc,
+        Request::new(proto::RawTransaction {
+            data: raw_tx,
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: b"memo-for-lost-broadcast-reply".to_vec(),
+            extra_omr_clues: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(resp.error, "Transaction broadcast failed");
+    assert!(
+        cache.has_omr_metadata_enc(&tx_hash).unwrap(),
+        "a lost broadcast reply must keep pre-broadcast metadata until the TTL"
+    );
+}
+
+#[tokio::test]
+async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejection() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (r, mut w) = stream.into_split();
+        let mut line = String::new();
+        let _ = BufReader::new(r).read_line(&mut line).await;
+        let resp = r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"rejected"},"id":1}"#;
+        let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let tx = darkfi::tx::Transaction {
+        calls: vec![],
+        proofs: vec![],
+        signatures: vec![],
+    };
+    let tx_hash = *tx.hash().inner();
+    let (_tx, rx) = tokio::sync::watch::channel(0u32);
+    let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
+        url::Url::parse(&format!("http://{addr}")).unwrap(),
+    ));
+    let svc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        rpc,
+        "test".into(),
+        0x01,
+        10_000,
+        10_000,
+        DEFAULT_MAX_TX_BYTES,
+        rx,
+        Vec::new(),
+    );
+
+    let resp = DarkFiLightWallet::send_transaction(
+        &svc,
+        Request::new(proto::RawTransaction {
+            data: darkfi_serial::serialize(&tx),
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: b"memo-for-rejected-broadcast".to_vec(),
+            extra_omr_clues: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(resp.error, "Transaction broadcast failed");
+    assert!(
+        !cache.has_omr_metadata_enc(&tx_hash).unwrap(),
+        "a JSON-RPC broadcast rejection must drop pre-broadcast metadata"
+    );
 }
 
 #[tokio::test]

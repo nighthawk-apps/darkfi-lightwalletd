@@ -527,9 +527,7 @@ impl Cache {
             return Ok(());
         }
         if output_index == Some(u32::MAX) {
-            return Err(LightWalletError::CacheError(
-                "invalid output_index".into(),
-            ));
+            return Err(LightWalletError::CacheError("invalid output_index".into()));
         }
         self.prune_expired_omr_clue_hints()?;
         self.drop_omr_clue_hint_if_expired(tx_hash)?;
@@ -665,9 +663,7 @@ impl Cache {
             return Ok(());
         }
         if output_index == Some(u32::MAX) {
-            return Err(LightWalletError::CacheError(
-                "invalid output_index".into(),
-            ));
+            return Err(LightWalletError::CacheError("invalid output_index".into()));
         }
         if metadata_enc.len() > MAX_OMR_METADATA_ENC_BYTES {
             return Err(LightWalletError::CacheError(format!(

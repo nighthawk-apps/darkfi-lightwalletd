@@ -562,6 +562,9 @@ pub(super) fn backend_unavailable() -> Status {
 pub(super) enum PreBroadcastFollowup {
     /// `broadcast_tx` itself failed. The transaction was not accepted.
     BroadcastFailed,
+    /// `broadcast_tx` lost the connection or got an unreadable reply. darkfid
+    /// may already hold the transaction. Keep the clue until the TTL.
+    BroadcastIndeterminate,
     /// The node answered, and the tx is not in the mempool or on chain.
     NotConfirmed,
     /// The node answered, and the tx is in the mempool or on chain.
@@ -576,8 +579,8 @@ pub(super) enum PreBroadcastFollowup {
 
 /// Whether clue hints and encrypted metadata stored before broadcast should be deleted.
 ///
-/// A lost or indeterminate confirm after a successful broadcast keeps the rows.
-/// The 24h TTL reaps them. Broadcast failure and a negative confirm still drop them.
+/// A lost or indeterminate broadcast or confirm keeps the rows; the 24h TTL
+/// reaps them. A JSON-RPC broadcast rejection and a negative confirm drop them.
 pub(super) fn drop_pre_broadcast_rows(followup: PreBroadcastFollowup) -> bool {
     matches!(
         followup,

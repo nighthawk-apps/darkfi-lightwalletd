@@ -820,14 +820,16 @@ impl LightWalletService {
                 .txs
                 .iter()
                 .flat_map(|tx| {
-                    tx.outputs.iter().map(|o| crate::omr_detector::NoteForDetection {
-                        encrypted_note: if o.omr_clue.is_empty() {
-                            o.encrypted_note.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        omr_clue: o.omr_clue.clone(),
-                    })
+                    tx.outputs
+                        .iter()
+                        .map(|o| crate::omr_detector::NoteForDetection {
+                            encrypted_note: if o.omr_clue.is_empty() {
+                                o.encrypted_note.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            omr_clue: o.omr_clue.clone(),
+                        })
                 })
                 .collect();
             notes.push((height, block_notes));
@@ -980,7 +982,9 @@ impl LightWalletService {
                             Ok(out)
                         }
                     })
-                    .map_err(|e| Status::invalid_argument(format!("UnifOMR detection error: {e}")))?;
+                    .map_err(|e| {
+                        Status::invalid_argument(format!("UnifOMR detection error: {e}"))
+                    })?;
                 Ok::<_, Status>((digest, window.truncated, window.slot_heights_wire.clone()))
             })
             .await
