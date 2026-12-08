@@ -28,7 +28,7 @@ ignore = [
     { id = "RUSTSEC-2025-0057", reason = "fxhash 0.2.1 pulled transitively by sled 0.34 / pinned darkfi" },
     { id = "RUSTSEC-2024-0384", reason = "instant 0.1.13 pulled transitively by sled 0.34 / parking_lot_core" },
 
-    # Transitive via pinned darkfi 0.5.0 (nighthawk-testnet pin b87318e80) and its
+    # Transitive via pinned darkfi 0.5.0 (nighthawk-testnet pin ad255f5f8) and its
     # embedded arti-client 0.48.0 dependency tree. darkfi-lightwalletd does not
     # use Arti Tor, SQLite, RSA, or async-std at runtime.
     { id = "RUSTSEC-2021-0139", reason = "ansi_term 0.12.1 via structopt in pinned darkfi 0.5.0" },
