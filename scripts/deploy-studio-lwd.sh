@@ -60,9 +60,17 @@ if [[ -z "$LWD_BIN_SRC" ]]; then
   fi
 fi
 
-cp -f "$LWD_BIN_SRC" "$INSTALL_BIN"
-chmod 755 "$INSTALL_BIN"
-"$INSTALL_BIN" --version || true
+# Install through a new file. Overwriting a signed Mach-O in place leaves the
+# kernel's cached signature stale, and macOS kills the binary when it starts.
+tmp_bin="$(mktemp "${INSTALL_BIN}.XXXXXX")"
+cp "$LWD_BIN_SRC" "$tmp_bin"
+chmod 755 "$tmp_bin"
+if [[ "$(uname -s)" == Darwin ]]; then
+  codesign --force --sign - "$tmp_bin" >/dev/null 2>&1 || true
+fi
+# Keep the running service if the new binary cannot start.
+"$tmp_bin" --version || { rm -f "$tmp_bin"; echo "new binary failed to run" >&2; exit 1; }
+mv -f "$tmp_bin" "$INSTALL_BIN"
 
 [[ -f "$CONFIG" ]] || { echo "missing $CONFIG" >&2; exit 1; }
 grep -q grpc_listen "$CONFIG" || { echo "config missing grpc_listen" >&2; exit 1; }
@@ -98,6 +106,11 @@ cat >"$PLIST" <<EOF
 EOF
 
 launchctl bootout "gui/$(id -u)/${PLIST_ID}" 2>/dev/null || true
+# bootstrap fails with an I/O error while the old service is still unloading.
+for _ in $(seq 1 20); do
+  launchctl print "gui/$(id -u)/${PLIST_ID}" >/dev/null 2>&1 || break
+  sleep 0.5
+done
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 launchctl kickstart -k "gui/$(id -u)/${PLIST_ID}"
 
