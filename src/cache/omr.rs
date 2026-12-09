@@ -291,16 +291,16 @@ impl Cache {
             self.delete_omr_metadata_enc(key.as_slice())?;
         }
 
-        // 0.3.12 stored ciphertext with no TTL meta. Those rows never expire
-        // on their own; drop them instead of backfilling a timestamp.
-        let mut legacy = Vec::new();
+        // Ciphertext with no TTL meta (a crash between the two writes) would
+        // never expire; drop it.
+        let mut orphaned = Vec::new();
         for item in self.omr_metadata_enc.iter() {
             let (key, _) = item?;
             if self.omr_metadata_enc_meta.get(key.as_ref())?.is_none() {
-                legacy.push(key.to_vec());
+                orphaned.push(key.to_vec());
             }
         }
-        for key in legacy {
+        for key in orphaned {
             // A store may have written TTL meta after this key was queued.
             if self.omr_metadata_enc_meta.get(key.as_slice())?.is_some() {
                 continue;
@@ -324,8 +324,8 @@ impl Cache {
 
     /// Drop this tx's encrypted OMR metadata when its TTL has elapsed.
     ///
-    /// A ciphertext row with no meta record is a legacy 0.3.12 insert. It has
-    /// no TTL, so it is deleted rather than kept.
+    /// A ciphertext row with no meta record has no TTL, so it is deleted
+    /// rather than kept.
     pub(super) fn drop_omr_metadata_enc_if_expired(&self, tx_hash: &[u8; 32]) -> Result<bool> {
         let now = omr_hint_unix_now();
         match self.omr_metadata_enc_meta.get(tx_hash.as_slice())? {
@@ -436,7 +436,7 @@ pub(super) fn omr_hint_meta_expired(value: &[u8], now: u64) -> bool {
     now.saturating_sub(stored_at) > OMR_CLUE_HINT_TTL_SECS
 }
 
-/// `None` is a legacy ciphertext row with no TTL meta. Those are not kept.
+/// `None` is a ciphertext row with no TTL meta. Those are not kept.
 pub(super) fn omr_metadata_enc_row_expired(meta: Option<&[u8]>, now: u64) -> bool {
     match meta {
         Some(value) => omr_hint_meta_expired(value, now),

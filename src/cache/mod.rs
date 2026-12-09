@@ -109,7 +109,6 @@ pub(super) const META_TIP_MERKLE_SCHEMA: &[u8] = b"tip_merkle_schema";
 pub(super) const TIP_MERKLE_SCHEMA_VERSION: u32 = 1;
 pub(super) const META_CACHE_FORMAT: &[u8] = b"cache_format";
 pub(super) const META_CLUE_DIR_PEPPER: &[u8] = b"unifomr_clue_dir_pepper";
-pub(super) const META_CLUE_DIR_PEPPER_ANCHOR: &[u8] = b"unifomr_clue_dir_pepper_anchor";
 pub(super) const META_TIP_FETCHED_UNIX: &[u8] = b"tip_fetched_unix";
 /// Height the in-progress rewind must reach. Cleared only after the tip matches.
 pub(super) const META_REWINDING_TO: &[u8] = b"rewinding_to";

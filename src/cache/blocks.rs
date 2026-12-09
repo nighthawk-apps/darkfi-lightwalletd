@@ -48,17 +48,12 @@ impl Cache {
             max_omr_metadata_enc_entries: AtomicUsize::new(MAX_OMR_METADATA_ENC_ENTRIES),
             omr_clue_hints_count: AtomicUsize::new(0),
         };
-        cache.retire_obsolete_names()?;
         cache
             .clue_pubkey_count
             .store(cache.omr_clue_pubkeys.len(), Ordering::Relaxed);
         cache.ensure_cache_format()?;
         cache.verify_tip_readable()?;
         cache.reconcile_tip_merkle()?;
-        // Old caches have the tip tree only in META. Index it so checkpoint
-        // reads see a snapshot before the next block arrives. Missing interval
-        // rows appear as later heights are appended or the tip is rebuilt.
-        cache.index_existing_tip_snapshot()?;
         // Restart must append to the persisted tip, not an empty sentinel.
         cache.load_live_tip_from_disk()?;
         // Count ciphertext rows before the startup sweep decrements for each delete.
@@ -69,86 +64,9 @@ impl Cache {
             .omr_clue_hints_count
             .store(cache.omr_clue_hints.len(), Ordering::Relaxed);
         // Best-effort prune of orphan hints left from previous runs (S21).
-        // Also drops legacy omr_metadata_enc rows that have no TTL meta.
+        // Also drops OMR ciphertext rows whose TTL meta never landed.
         let _ = cache.prune_expired_omr_clue_hints();
         Ok(cache)
-    }
-
-    /// Drop sled names left behind when trees and meta keys lost their
-    /// `_v1` / `_v2` suffixes. The weak Pcg32 attestation key is deleted.
-    /// The CSPRNG attestation key and the decoy pepper are copied forward
-    /// once, then the old rows are removed. Safe to run on every open.
-    pub(super) fn retire_obsolete_names(&self) -> Result<()> {
-        const OLD_ATTEST_V1: &[u8] = b"unifomr_dir_attest_sk_v1";
-        const OLD_ATTEST_V2: &[u8] = b"unifomr_dir_attest_sk_v2";
-        const ATTEST: &[u8] = b"unifomr_dir_attest_sk";
-        const OLD_PEPPER: &[u8] = b"unifomr_clue_dir_pepper_v1";
-        const OLD_CLUE_TREE: &str = "lightwalletd_omr_clue_pubkeys_v2";
-        const OLD_CLUE_TREE_V1: &str = "lightwalletd_omr_clue_pubkeys_v1";
-
-        let attest_missing = !matches!(self.meta.get(ATTEST)?, Some(bytes) if bytes.len() == 32);
-        if attest_missing {
-            if let Some(old) = self.meta.get(OLD_ATTEST_V2)? {
-                if old.len() == 32 {
-                    self.meta.insert(ATTEST, old.as_ref())?;
-                }
-            }
-        }
-        self.meta.remove(OLD_ATTEST_V1)?;
-        self.meta.remove(OLD_ATTEST_V2)?;
-
-        let pepper_missing =
-            !matches!(self.meta.get(META_CLUE_DIR_PEPPER)?, Some(bytes) if bytes.len() == 32);
-        if pepper_missing {
-            if let Some(old) = self.meta.get(OLD_PEPPER)? {
-                if old.len() == 32 {
-                    self.meta.insert(META_CLUE_DIR_PEPPER, old.as_ref())?;
-                }
-            }
-        }
-        self.meta.remove(OLD_PEPPER)?;
-        self.meta.remove(META_CLUE_DIR_PEPPER_ANCHOR)?;
-        self.meta.remove(b"unifomr_clue_dir_pepper_anchor_v1")?;
-
-        if self.tree_exists(OLD_CLUE_TREE) {
-            let old = self.db.open_tree(OLD_CLUE_TREE)?;
-            for item in old.iter() {
-                let (key, value) = item?;
-                if self.omr_clue_pubkeys.get(key.as_ref())?.is_none() {
-                    self.omr_clue_pubkeys.insert(key, value)?;
-                }
-            }
-            drop(old);
-            self.db.drop_tree(OLD_CLUE_TREE)?;
-        }
-        if self.tree_exists(OLD_CLUE_TREE_V1) {
-            self.db.drop_tree(OLD_CLUE_TREE_V1)?;
-        }
-        // Migrate legacy b"v3"-prefixed clue pubkey rows once on startup so
-        // `parse_clue_pubkey_value` does not have to guess whether `[0x76, 0x33]`
-        // is a legacy tag or `key_version & 0xFFFF == 0x3376`.
-        let mut legacy_v3: Vec<(sled::IVec, Vec<u8>)> = Vec::new();
-        for item in self.omr_clue_pubkeys.iter() {
-            let (k, v) = item?;
-            if v.len() >= 14 && &v[..2] == b"v3" && Self::parse_clue_pubkey_value(&v).is_none() {
-                if let Some((ver, _, _)) = Self::parse_clue_pubkey_value(&v[2..]) {
-                    if ver != 0 {
-                        legacy_v3.push((k, v[2..].to_vec()));
-                    }
-                }
-            }
-        }
-        for (k, stripped) in legacy_v3 {
-            self.omr_clue_pubkeys.insert(k, stripped)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn tree_exists(&self, name: &str) -> bool {
-        self.db
-            .tree_names()
-            .iter()
-            .any(|existing| existing.as_ref() == name.as_bytes())
     }
 
     /// Drop compact blocks and the indexes rebuilt from them.
@@ -1355,17 +1273,6 @@ impl Cache {
     }
 
     /// If META already holds a tip tree (pre-snapshot cache), index that one row.
-    pub(super) fn index_existing_tip_snapshot(&self) -> Result<()> {
-        let Some((height, data)) = self.get_tip_tree_state()? else {
-            return Ok(());
-        };
-        if self.merkle_snapshots.get(height.to_be_bytes())?.is_none() {
-            self.merkle_snapshots
-                .insert(height.to_be_bytes(), data.as_slice())?;
-        }
-        Ok(())
-    }
-
     /// Snapshot bytes at `height`, if that row was retained.
     pub fn merkle_snapshot(&self, height: u32) -> Result<Option<Vec<u8>>> {
         Ok(self

@@ -1,0 +1,1 @@
+- Startup cache migrations for pre-release formats: renamed `_v1`/`_v2` trees and meta keys, `v3`-prefixed clue public key rows, and tip snapshots stored only in META. A node whose cache predates 0.3.17 must run 0.3.17 once first, or clear its cache directory and resync.
