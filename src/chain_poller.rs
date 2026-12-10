@@ -113,12 +113,12 @@ pub(crate) fn classify_tips(
         };
     }
 
-    if let Some(h) = remote_hash_at_cached_tip {
-        if h != cached_hash {
-            return TipAction::ReorgFrom {
-                height: cached_height,
-            };
-        }
+    if let Some(h) = remote_hash_at_cached_tip
+        && h != cached_hash
+    {
+        return TipAction::ReorgFrom {
+            height: cached_height,
+        };
     }
 
     TipAction::Fetch {
@@ -402,16 +402,16 @@ impl ChainPoller {
 
             if height > 0 {
                 let prev_hash = *block_info.header.previous.inner();
-                if let Some(cached_prev_hash) = self.cache.get_block_hash(height - 1)? {
-                    if prev_hash != cached_prev_hash {
-                        warn!(
-                            target: "lightwalletd::chain_poller",
-                            "Reorg detected at height {height} (prev_hash mismatch)"
-                        );
-                        return self
-                            .rewind_to_common_ancestor(height.saturating_sub(1))
-                            .await;
-                    }
+                if let Some(cached_prev_hash) = self.cache.get_block_hash(height - 1)?
+                    && prev_hash != cached_prev_hash
+                {
+                    warn!(
+                        target: "lightwalletd::chain_poller",
+                        "Reorg detected at height {height} (prev_hash mismatch)"
+                    );
+                    return self
+                        .rewind_to_common_ancestor(height.saturating_sub(1))
+                        .await;
                 }
             }
 

@@ -35,18 +35,18 @@
 
 use darkfi::blockchain::block_store::BlockInfo;
 use darkfi_dao_contract::{
+    DaoFunction,
     model::{
         DaoAuthMoneyTransferParams, DaoExecParams, DaoMintParams, DaoProposeParams, DaoVoteParams,
     },
-    DaoFunction,
 };
 use darkfi_money_contract::{
+    MoneyFunction,
     model::{
         MoneyAuthTokenFreezeParamsV1, MoneyAuthTokenMintParamsV1, MoneyBurnParamsV1,
         MoneyFeeParamsV1, MoneyGenesisMintParamsV1, MoneyPoWRewardParamsV1, MoneyTokenMintParamsV1,
         MoneyTransferParamsV1,
     },
-    MoneyFunction,
 };
 use darkfi_sdk::crypto::pasta_prelude::PrimeField;
 use darkfi_sdk::crypto::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
@@ -423,8 +423,8 @@ mod tests {
     use darkfi::blockchain::{BlockInfo, Header, HeaderHash};
     use darkfi::tx::Transaction;
     use darkfi::util::time::Timestamp;
-    use darkfi_sdk::crypto::schnorr::Signature;
     use darkfi_sdk::crypto::ContractId;
+    use darkfi_sdk::crypto::schnorr::Signature;
     use darkfi_sdk::dark_tree::DarkLeaf;
     use darkfi_sdk::tx::ContractCall;
 
@@ -622,8 +622,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_dao_propose_survives_without_proofs_or_inputs() {
-        use darkfi_dao_contract::model::{DaoProposeParams, DaoProposeParamsInput};
         use darkfi_dao_contract::DaoFunction;
+        use darkfi_dao_contract::model::{DaoProposeParams, DaoProposeParamsInput};
         use darkfi_money_contract::model::Nullifier;
         use darkfi_sdk::crypto::{MerkleNode, PublicKey, SecretKey};
         use darkfi_sdk::pasta::group::Group;

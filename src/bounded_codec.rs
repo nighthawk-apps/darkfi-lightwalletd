@@ -8,10 +8,10 @@
 
 use std::any::TypeId;
 
-use prost::bytes::Buf;
 use prost::Message;
-use tonic::codec::{Codec, DecodeBuf, Decoder};
+use prost::bytes::Buf;
 use tonic::Status;
+use tonic::codec::{Codec, DecodeBuf, Decoder};
 use tonic_prost::{ProstCodec, ProstDecoder};
 
 use crate::omr_envelope::MAX_FHE_CLUE_BYTES;
@@ -515,7 +515,7 @@ mod tests {
         // — well below 8 KiB wire cap, yet above MAX_SPARSE_HEIGHTS.
         let mut wire = Vec::with_capacity(600);
         wire.push((1 << 3) | 2); // field 1, length-delimited (packed)
-                                 // Encode length varint 513 = 0x81 0x04
+        // Encode length varint 513 = 0x81 0x04
         wire.push(0x81);
         wire.push(0x04);
         wire.resize(wire.len() + 513, 0x00);
@@ -627,11 +627,12 @@ mod tests {
         );
         // Response-only types are unrestricted by request wire policy.
         assert!(policy_for::<proto::CompactBlock>().is_none());
-        assert!(validate_bytes::<proto::DetectionKeyChunk>(&vec![
-            0u8;
-            MAX_DETECTION_KEY_CHUNK_WIRE_BYTES
-                + 1
-        ])
-        .is_err());
+        assert!(
+            validate_bytes::<proto::DetectionKeyChunk>(&vec![
+                0u8;
+                MAX_DETECTION_KEY_CHUNK_WIRE_BYTES + 1
+            ])
+            .is_err()
+        );
     }
 }

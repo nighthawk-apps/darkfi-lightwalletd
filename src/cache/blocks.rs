@@ -87,12 +87,6 @@ impl Cache {
         self.meta.remove(META_TIP_HASH).map_err(io)?;
         self.meta.remove(META_TIP_MERKLE_TREE).map_err(io)?;
         self.meta.remove(META_TIP_MERKLE_HEIGHT).map_err(io)?;
-        self.meta
-            .insert(
-                META_TIP_MERKLE_SCHEMA,
-                &TIP_MERKLE_SCHEMA_VERSION.to_be_bytes(),
-            )
-            .map_err(io)?;
         self.meta.remove(META_TIP_CHAIN_FACTS).map_err(io)?;
         self.meta.remove(META_PRUNED_BELOW_HEIGHT).map_err(io)?;
         self.meta.remove(META_REWINDING_TO).map_err(io)?;
@@ -122,7 +116,7 @@ impl Cache {
                     warn!(
                         target: "lightwalletd::cache",
                         "Cache format {found} != {CACHE_FORMAT_VERSION}; clearing derived \
-                         compact blocks so they rebuild with DAO calls and func_code"
+                         compact blocks so they rebuild from darkfid"
                     );
                     self.clear_derived_block_cache()?;
                     self.meta
@@ -175,58 +169,25 @@ impl Cache {
         Ok(Some(u32::from_be_bytes(bytes.as_ref().try_into().unwrap())))
     }
 
-    pub(super) fn tip_merkle_schema(&self) -> Result<u32> {
-        let Some(bytes) = self.meta.get(META_TIP_MERKLE_SCHEMA)? else {
-            return Ok(0);
-        };
-        if bytes.len() != 4 {
-            return Ok(0);
-        }
-        Ok(u32::from_be_bytes(bytes.as_ref().try_into().unwrap()))
-    }
-
-    pub(super) fn snapshot_missing_sentinel(&self, height: u32) -> Result<bool> {
-        let Some(bytes) = self.merkle_snapshots.get(height.to_be_bytes())? else {
-            return Ok(false);
-        };
-        Ok(
-            match darkfi_serial::deserialize::<darkfi_sdk::crypto::MerkleTree>(&bytes) {
-                Ok(tree) => tree.root(0).is_none(),
-                Err(_) => true,
-            },
-        )
-    }
-
     /// Reconcile `META_TIP_HEIGHT` and `META_TIP_MERKLE_HEIGHT` on startup.
     ///
     /// A crash between writing the tip height and persisting the updated tip
-    /// Merkle tree can leave `tip_height != tip_merkle_height`, or leave stale
-    /// Merkle metadata after an empty reset, or retain legacy pre-sentinel
-    /// snapshots missing the `ZERO` sentinel leaf. Rebuild or clear immediately
-    /// so `GetTreeState` does not stay wedged until the next block arrives.
+    /// Merkle tree can leave `tip_height != tip_merkle_height`, an unreadable
+    /// tip tree, or stale Merkle metadata after an empty reset. Rebuild or
+    /// clear immediately so `GetTreeState` does not stay wedged until the next
+    /// block arrives.
     pub(super) fn reconcile_tip_merkle(&self) -> Result<()> {
         match self.get_tip()? {
             None => {
                 let has_merkle_meta = self.meta.get(META_TIP_MERKLE_HEIGHT)?.is_some()
                     || self.meta.get(META_TIP_MERKLE_TREE)?.is_some()
                     || !self.merkle_snapshots.is_empty();
-                let mut flushed = false;
                 if has_merkle_meta {
                     warn!(
                         target: "lightwalletd::cache",
                         "Cache has no tip but retained Merkle metadata/snapshots; clearing"
                     );
                     self.reset_tip_merkle_state()?;
-                    flushed = true;
-                }
-                if self.tip_merkle_schema()? != TIP_MERKLE_SCHEMA_VERSION {
-                    self.meta.insert(
-                        META_TIP_MERKLE_SCHEMA,
-                        &TIP_MERKLE_SCHEMA_VERSION.to_be_bytes(),
-                    )?;
-                    flushed = true;
-                }
-                if flushed {
                     self.db.flush()?;
                 }
                 Ok(())
@@ -234,47 +195,25 @@ impl Cache {
             Some((tip_height, _)) => {
                 let tip_state = self.get_tip_tree_state()?;
                 let merkle_height = tip_state.as_ref().map(|(h, _)| *h);
-                let tip_missing_sentinel = match tip_state {
-                    Some((_, bytes)) => {
-                        match darkfi_serial::deserialize::<darkfi_sdk::crypto::MerkleTree>(&bytes) {
-                            Ok(tree) => tree.root(0).is_none(),
-                            Err(_) => true,
-                        }
+                let tip_unreadable = tip_state.is_some_and(|(_, bytes)| {
+                    darkfi_serial::deserialize::<darkfi_sdk::crypto::MerkleTree>(&bytes).is_err()
+                });
+                if tip_unreadable || merkle_height != Some(tip_height) {
+                    if self.pruned_below_height()? > 0 && tip_unreadable {
+                        return Err(LightWalletError::CacheError(
+                            "pruned cache has an unreadable tip Merkle tree; clear the derived \
+                             cache and resync from darkfid"
+                                .into(),
+                        ));
                     }
-                    None => false,
-                };
-                let schema = self.tip_merkle_schema()?;
-                let needs_full_reset = schema != TIP_MERKLE_SCHEMA_VERSION
-                    || self.snapshot_missing_sentinel(0)?
-                    || tip_missing_sentinel;
-
-                if needs_full_reset {
-                    if self.pruned_below_height()? == 0 {
-                        warn!(
-                            target: "lightwalletd::cache",
-                            "Tip Merkle schema {schema} != {TIP_MERKLE_SCHEMA_VERSION} or legacy sentinel-less snapshot detected; resetting and rebuilding from cached coins 0..={tip_height}"
-                        );
-                        self.reset_tip_merkle_state()?;
-                        self.rebuild_tip_merkle_tree(tip_height)?;
-                        self.meta.insert(
-                            META_TIP_MERKLE_SCHEMA,
-                            &TIP_MERKLE_SCHEMA_VERSION.to_be_bytes(),
-                        )?;
-                        self.db.flush()?;
-                    } else {
-                        error!(
-                            target: "lightwalletd::cache",
-                            "Pruned cache has legacy sentinel-less Merkle snapshots (schema {schema}); clear the derived cache directory and resync from darkfid"
-                        );
-                        return Err(LightWalletError::CacheError(format!(
-                            "pruned cache has incompatible tip Merkle schema {schema}; clear the derived cache and resync from darkfid"
-                        )));
-                    }
-                } else if merkle_height != Some(tip_height) {
                     warn!(
                         target: "lightwalletd::cache",
-                        "Tip height {tip_height} != tip Merkle height {merkle_height:?}; rebuilding tip Merkle tree"
+                        "Tip height {tip_height} != tip Merkle height {merkle_height:?} \
+                         (unreadable: {tip_unreadable}); rebuilding tip Merkle tree"
                     );
+                    if tip_unreadable {
+                        self.reset_tip_merkle_state()?;
+                    }
                     self.rebuild_tip_merkle_tree(tip_height)?;
                     self.db.flush()?;
                 }
@@ -298,11 +237,11 @@ impl Cache {
     pub(super) fn repair_missing_tip(&self, recorded: u32) -> Result<()> {
         let end = recorded.to_be_bytes();
         let highest = self.compact_blocks.range(..=end).next_back().transpose()?;
-        if let Some((key, _)) = highest {
-            if key.len() == 4 {
-                let height = u32::from_be_bytes(key.as_ref().try_into().unwrap());
-                return self.rewind_to_height(height);
-            }
+        if let Some((key, _)) = highest
+            && key.len() == 4
+        {
+            let height = u32::from_be_bytes(key.as_ref().try_into().unwrap());
+            return self.rewind_to_height(height);
         }
         self.meta.remove(META_TIP_HEIGHT)?;
         self.meta.remove(META_TIP_HASH)?;
@@ -341,15 +280,14 @@ impl Cache {
         )?;
 
         // Store height → hash, cleaning stale reverse index when overwriting a different hash
-        if let Some(old_hash) = self.block_hashes.insert(height_key, &block.hash)? {
-            if old_hash.as_ref() != block.hash.as_slice()
-                && self
-                    .hash_to_height
-                    .get(old_hash.as_ref())?
-                    .is_some_and(|v| v.as_ref() == height_key.as_slice())
-            {
-                self.hash_to_height.remove(old_hash.as_ref())?;
-            }
+        if let Some(old_hash) = self.block_hashes.insert(height_key, &block.hash)?
+            && old_hash.as_ref() != block.hash.as_slice()
+            && self
+                .hash_to_height
+                .get(old_hash.as_ref())?
+                .is_some_and(|v| v.as_ref() == height_key.as_slice())
+        {
+            self.hash_to_height.remove(old_hash.as_ref())?;
         }
 
         // Store hash → height
@@ -394,21 +332,21 @@ impl Cache {
 
         // Historical backfill (e.g. missing genesis after a birthday import)
         // must not rewind META_TIP or append coins at the end of the live tree.
-        if let Some((tip_h, _)) = self.get_tip()? {
-            if block.height < tip_h {
-                if self.pruned_below_height()? > block.height {
-                    return Ok(());
-                }
-                debug!(
-                    target: "lightwalletd::cache",
-                    "Cached historical compact block at height {} (tip stays {tip_h})",
-                    block.height
-                );
-                // Snapshots at or above this height were built without these coins.
-                self.delete_snapshots_at_or_above(block.height)?;
-                self.rebuild_tip_merkle_tree(tip_h)?;
+        if let Some((tip_h, _)) = self.get_tip()?
+            && block.height < tip_h
+        {
+            if self.pruned_below_height()? > block.height {
                 return Ok(());
             }
+            debug!(
+                target: "lightwalletd::cache",
+                "Cached historical compact block at height {} (tip stays {tip_h})",
+                block.height
+            );
+            // Snapshots at or above this height were built without these coins.
+            self.delete_snapshots_at_or_above(block.height)?;
+            self.rebuild_tip_merkle_tree(tip_h)?;
+            return Ok(());
         }
 
         // Update chain tip
@@ -553,12 +491,11 @@ impl Cache {
     }
 
     pub(super) fn release_omr_clue_hint_slot(&self) {
-        #[allow(deprecated)]
-        let _ =
-            self.omr_clue_hints_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    cur.checked_sub(1)
-                });
+        let _ = self
+            .omr_clue_hints_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_sub(1)
+            });
     }
 
     /// Store recipient-encrypted OMR metadata for a pending transaction.
@@ -601,7 +538,7 @@ impl Cache {
 
         let now = omr_hint_unix_now();
         // TTL meta is written before ciphertext so a concurrent sweep cannot
-        // treat this insert as a legacy row that has no TTL.
+        // treat this insert as an orphan row that has no TTL.
         if let Err(e) = self
             .omr_metadata_enc_meta
             .insert(tx_hash.as_slice(), &now.to_le_bytes())
@@ -669,12 +606,9 @@ impl Cache {
 
     pub(super) fn release_omr_metadata_enc_slot(&self) {
         // Saturating: a stale count must not wrap and lock the registry.
-        // `try_update` is the newer name. This crate's MSRV is 1.88, which
-        // still calls the operation `fetch_update`.
-        #[allow(deprecated)]
         let _ =
             self.omr_metadata_enc_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     cur.checked_sub(1)
                 });
     }
@@ -1359,13 +1293,13 @@ impl Cache {
     }
 
     pub(super) fn reload_live_tip_locked(&self, live: &mut LiveTipTree) {
-        if let Ok(Some((height, bytes))) = self.get_tip_tree_state() {
-            if let Ok(tree) = darkfi_serial::deserialize(&bytes) {
-                live.height = Some(height);
-                live.tree = tree;
-                live.load_failed = false;
-                return;
-            }
+        if let Ok(Some((height, bytes))) = self.get_tip_tree_state()
+            && let Ok(tree) = darkfi_serial::deserialize(&bytes)
+        {
+            live.height = Some(height);
+            live.tree = tree;
+            live.load_failed = false;
+            return;
         }
         live.height = None;
         live.tree = Self::empty_tip_tree();
@@ -1577,10 +1511,10 @@ impl Cache {
 
             // Preserve block_hashes for retained merkle snapshots so GetTreeState /
             // GetCheckpointSnapshot still return the checkpoint block_hash.
-            if !self.merkle_snapshots.contains_key(key)? {
-                if let Some(hash) = self.block_hashes.remove(key)? {
-                    self.hash_to_height.remove(hash.as_ref())?;
-                }
+            if !self.merkle_snapshots.contains_key(key)?
+                && let Some(hash) = self.block_hashes.remove(key)?
+            {
+                self.hash_to_height.remove(hash.as_ref())?;
             }
 
             self.nullifiers.remove(key)?;

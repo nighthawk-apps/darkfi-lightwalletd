@@ -35,8 +35,8 @@
 
 // Using bincode for compact block serialization (serde-based) to avoid
 // lifetime issues with darkfi_serial's async derive macros.
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tracing::{debug, error, info, warn};
 
@@ -82,11 +82,9 @@ pub const MAX_CLUE_PUBKEY_ENTRIES: usize = 100_000;
 pub const MAX_OMR_METADATA_ENC_ENTRIES: usize = 100_000;
 
 /// On-disk cache layout version. Bump when compact-block bincode or tree
-/// names change incompatibly. Missing key is treated as a pre-versioned
-/// store and stamped in place (no wipe). A mismatch clears derived block
-/// rows so the poller rebuilds them from darkfid; clue keys are kept.
-///
-/// 2: `CompactOutput.func_code`, DAO calls, and auth-token events.
+/// names change incompatibly. A new store is stamped with it; a mismatch
+/// clears derived block rows so the poller rebuilds them from darkfid (clue
+/// keys are kept).
 pub(super) const CACHE_FORMAT_VERSION: u32 = 2;
 
 /// OMR clue hints expire this many seconds after they were stored (S21).
@@ -104,9 +102,6 @@ pub(super) const META_TIP_HEIGHT: &[u8] = b"tip_height";
 pub(super) const META_TIP_HASH: &[u8] = b"tip_hash";
 pub(super) const META_TIP_MERKLE_TREE: &[u8] = b"tip_merkle_tree";
 pub(super) const META_TIP_MERKLE_HEIGHT: &[u8] = b"tip_merkle_height";
-/// Tip/interval Money Merkle tree format version (1 = seeded with `ZERO` sentinel leaf).
-pub(super) const META_TIP_MERKLE_SCHEMA: &[u8] = b"tip_merkle_schema";
-pub(super) const TIP_MERKLE_SCHEMA_VERSION: u32 = 1;
 pub(super) const META_CACHE_FORMAT: &[u8] = b"cache_format";
 pub(super) const META_CLUE_DIR_PEPPER: &[u8] = b"unifomr_clue_dir_pepper";
 pub(super) const META_TIP_FETCHED_UNIX: &[u8] = b"tip_fetched_unix";

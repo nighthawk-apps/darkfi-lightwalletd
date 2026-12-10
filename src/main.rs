@@ -696,7 +696,7 @@ mod header_tests {
 
     #[test]
     fn cli_args_parse_flags_and_reject_unknown() {
-        use super::{parse_cli_args, CliAction};
+        use super::{CliAction, parse_cli_args};
 
         assert_eq!(
             parse_cli_args(["lwd"]).unwrap(),

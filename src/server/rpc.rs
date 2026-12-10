@@ -371,20 +371,18 @@ impl DarkFiLightWallet for LightWalletService {
             })),
             Err(e) if e.is_connection() => Err(backend_unavailable()),
             Err(_) => {
-                if let Ok(pending) = self.rpc_client.get_pending_tx_hashes().await {
-                    if pending.iter().any(|h| h == &hash_hex) {
-                        if let Ok(arr) = <[u8; 32]>::try_from(hash.as_slice()) {
-                            if let Some(tx_bytes) = self.cached_mempool_tx(&arr) {
-                                return Ok(Response::new(proto::RawTransaction {
-                                    data: tx_bytes,
-                                    omr_clue: vec![],
-                                    omr_clue_output_index: 0,
-                                    omr_metadata_enc: vec![],
-                                    extra_omr_clues: vec![],
-                                }));
-                            }
-                        }
-                    }
+                if let Ok(pending) = self.rpc_client.get_pending_tx_hashes().await
+                    && pending.iter().any(|h| h == &hash_hex)
+                    && let Ok(arr) = <[u8; 32]>::try_from(hash.as_slice())
+                    && let Some(tx_bytes) = self.cached_mempool_tx(&arr)
+                {
+                    return Ok(Response::new(proto::RawTransaction {
+                        data: tx_bytes,
+                        omr_clue: vec![],
+                        omr_clue_output_index: 0,
+                        omr_metadata_enc: vec![],
+                        extra_omr_clues: vec![],
+                    }));
                 }
                 Err(Status::not_found("transaction not found"))
             }
@@ -550,24 +548,23 @@ impl DarkFiLightWallet for LightWalletService {
         }
 
         let cleanup_pre_broadcast = |hash: &[u8; 32]| {
-            if !added_clue_indices.is_empty() {
-                if let Err(e) = self
+            if !added_clue_indices.is_empty()
+                && let Err(e) = self
                     .cache
                     .remove_omr_clue_hint_indices(hash, &added_clue_indices)
-                {
-                    tracing::warn!(
-                        target: "lightwalletd::server",
-                        "Failed to drop OMR clue hint for rejected tx: {e}"
-                    );
-                }
+            {
+                tracing::warn!(
+                    target: "lightwalletd::server",
+                    "Failed to drop OMR clue hint for rejected tx: {e}"
+                );
             }
-            if stored_metadata_pre_broadcast {
-                if let Err(e) = self.cache.remove_omr_metadata_enc(hash) {
-                    tracing::warn!(
-                        target: "lightwalletd::server",
-                        "Failed to drop OMR metadata_enc for rejected tx: {e}"
-                    );
-                }
+            if stored_metadata_pre_broadcast
+                && let Err(e) = self.cache.remove_omr_metadata_enc(hash)
+            {
+                tracing::warn!(
+                    target: "lightwalletd::server",
+                    "Failed to drop OMR metadata_enc for rejected tx: {e}"
+                );
             }
         };
 
@@ -583,10 +580,10 @@ impl DarkFiLightWallet for LightWalletService {
                 };
                 // Only a positive "not in mempool and not on chain" drops the clue.
                 // A lost confirm keeps it. The 24h TTL reaps the rows.
-                if drop_pre_broadcast_rows(followup) {
-                    if let Some(hash) = tx_hash_for_clue {
-                        cleanup_pre_broadcast(&hash);
-                    }
+                if drop_pre_broadcast_rows(followup)
+                    && let Some(hash) = tx_hash_for_clue
+                {
+                    cleanup_pre_broadcast(&hash);
                 }
                 if followup == PreBroadcastFollowup::ConfirmConnectionError
                     || followup == PreBroadcastFollowup::ConfirmIndeterminate
@@ -673,10 +670,10 @@ impl DarkFiLightWallet for LightWalletService {
                     }
                     _ => PreBroadcastFollowup::BroadcastIndeterminate,
                 };
-                if drop_pre_broadcast_rows(followup) {
-                    if let Some(hash) = tx_hash_for_clue {
-                        cleanup_pre_broadcast(&hash);
-                    }
+                if drop_pre_broadcast_rows(followup)
+                    && let Some(hash) = tx_hash_for_clue
+                {
+                    cleanup_pre_broadcast(&hash);
                 }
                 Ok(Response::new(proto::SendResponse {
                     tx_hash: Vec::new(),
@@ -1050,10 +1047,10 @@ impl DarkFiLightWallet for LightWalletService {
         }
 
         // Reject poison / oversized clues before they enter the sled hint cache (S12).
-        if !req.omr_clue.is_empty() {
-            if let Err(e) = Self::validate_omr_clue(&req.omr_clue) {
-                return Err(Status::invalid_argument(format!("omr_clue rejected: {e}")));
-            }
+        if !req.omr_clue.is_empty()
+            && let Err(e) = Self::validate_omr_clue(&req.omr_clue)
+        {
+            return Err(Status::invalid_argument(format!("omr_clue rejected: {e}")));
         }
 
         let mut hash = [0u8; 32];
@@ -1388,10 +1385,10 @@ impl DarkFiLightWallet for LightWalletService {
                     if end_hash != [0u8; 32] && end_hash != end_hash_after {
                         return Err(Status::aborted("chain tip shifted during PIR read"));
                     }
-                    if end_hash_after != [0u8; 32] {
-                        if let Ok(mut guard) = pir_windows.lock() {
-                            guard.insert(start, end, end_hash_after, Arc::clone(&built));
-                        }
+                    if end_hash_after != [0u8; 32]
+                        && let Ok(mut guard) = pir_windows.lock()
+                    {
+                        guard.insert(start, end, end_hash_after, Arc::clone(&built));
                     }
                     built
                 };
@@ -1530,10 +1527,10 @@ impl DarkFiLightWallet for LightWalletService {
                                 "chain tip shifted during PIR read",
                             )));
                         }
-                        if end_hash_after != [0u8; 32] {
-                            if let Ok(mut guard) = pir_windows.lock() {
-                                guard.insert(start, end, end_hash_after, Arc::clone(&built));
-                            }
+                        if end_hash_after != [0u8; 32]
+                            && let Ok(mut guard) = pir_windows.lock()
+                        {
+                            guard.insert(start, end, end_hash_after, Arc::clone(&built));
                         }
                         built
                     };

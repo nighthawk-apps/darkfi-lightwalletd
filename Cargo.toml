@@ -6,9 +6,9 @@ description = "DarkFi lightwallet server — compact blocks for trial-decrypt sy
 authors = ["Nighthawk Apps <contact@nighthawkapps.com>"]
 repository = "https://github.com/nighthawk-apps/darkfi-lightwalletd"
 license = "AGPL-3.0-or-later"
-edition = "2021"
-# MSRV: `slice::as_chunks` (1.88). `is_multiple_of` is 1.87. CI stays on stable.
-rust-version = "1.88"
+edition = "2024"
+# MSRV: `Atomic*::try_update`; matches Moonshine. CI stays on stable.
+rust-version = "1.97"
 autobins = false
 
 # =============================================================================

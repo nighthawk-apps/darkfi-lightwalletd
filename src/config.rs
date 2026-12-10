@@ -285,13 +285,18 @@ fn default_max_concurrent_sendtx_mib() -> usize {
 
 /// Expand a leading `~/` to the user home directory.
 pub fn expand_tilde(path: &str) -> PathBuf {
+    expand_tilde_in(path, home_dir())
+}
+
+/// [`expand_tilde`] against an explicit home folder (`None` leaves `~/` paths as-is).
+fn expand_tilde_in(path: &str, home: Option<PathBuf>) -> PathBuf {
     if path == "~" {
-        return home_dir().unwrap_or_else(|| PathBuf::from("."));
+        return home.unwrap_or_else(|| PathBuf::from("."));
     }
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return home.join(rest);
     }
     PathBuf::from(path)
 }
@@ -516,14 +521,18 @@ mod tests {
 
     #[test]
     fn expand_tilde_home() {
-        std::env::set_var("HOME", "/tmp/lwd-home-test");
-        let p = expand_tilde("~/cache/db");
+        let home = Some(PathBuf::from("/tmp/lwd-home-test"));
+        let p = expand_tilde_in("~/cache/db", home.clone());
         assert_eq!(p, PathBuf::from("/tmp/lwd-home-test/cache/db"));
+        assert_eq!(
+            expand_tilde_in("~", home),
+            PathBuf::from("/tmp/lwd-home-test")
+        );
+        assert_eq!(expand_tilde_in("~/x", None), PathBuf::from("~/x"));
     }
 
     #[test]
     fn finalize_testnet_scopes_cache() {
-        std::env::set_var("HOME", "/tmp/lwd-home-test");
         let cfg = Config {
             network: "testnet".into(),
             chain_name: "darkfi-testnet".into(),
@@ -567,7 +576,6 @@ mod tests {
 
     #[test]
     fn finalize_mainnet_auto_chain_name() {
-        std::env::set_var("HOME", "/tmp/lwd-home-test");
         let cfg = Config {
             network: "mainnet".into(),
             chain_name: "darkfi-testnet".into(),
@@ -619,7 +627,6 @@ mod tests {
 
     #[test]
     fn explicit_cache_path_not_auto_scoped_unless_basename() {
-        std::env::set_var("HOME", "/tmp/lwd-home-test");
         let cfg = Config {
             network: "testnet".into(),
             chain_name: "darkfi-testnet".into(),
@@ -633,7 +640,6 @@ mod tests {
 
     #[test]
     fn example_toml_parses_and_finalizes() {
-        std::env::set_var("HOME", "/tmp/lwd-home-test");
         let cfg = toml::from_str::<Config>(include_str!("../lightwalletd.toml.example"))
             .unwrap()
             .finalize()
@@ -677,27 +683,33 @@ max_concurrent_sendtx_mib = 8
 
     #[test]
     fn finalize_rejects_bad_listen_endpoint_tls_and_proxy() {
-        assert!(Config {
-            grpc_listen: "not-an-addr".into(),
-            ..Config::default()
-        }
-        .finalize()
-        .is_err());
+        assert!(
+            Config {
+                grpc_listen: "not-an-addr".into(),
+                ..Config::default()
+            }
+            .finalize()
+            .is_err()
+        );
 
-        assert!(Config {
-            darkfid_endpoint: "not a url".into(),
-            ..Config::default()
-        }
-        .finalize()
-        .is_err());
+        assert!(
+            Config {
+                darkfid_endpoint: "not a url".into(),
+                ..Config::default()
+            }
+            .finalize()
+            .is_err()
+        );
 
-        assert!(Config {
-            tls_cert_path: Some("/tmp/cert.pem".into()),
-            tls_key_path: None,
-            ..Config::default()
-        }
-        .finalize()
-        .is_err());
+        assert!(
+            Config {
+                tls_cert_path: Some("/tmp/cert.pem".into()),
+                tls_key_path: None,
+                ..Config::default()
+            }
+            .finalize()
+            .is_err()
+        );
 
         for bad_proxy in ["127.0.0", "10.0.0.0/33", "::1/129", "abc/24"] {
             assert!(
@@ -710,11 +722,13 @@ max_concurrent_sendtx_mib = 8
                 "expected {bad_proxy} to fail validation"
             );
         }
-        assert!(Config {
-            trusted_proxies: vec!["127.0.0.1".into(), "10.0.0.0/8".into(), "::1/128".into()],
-            ..Config::default()
-        }
-        .finalize()
-        .is_ok());
+        assert!(
+            Config {
+                trusted_proxies: vec!["127.0.0.1".into(), "10.0.0.0/8".into(), "::1/128".into()],
+                ..Config::default()
+            }
+            .finalize()
+            .is_ok()
+        );
     }
 }

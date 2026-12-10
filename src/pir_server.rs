@@ -10,10 +10,10 @@
 #![cfg(feature = "unifomr")]
 
 pub use blackhawk_unifomr::batch_pir::{
-    assemble_payloads, bytes_to_limbs, decode_length_prefixed_limbs, derive_pir_seed,
-    limbs_to_bytes, padded_limb_count, pir_payload_limb_count, sealpir_stripe_count,
     BatchPirClient, BatchPirServer, MAX_PIR_LIMBS, MAX_PIR_PAYLOAD_BYTES, MAX_PIR_STRIPES,
-    PIR_LIMB_BYTES, UNIFOMR_PIR_DOMAIN,
+    PIR_LIMB_BYTES, UNIFOMR_PIR_DOMAIN, assemble_payloads, bytes_to_limbs,
+    decode_length_prefixed_limbs, derive_pir_seed, limbs_to_bytes, padded_limb_count,
+    pir_payload_limb_count, sealpir_stripe_count,
 };
 
 fn chunk_to_limb(chunk: &[u8]) -> u64 {
@@ -50,8 +50,8 @@ mod tests {
     use super::*;
     use fhe::bfv::Ciphertext;
     use fhe_traits::{DeserializeParametrized, Serialize};
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     #[test]
     fn padded_limb_count_hides_exact_size() {
@@ -233,9 +233,11 @@ mod tests {
         let mut ct = Ciphertext::from_bytes(&q, &client.params).unwrap();
         let squared = &ct * &ct;
         assert_eq!(squared.len(), 3);
-        assert!(server
-            .evaluate_limb_bytes(&squared.to_bytes(), &db)
-            .is_err());
+        assert!(
+            server
+                .evaluate_limb_bytes(&squared.to_bytes(), &db)
+                .is_err()
+        );
 
         ct.switch_to_level(1).unwrap();
         let err = server.evaluate_limb_bytes(&ct.to_bytes(), &db).unwrap_err();

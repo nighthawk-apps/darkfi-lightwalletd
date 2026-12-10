@@ -1,0 +1,1 @@
+- Rust edition 2024 with MSRV 1.97. Clue-hint and metadata slot counters use `Atomic*::try_update` instead of the deprecated `fetch_update`, and config tests no longer mutate `HOME` (tilde expansion takes the home folder as a parameter).

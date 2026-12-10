@@ -28,19 +28,18 @@ ignore = [
     { id = "RUSTSEC-2025-0057", reason = "fxhash 0.2.1 pulled transitively by sled 0.34 / pinned darkfi" },
     { id = "RUSTSEC-2024-0384", reason = "instant 0.1.13 pulled transitively by sled 0.34 / parking_lot_core" },
 
-    # Transitive via pinned darkfi 0.5.0 (nighthawk-testnet pin ad255f5f8) and its
-    # embedded arti-client 0.48.0 dependency tree. darkfi-lightwalletd does not
+    # Transitive via pinned darkfi 0.5.0 (nighthawk-testnet pin 8d2a24c48) and its
+    # embedded arti-client 0.49.0 dependency tree. darkfi-lightwalletd does not
     # use Arti Tor, SQLite, RSA, or async-std at runtime.
     { id = "RUSTSEC-2021-0139", reason = "ansi_term 0.12.1 via structopt in pinned darkfi 0.5.0" },
     { id = "RUSTSEC-2022-0104", reason = "structopt 0.3.26 in pinned darkfi 0.5.0" },
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 via ssh-key-fork-arti -> arti-client 0.48.0 in darkfi 0.5.0; RSA is not used by lightwalletd" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 via ssh-key-fork-arti -> arti-client 0.49.0 in darkfi 0.5.0; RSA is not used by lightwalletd" },
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 1.0.4 via pinned darkfi 0.5.0" },
     { id = "RUSTSEC-2024-0375", reason = "atty 0.2.14 via clap 2 / structopt in pinned darkfi 0.5.0" },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 via pinned darkfi 0.5.0 / halo2" },
-    { id = "RUSTSEC-2025-0052", reason = "async-std 1.13.2 via tor-rtcompat -> arti-client 0.48.0 in darkfi 0.5.0; lightwalletd runs on tokio" },
-    { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1.1 via pinned darkfi 0.5.0 / arti-client 0.48.0" },
-    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38.2 via rusqlite -> tor-dirmgr -> arti-client 0.48.0 in darkfi 0.5.0; lightwalletd does not use SQLite" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 via pinned darkfi 0.5.0 / arti-client 0.48.0" },
+    { id = "RUSTSEC-2025-0052", reason = "async-std 1.13.2 via tor-rtcompat -> arti-client 0.49.0 in darkfi 0.5.0; lightwalletd runs on tokio" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1.1 via pinned darkfi 0.5.0 / arti-client 0.49.0" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 via pinned darkfi 0.5.0 / arti-client 0.49.0" },
 ]
 
 [sources]
