@@ -8,7 +8,7 @@ Operational guide for **darkfid → darkfi-lightwalletd → wallets** (moonshine
 darkfid (P2P :18340, RPC :18345)
     ↓ JSON-RPC poll
 darkfi-lightwalletd (gRPC :9067, sled cache)
-    ↓ GetLightInfo / GetUnifOmrDigest / FetchPirBatch / SendTransaction
+    ↓ GetLightInfo / GetUnifOmrDigestFromPool / FetchPirMessages / SendTransaction
 moonshine | iOS | Android (darkfi-mobile-ffi)
 ```
 
@@ -57,7 +57,7 @@ rm -rf /tmp/darkfi-lwd-testnet-cache           # LWD cache (if using testnet tom
 | **OMR RPC transient** | `Unavailable` / `Internal` | Retryable | Moonshine: **hard fail**, no silent trial (use `--force-trial`) | Retry OMR until `max_omr_failures` (5), then trial decrypt |
 | **OMR digest decrypt fail** | Bad/unifomr bytes | — | Hard fail (no height-list fallback) | Hard fail on UnifOMR path |
 | **Empty OMR matches** | 0 heights in window | Normal | **Supplemental full-window trial decrypt** | Same (unless `strict_omr_only`) |
-| **Unregistered recipient** | GetClue decoy PK | Always `found=true` | GenClue as UnifOMR | Same; receiver relies on **trial decrypt** if OMR misses |
+| **Unregistered recipient** | Absent from its `GetClueKeyBucket` bucket | No entry | Send without a clue | Receiver finds it by **trial decrypt** |
 | **Malformed clue PK** | Deserialize error | — | Fail send / no clue | Fail send / no clue |
 | **No LWD URL (send)** | — | — | Cannot build UnifOMR clue | Cannot build UnifOMR clue |
 | **PIR empty / decode fail** | Round-2 error | — | Err; gap trial if configured | Err; gap trial decrypt |

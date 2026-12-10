@@ -93,8 +93,9 @@ const RAW_TX_FIELDS: &[FieldByteCap] = &[
     },
 ];
 
+/// `PirMessagesRequest.query_ciphertexts` (field 3).
 const BATCH_PIR_REPEATED: &[RepeatedCap] = &[RepeatedCap {
-    field_number: 1,
+    field_number: 3,
     kind: RepeatedKind::LenDelimited,
     max_count: MAX_PIR_STRIPES,
     max_elem_bytes: MAX_PIR_QUERY_CT_BYTES,
@@ -174,9 +175,9 @@ fn policy_for<U: 'static>() -> Option<WirePolicy> {
             repeated_caps: &[],
             field_caps: &[],
         })
-    } else if tid == TypeId::of::<proto::PaymentPubkey>() {
+    } else if tid == TypeId::of::<proto::ClueKeyBucketRequest>() {
         Some(WirePolicy {
-            name: "PaymentPubkey",
+            name: "ClueKeyBucketRequest",
             max_wire_bytes: MAX_HASH_REQUEST_WIRE_BYTES,
             repeated_caps: &[],
             field_caps: &[],
@@ -202,9 +203,9 @@ fn policy_for<U: 'static>() -> Option<WirePolicy> {
             repeated_caps: HEIGHT_LIST_RULES,
             field_caps: &[],
         })
-    } else if tid == TypeId::of::<proto::BatchPirRequest>() {
+    } else if tid == TypeId::of::<proto::PirMessagesRequest>() {
         Some(WirePolicy {
-            name: "BatchPirRequest",
+            name: "PirMessagesRequest",
             max_wire_bytes: MAX_BATCH_PIR_WIRE_BYTES,
             repeated_caps: BATCH_PIR_REPEATED,
             field_caps: &[],
@@ -588,10 +589,10 @@ mod tests {
     fn wire_scan_rejects_batch_pir_query_amplification() {
         let mut wire = Vec::new();
         for _ in 0..=MAX_PIR_STRIPES {
-            wire.push((1 << 3) | 2);
+            wire.push((3 << 3) | 2);
             wire.push(0);
         }
-        let policy = policy_for::<proto::BatchPirRequest>().unwrap();
+        let policy = policy_for::<proto::PirMessagesRequest>().unwrap();
         let err = scan_proto_wire(&wire, policy).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }

@@ -972,7 +972,6 @@ impl DarkFiLightWallet for LightWalletService {
                 env!("CARGO_PKG_VERSION"),
                 option_env!("GIT_HASH").unwrap_or("unknown")
             ),
-            directory_attest_pubkey: self.directory_attest_pubkey()?.to_vec(),
             proto_version: LIGHTWALLET_PROTO_VERSION.to_string(),
             tip_fetched_unix: self.cache.tip_fetched_unix().map_err(cache_status)?,
         }))
@@ -1108,36 +1107,6 @@ impl DarkFiLightWallet for LightWalletService {
         Ok(Response::new(proto::Empty {}))
     }
 
-    async fn get_unif_omr_digest(
-        &self,
-        request: Request<tonic::Streaming<proto::DetectionKeyChunk>>,
-    ) -> Result<Response<proto::OmrDigestResponse>, Status> {
-        self.metrics.record_request();
-        #[cfg(not(feature = "unifomr"))]
-        {
-            let _ = request;
-            return Err(Status::unimplemented(
-                "UnifOMR requires the unifomr feature",
-            ));
-        }
-        #[cfg(feature = "unifomr")]
-        {
-            let peer = self.peer_rate_ip(&request);
-            let slot = self.begin_detection_key_upload(peer)?;
-            let _stream_guard = self.acquire_stream_guard()?;
-            let upload = self
-                .read_detection_key_upload(request.into_inner(), peer, slot, true)
-                .await?;
-            let _reservation = upload.reservation;
-            let permit = self.acquire_fhe_permit().await?;
-            let keys = upload.keys.into_iter().map(Arc::new).collect();
-            let response = self
-                .evaluate_wire_keys(keys, upload.start, upload.end, permit)
-                .await?;
-            return Ok(Response::new(response));
-        }
-    }
-
     async fn register_detection_key(
         &self,
         request: Request<tonic::Streaming<proto::DetectionKeyChunk>>,
@@ -1156,7 +1125,7 @@ impl DarkFiLightWallet for LightWalletService {
             let slot = self.begin_detection_key_upload(peer)?;
             let _stream_guard = self.acquire_stream_guard()?;
             let upload = self
-                .read_detection_key_upload(request.into_inner(), peer, slot, false)
+                .read_detection_key_upload(request.into_inner(), peer, slot)
                 .await?;
             let _reservation = upload.reservation;
             let network_byte = self.network_byte;
@@ -1290,165 +1259,42 @@ impl DarkFiLightWallet for LightWalletService {
         }
     }
 
-    type FetchPirBatchStreamStream =
-        tokio_stream::wrappers::ReceiverStream<Result<proto::BatchPirChunk, Status>>;
+    type FetchPirMessagesStream =
+        tokio_stream::wrappers::ReceiverStream<Result<proto::PirMessagesChunk, Status>>;
 
-    async fn fetch_pir_batch(
+    /// Round 2: fixed-shape PIR over the digest window's messages. Always
+    /// streams exactly `PIR_MESSAGE_LIMBS` limbs, so the response does not
+    /// depend on what (or whether) the client selected.
+    async fn fetch_pir_messages(
         &self,
-        request: Request<proto::BatchPirRequest>,
-    ) -> Result<Response<proto::BatchPirResponse>, Status> {
+        request: Request<proto::PirMessagesRequest>,
+    ) -> Result<Response<Self::FetchPirMessagesStream>, Status> {
         self.metrics.record_request();
         #[cfg(not(feature = "unifomr"))]
         {
             let _ = request;
             return Err(Status::unimplemented(
-                "Batch PIR requires the unifomr feature",
-            ));
-        }
-        #[cfg(feature = "unifomr")]
-        {
-            let peer = self.peer_rate_ip(&request);
-            self.check_pir_rate_limit(peer)?;
-            let _pir_slot = self.begin_pir(peer)?;
-            let req = request.into_inner();
-
-            if req.query_ciphertexts.is_empty() {
-                return Err(Status::invalid_argument("query_ciphertexts required"));
-            }
-            let start = req.start_height;
-            let end = req.end_height;
-            let window = reject_oversized_window(start, end)? as usize;
-            let degree = crate::unifomr::packing_degree()
-                .map_err(|e| Status::internal(format!("PIR init error: {e}")))?;
-            let num_stripes = crate::pir_server::sealpir_stripe_count(window, degree);
-            if num_stripes > MAX_PIR_STRIPES {
-                return Err(Status::invalid_argument(format!(
-                    "PIR window {window} needs {num_stripes} SealPIR stripes (max {MAX_PIR_STRIPES})"
-                )));
-            }
-            if req.query_ciphertexts.len() != num_stripes {
-                return Err(Status::invalid_argument(format!(
-                    "SealPIR expects {num_stripes} query ciphertext(s) for window {window}, got {}",
-                    req.query_ciphertexts.len()
-                )));
-            }
-            if req
-                .query_ciphertexts
-                .iter()
-                .any(|ct| ct.len() > MAX_PIR_QUERY_CT_BYTES)
-            {
-                return Err(Status::invalid_argument(format!(
-                    "PIR query ciphertext exceeds {MAX_PIR_QUERY_CT_BYTES} bytes"
-                )));
-            }
-            if (req.limb_index as usize) >= crate::pir_server::MAX_PIR_LIMBS {
-                return Err(Status::invalid_argument(format!(
-                    "limb_index {} >= max {}",
-                    req.limb_index,
-                    crate::pir_server::MAX_PIR_LIMBS
-                )));
-            }
-            let tip = self
-                .cache
-                .get_tip()
-                .map_err(cache_status)?
-                .map(|(height, _)| height)
-                .ok_or_else(|| Status::unavailable("No blocks cached yet"))?;
-            if end > tip {
-                return Err(Status::invalid_argument(format!(
-                    "PIR window end {end} is above tip {tip}"
-                )));
-            }
-
-            let permit = self.acquire_pir_permit().await?;
-            let cache = Arc::clone(&self.cache);
-            let pir_windows = Arc::clone(&self.pir_windows);
-            let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
-            let metrics = Arc::clone(&self.metrics);
-            let limb_index = req.limb_index as usize;
-            let queries = req.query_ciphertexts;
-
-            #[allow(clippy::result_large_err)]
-            let payload_ciphertexts = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let started = Instant::now();
-                let end_hash = pir_window_end_hash(&cache, end);
-                let cached = pir_windows
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.get(start, end, end_hash));
-                let payloads = if let Some(payloads) = cached {
-                    payloads
-                } else {
-                    let built = load_pir_window_payloads(&cache, start, end)?;
-                    let end_hash_after = pir_window_end_hash(&cache, end);
-                    if end_hash != [0u8; 32] && end_hash != end_hash_after {
-                        return Err(Status::aborted("chain tip shifted during PIR read"));
-                    }
-                    if end_hash_after != [0u8; 32]
-                        && let Ok(mut guard) = pir_windows.lock()
-                    {
-                        guard.insert(start, end, end_hash_after, Arc::clone(&built));
-                    }
-                    built
-                };
-
-                let db = crate::pir_server::limb_column(&payloads, limb_index);
-                let server = crate::pir_server::BatchPirServer::with_unifomr_params()
-                    .map_err(|e| Status::internal(format!("PIR init error: {e}")))?;
-                let res = fhe_pool
-                    .install(|| server.evaluate_sealpir_stripes(&queries, &db, window))
-                    .map_err(|e| Status::invalid_argument(format!("PIR evaluation error: {e}")))?;
-                metrics.record_pir(1, started.elapsed().as_millis() as u64);
-                Ok(res)
-            })
-            .await
-            .map_err(|e| Status::internal(format!("PIR worker join error: {e}")))??;
-
-            Ok(Response::new(proto::BatchPirResponse {
-                payload_ciphertexts,
-            }))
-        }
-    }
-
-    async fn fetch_pir_batch_stream(
-        &self,
-        request: Request<proto::BatchPirRequest>,
-    ) -> Result<Response<Self::FetchPirBatchStreamStream>, Status> {
-        self.metrics.record_request();
-        #[cfg(not(feature = "unifomr"))]
-        {
-            let _ = request;
-            return Err(Status::unimplemented(
-                "Batch PIR requires the unifomr feature",
+                "UnifOMR PIR requires the unifomr feature",
             ));
         }
         #[cfg(feature = "unifomr")]
         {
             const STREAM_BATCH_LIMBS: usize = 32;
             const MAX_PIR_STREAM_DURATION: Duration = Duration::from_secs(300);
+            let limbs = crate::unifomr::PIR_MESSAGE_LIMBS;
 
             let peer = self.peer_rate_ip(&request);
             self.check_pir_rate_limit(peer)?;
             let req = request.into_inner();
-
+            let start = req.start_height;
+            let end = req.end_height;
+            reject_oversized_window(start, end)?;
             if req.query_ciphertexts.is_empty() {
                 return Err(Status::invalid_argument("query_ciphertexts required"));
             }
-            let start = req.start_height;
-            let end = req.end_height;
-            let window = reject_oversized_window(start, end)? as usize;
-            let degree = crate::unifomr::packing_degree()
-                .map_err(|e| Status::internal(format!("PIR init error: {e}")))?;
-            let num_stripes = crate::pir_server::sealpir_stripe_count(window, degree);
-            if num_stripes > MAX_PIR_STRIPES {
+            if req.query_ciphertexts.len() > MAX_PIR_STRIPES {
                 return Err(Status::invalid_argument(format!(
-                    "PIR window {window} needs {num_stripes} SealPIR stripes (max {MAX_PIR_STRIPES})"
-                )));
-            }
-            if req.query_ciphertexts.len() != num_stripes {
-                return Err(Status::invalid_argument(format!(
-                    "SealPIR expects {num_stripes} query ciphertext(s) for window {window}, got {}",
+                    "PIR query has {} stripes (max {MAX_PIR_STRIPES})",
                     req.query_ciphertexts.len()
                 )));
             }
@@ -1461,80 +1307,54 @@ impl DarkFiLightWallet for LightWalletService {
                     "PIR query ciphertext exceeds {MAX_PIR_QUERY_CT_BYTES} bytes"
                 )));
             }
-            let limb_start = req.limb_index as usize;
-            let limb_count = if req.limb_count == 0 {
-                1usize
-            } else {
-                req.limb_count as usize
-            };
-            let Some(limb_end) = limb_start.checked_add(limb_count) else {
-                return Err(Status::invalid_argument("limb range overflow"));
-            };
-            if limb_end > crate::pir_server::MAX_PIR_LIMBS {
-                return Err(Status::invalid_argument(format!(
-                    "limb range [{limb_start}..{limb_end}) exceeds max {}",
-                    crate::pir_server::MAX_PIR_LIMBS
-                )));
-            }
-            // Charge proportionally to requested limbs × stripes so a multi-stripe
-            // burst cannot amplify BFV evaluations beyond the PIR rate budget.
-            let rate_cost = (limb_count.min(u32::MAX as usize) as u32)
-                .saturating_mul(num_stripes as u32)
-                .div_ceil(8)
-                .max(1);
+            let stripes = req.query_ciphertexts.len();
+            // Charge the whole fixed-size retrieval up front.
+            let rate_cost = ((limbs * stripes) as u32).div_ceil(8).max(1);
             if rate_cost > 1 {
                 self.check_pir_rate_limit_n(peer, rate_cost - 1)?;
             }
             let stream_guard = self.acquire_stream_guard()?;
             let pir_slot = self.begin_pir(peer)?;
-            let tip = self
-                .cache
-                .get_tip()
-                .map_err(cache_status)?
-                .map(|(height, _)| height)
-                .ok_or_else(|| Status::unavailable("No blocks cached yet"))?;
-            if end > tip {
-                return Err(Status::invalid_argument(format!(
-                    "PIR window end {end} is above tip {tip}"
-                )));
-            }
+            // The same window the digest evaluated, so slots line up.
+            let (eval_end, _) = digest_evaluable_end(&self.cache, start, end)?;
+            let Some(eval_end) = eval_end else {
+                return Err(Status::invalid_argument("PIR window has no messages"));
+            };
 
             let parse_permit = self.acquire_pir_permit().await?;
             let cache = Arc::clone(&self.cache);
-            let pir_windows = Arc::clone(&self.pir_windows);
+            let clue_windows = Arc::clone(&self.clue_windows);
             let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
             let metrics = Arc::clone(&self.metrics);
             let pir_permits = Arc::clone(&self.pir_permits);
+            let network_byte = self.network_byte;
             let queries = req.query_ciphertexts;
 
             let (payloads, server, parsed) = tokio::task::spawn_blocking({
                 let fhe_pool = Arc::clone(&fhe_pool);
                 move || {
                     let _permit = parse_permit;
-                    let end_hash = pir_window_end_hash(&cache, end);
-                    let cached = pir_windows
-                        .lock()
-                        .ok()
-                        .and_then(|guard| guard.get(start, end, end_hash));
-                    let payloads = if let Some(payloads) = cached {
-                        payloads
-                    } else {
-                        let built =
-                            load_pir_window_payloads(&cache, start, end).map_err(Box::new)?;
-                        let end_hash_after = pir_window_end_hash(&cache, end);
-                        if end_hash != [0u8; 32] && end_hash != end_hash_after {
-                            return Err(Box::new(Status::aborted(
-                                "chain tip shifted during PIR read",
-                            )));
-                        }
-                        if end_hash_after != [0u8; 32]
-                            && let Ok(mut guard) = pir_windows.lock()
-                        {
-                            guard.insert(start, end, end_hash_after, Arc::clone(&built));
-                        }
-                        built
-                    };
-
+                    let detector = crate::unifomr::UnifOmrDetector::new(network_byte)
+                        .map_err(|e| Box::new(Status::internal(format!("UnifOMR init: {e}"))))?;
+                    let window = Self::cached_flattened_clues_from(
+                        &cache,
+                        &clue_windows,
+                        &detector,
+                        &fhe_pool,
+                        start,
+                        eval_end,
+                    )
+                    .map_err(Box::new)?;
+                    let payloads = Arc::clone(&window.pir_payloads);
+                    let expected = crate::unifomr::message_stripes(payloads.len())
+                        .map_err(|e| Box::new(Status::invalid_argument(e.to_string())))?;
+                    if payloads.is_empty() || queries.len() != expected {
+                        return Err(Box::new(Status::invalid_argument(format!(
+                            "window has {} messages: expected {expected} stripe queries, got {}",
+                            payloads.len(),
+                            queries.len()
+                        ))));
+                    }
                     let server = crate::pir_server::BatchPirServer::with_unifomr_params()
                         .map_err(|e| Box::new(Status::internal(format!("PIR init error: {e}"))))?;
                     let parsed = fhe_pool
@@ -1555,11 +1375,11 @@ impl DarkFiLightWallet for LightWalletService {
                 let _stream_guard = stream_guard;
                 let started = Instant::now();
                 let stream_deadline = tokio::time::Instant::now() + MAX_PIR_STREAM_DURATION;
-                let mut sent_limbs = 0usize;
-                let mut batch_start = limb_start;
-                while batch_start < limb_end {
+                let message_count = payloads.len();
+                let mut batch_start = 0usize;
+                while batch_start < limbs {
                     if tx.is_closed() {
-                        break;
+                        return;
                     }
                     if tokio::time::Instant::now() >= stream_deadline {
                         let _ = send_stream(
@@ -1567,9 +1387,9 @@ impl DarkFiLightWallet for LightWalletService {
                             Err(Status::deadline_exceeded("PIR stream exceeded deadline")),
                         )
                         .await;
-                        break;
+                        return;
                     }
-                    let batch_end = (batch_start + STREAM_BATCH_LIMBS).min(limb_end);
+                    let batch_end = (batch_start + STREAM_BATCH_LIMBS).min(limbs);
                     let batch_permit = match tokio::time::timeout(
                         FHE_PERMIT_WAIT,
                         Arc::clone(&pir_permits).acquire_owned(),
@@ -1577,77 +1397,54 @@ impl DarkFiLightWallet for LightWalletService {
                     .await
                     {
                         Ok(Ok(p)) => p,
-                        Ok(Err(_)) => {
-                            let _ = send_stream(
-                                &tx,
-                                Err(Status::unavailable("PIR workers unavailable")),
-                            )
-                            .await;
-                            break;
-                        }
-                        Err(_) => {
+                        _ => {
                             let _ = send_stream(
                                 &tx,
                                 Err(Status::unavailable("timed out waiting for a PIR worker")),
                             )
                             .await;
-                            break;
+                            return;
                         }
                     };
                     let payloads = Arc::clone(&payloads);
                     let server = Arc::clone(&server);
                     let parsed = Arc::clone(&parsed);
                     let fhe_pool = Arc::clone(&fhe_pool);
-                    let rows = match tokio::task::spawn_blocking(move || {
+                    let rows = tokio::task::spawn_blocking(move || {
                         let _permit = batch_permit;
                         let limb_dbs: Vec<Vec<u64>> = (batch_start..batch_end)
                             .map(|idx| crate::pir_server::limb_column(&payloads, idx))
                             .collect();
-                        fhe_pool
-                            .install(|| {
-                                server.evaluate_parsed_limb_range(&parsed, &limb_dbs, window)
-                            })
-                            .map_err(|e| {
-                                Box::new(Status::invalid_argument(format!(
-                                    "PIR evaluation error: {e}"
-                                )))
-                            })
+                        fhe_pool.install(|| {
+                            server.evaluate_parsed_limb_range(&parsed, &limb_dbs, message_count)
+                        })
                     })
-                    .await
-                    {
+                    .await;
+                    let rows = match rows {
                         Ok(Ok(rows)) => rows,
-                        Ok(Err(status)) => {
-                            let _ = send_stream(&tx, Err(*status)).await;
-                            break;
+                        Ok(Err(e)) => {
+                            let status = Status::invalid_argument(format!("PIR evaluation: {e}"));
+                            let _ = send_stream(&tx, Err(status)).await;
+                            return;
                         }
                         Err(e) => {
-                            let _ = send_stream(
-                                &tx,
-                                Err(Status::internal(format!("PIR worker join error: {e}"))),
-                            )
-                            .await;
-                            break;
+                            let status = Status::internal(format!("PIR worker join error: {e}"));
+                            let _ = send_stream(&tx, Err(status)).await;
+                            return;
                         }
                     };
                     for (offset, payload_ciphertexts) in rows.into_iter().enumerate() {
-                        let chunk = proto::BatchPirChunk {
+                        let chunk = proto::PirMessagesChunk {
                             limb_index: (batch_start + offset) as u32,
                             payload_ciphertexts,
                         };
                         if !send_stream(&tx, Ok(chunk)).await {
-                            if sent_limbs > 0 {
-                                metrics
-                                    .record_pir(sent_limbs, started.elapsed().as_millis() as u64);
-                            }
                             return;
                         }
-                        sent_limbs += 1;
                     }
                     batch_start = batch_end;
                 }
-                if sent_limbs > 0 {
-                    metrics.record_pir(sent_limbs, started.elapsed().as_millis() as u64);
-                }
+                metrics.record_pir(limbs, started.elapsed().as_millis() as u64);
             });
             Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
                 rx,
@@ -1719,99 +1516,35 @@ impl DarkFiLightWallet for LightWalletService {
         Ok(Response::new(proto::Empty {}))
     }
 
-    async fn get_clue_public_key(
+    async fn get_clue_key_bucket(
         &self,
-        request: Request<proto::PaymentPubkey>,
-    ) -> Result<Response<proto::CluePublicKey>, Status> {
+        request: Request<proto::ClueKeyBucketRequest>,
+    ) -> Result<Response<proto::ClueKeyBucket>, Status> {
         self.metrics.record_request();
         self.check_clue_rate_limit(&request)?;
-        let start = Instant::now();
-        let req = request.into_inner();
-        if req.payment_pubkey.len() != 32 {
-            return Err(Status::invalid_argument("payment_pubkey must be 32 bytes"));
+        let bucket = request.into_inner().bucket;
+        if bucket >= crate::clue_ownership::CLUE_BUCKET_COUNT {
+            return Err(Status::invalid_argument(format!(
+                "bucket {bucket} out of range (0..{})",
+                crate::clue_ownership::CLUE_BUCKET_COUNT
+            )));
         }
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(&req.payment_pubkey);
-
-        let attest_sk = self
+        let entries = self
             .cache
-            .get_or_create_directory_attest_secret()
-            .map_err(cache_status)?;
-
-        #[cfg(feature = "unifomr")]
-        let (clue_public_key, key_version) = {
-            let registered = self
-                .cache
-                .get_clue_public_key_entry(&pk)
-                .map_err(cache_status)?;
-            let pepper = self
-                .cache
-                .get_or_create_clue_dir_pepper()
-                .map_err(cache_status)?;
-            let pk_c = pk;
-            // Always run decoy keygen on spawn_blocking for both hits and misses
-            // so CPU load or blocking-pool contention does not leak registration.
-            let decoy = tokio::task::spawn_blocking(move || {
-                crate::unifomr::decoy_clue_public_key(&pk_c, &pepper)
-            })
-            .await
-            .map_err(|e| {
-                tracing::error!(target: "lightwalletd::server", "decoy keygen join error: {e}");
-                Status::internal("clue directory lookup failed")
-            })?;
-            match registered {
-                Some((ver, _stored_proof, real)) => {
-                    drop(decoy);
-                    (real, ver)
-                }
-                None => (decoy, crate::unifomr::decoy_key_version()),
-            }
-        };
-        #[cfg(not(feature = "unifomr"))]
-        let (clue_public_key, key_version) = {
-            match self
-                .cache
-                .get_clue_public_key_entry(&pk)
-                .map_err(cache_status)?
-            {
-                Some((ver, _stored_proof, real)) => (real, ver),
-                None => {
-                    let pepper = self
-                        .cache
-                        .get_or_create_clue_dir_pepper()
-                        .map_err(cache_status)?;
-                    (padded_decoy_clue_public_key(&pk, &pepper), 1)
-                }
-            }
-        };
-
-        let ownership_proof = crate::clue_ownership::pad_ownership_proof(
-            &crate::clue_ownership::sign_directory_attestation(
-                &attest_sk,
-                self.network_byte,
-                key_version,
-                &pk,
-                &clue_public_key,
-            ),
-        )
-        .map_err(Status::internal)?;
-
-        // Fixed deadline (not a floor after leftover work) so load-induced
-        // decoy keygen overruns still aim at the same response time.
-        const MIN_CLUE_LOOKUP: Duration = Duration::from_millis(250);
-        let deadline = start + MIN_CLUE_LOOKUP;
-        let now = Instant::now();
-        if now < deadline {
-            tokio::time::sleep(deadline.saturating_duration_since(now)).await;
-        }
-
-        // Always report found=true with a fixed-size valid key (real or decoy)
-        // so the registration bit does not leak via the boolean or empty body.
-        Ok(Response::new(proto::CluePublicKey {
-            found: true,
-            clue_public_key,
-            ownership_proof,
-            key_version,
-        }))
+            .list_clue_bucket(bucket)
+            .map_err(cache_status)?
+            .into_iter()
+            .map(
+                |(payment_pubkey, key_version, ownership_proof, clue_public_key)| {
+                    proto::ClueKeyEntry {
+                        payment_pubkey: payment_pubkey.to_vec(),
+                        clue_public_key,
+                        key_version,
+                        ownership_proof,
+                    }
+                },
+            )
+            .collect();
+        Ok(Response::new(proto::ClueKeyBucket { entries }))
     }
 }

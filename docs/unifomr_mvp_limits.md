@@ -1,12 +1,12 @@
 # UnifOMR limits (darkfi-lightwalletd)
 
-**Current product (Android 3.2.10, iOS 3.2.10, desktop 3.2.10, Moonshine 3.2.10, lightwalletd 0.3.21, `blackhawk` 0.4.5):** wallet sync is padded trial decryption. This document describes the experimental `unifomr` server build and the opt-in client flag (`unifomr-v2`, proto `2.2.0`). The default lightwalletd binary does not advertise UnifOMR. Android, iOS, and desktop network privacy defaults to Nym. Moonshine Tor prefs default on. DarkFi pin `8d2a24c48`, Arti 0.49.
+**Current product (Android 3.2.10, iOS 3.2.10, desktop 3.2.10, Moonshine 3.2.10, lightwalletd 0.3.21, `blackhawk` 0.4.5):** wallet sync is padded trial decryption. This document describes the experimental `unifomr` server build and the opt-in client flag (`unifomr-v2`, proto `3.0.0`). The default lightwalletd binary does not advertise UnifOMR. Android, iOS, and desktop network privacy defaults to Nym. Moonshine Tor prefs default on. DarkFi pin `8d2a24c48`, Arti 0.49.
 
 **Active crypto profile:** paper Table-1 **Param2** (ePrint 2026/910) UnifOMR v2:
 discrete Gaussian σ=0.5 errors, single 60-bit `Q_0` seeded raw-NTT det-keys (`~30.03 MiB`), `40 KiB` mod-switched digests, all ℓ=2 plaintext bits
-evaluated, `r′ = 149`, and streaming Batch PIR (`FetchPirBatchStream`).
+evaluated, `r′ = 149`, and fixed-shape message PIR (`FetchPirMessages`).
 
-**Transport profile:** `RegisterDetectionKey` / `GetUnifOmrDigest` use client-side streaming (chunked) to avoid gRPC single-message limits on ~30 MiB v2 keys.
+**Transport profile:** `RegisterDetectionKey` uses client-side streaming (chunked) to avoid gRPC single-message limits on ~30 MiB v2 keys.
 
 **Archived MVP profile:** see [`unifomr_mvp_archive.md`](./unifomr_mvp_archive.md) (fork reference; constants are not kept in source).
 
@@ -47,10 +47,10 @@ discrete Gaussian σ=0.5, `‖u‖₀ = h/2 = 40`, `‖s‖₀ = h = 80` ⇒ σ_
   `b"DarkFi-UnifOMR-CluePK" || network_byte || key_version (u64 LE) ||
   payment_pubkey || clue_public_key`. The network byte kills cross-network
   replay. `key_version` is monotonic and wallets send the constant `1` (the
-  clue key does not rotate; a timestamp would mark real directory rows).
+  clue key does not rotate).
   The server rejects `0` and any lower version. An equal version is accepted
   only when the clue public key is unchanged, because Schnorr proofs are
-  randomized. A higher version replaces the row. Decoy entries use `1`.
+  randomized. A higher version replaces the row.
 - **Per-message SIMD packing (paper-faithful, 2026-08)** — the window's validated
   clues are flattened in canonical order (height ascending, then output order) and
   packed **one clue per SIMD slot** (paper §detector), replacing the earlier
@@ -61,7 +61,7 @@ discrete Gaussian σ=0.5, `‖u‖₀ = h/2 = 40`, `‖s‖₀ = h = 80` ⇒ σ_
   Multiple clues at one height simply occupy consecutive slots that all map back
   to that height via `slot_heights`. This removes `MAX_CLUE_LAYERS` /
   `MAX_CLUE_PAGES` and the force-match censorship workaround entirely.
-- **DoS bound `MAX_OMR_MESSAGES = 262 144` (= 64 × `D`)** — if a window's flattened
+- **DoS bound `MAX_OMR_MESSAGES = 32 768` (= 8 × `D`, the Round-2 PIR stripe limit)** — if a window's flattened
   clue count exceeds the cap, the server truncates at a **whole-height boundary**
   (never splitting a height) and sets `complete = false`. Clients clamp their
   persisted scan height to the covered end (`max(slot_heights)`), so the dropped
@@ -78,7 +78,7 @@ These are independent of Table-1 parameters:
 - Per-peer OMR / clue rate limits
 - Hard gRPC / detection-key **size ceilings** (raised for Param2 keys; still enforced)
 - TLS pin / remote HTTPS fail-closed on clients
-- Clue PK directory decoys + ≥250 ms timing pad
+- Recipient-signed clue-key directory with bucketed (8-bit) lookup
 - Clue hint TTL (**24h**) + SendTransaction peer bind
 - Malformed-clue rejection (LWEmongrass)
 - Multi `detection_keys` + framed multi-digest
@@ -92,8 +92,8 @@ ciphertext partial decryption, **one message per SIMD slot**, with the ℓ-bit A
 and range check performed by the recipient in plaintext (no CT×CT product, no
 per-height OR). The remaining deviations from the paper are:
 
-1. **SealPIR-style striped PIR** — BFV stripes, length-prefixed limbs; windows up to `8 × D` (`D=4096` under Param2). Not a full SealPIR Galois expander.
-2. **Clue PK directory** — always `found=true` + decoy PK + timing pad; unregistered receivers use supplemental trial decrypt.
+1. **Two-round retrieval** — the paper packs payloads into one digest sized by a bound k̄. Here Round 2 is multi-hot SealPIR over the digest window's messages (one bounded `PirMessage` per clue-carrying output, ≤ `8 × D` messages). Every request is the same shape: one BFV query per stripe and exactly `PIR_MESSAGE_LIMBS` (568) limb responses, with an all-zero selection when nothing matched. That is about 18.6 MB of responses per stripe per window. Not a full SealPIR Galois expander.
+2. **Clue-key directory** — the paper puts the clue key in the recipient's address; DarkFi addresses have no room for a 2.6 KB RLWE key, so lightwalletd keeps a directory. Each entry carries the recipient's own Schnorr ownership proof (payment key over `domain ‖ network ‖ key_version ‖ payment_pk ‖ clue_pk`), which senders verify, so the server cannot substitute a key. There are no decoys: an unregistered recipient is absent and the sender sends without a clue. Lookups return a whole bucket (`clue_key_bucket`, 8 bits), so the server learns the bucket, not the recipient. Clues stay off-chain (24h hints on the lightwalletd that relayed the tx), so completeness still relies on that server; recipients keep trial decryption on to be sure of receiving funds.
 3. **Digest mod-switch is BFV-level** — the paper sketches switching the clue modulus `Q→Q′=q`; here the digest is a BFV ciphertext whose *plaintext* already lives mod `q`, so the equivalent size/noise reduction is realized by switching the BFV ciphertext to its last RNS level.
 
 ## Active Param2 structural parameters
@@ -111,7 +111,7 @@ per-height OR). The remaining deviations from the paper are:
 | `R_PRIME` (`r′`) | **149** (paper value, active) |
 
 Detection keys under UnifOMR v2 (`D=4096`, single 60-bit `Q_0`, seeded raw-NTT, `n=1024`) measure
-**~30.03 MiB** on the wire (`~64 MiB` parsed NTT RAM). `RegisterDetectionKey` and `GetUnifOmrDigest` use
+**~30.03 MiB** on the wire (`~64 MiB` parsed NTT RAM). `RegisterDetectionKey` uses
 client-side streaming to split this into ~1 MiB chunks. The per-key cap (`MAX_DETECTION_KEY_BYTES`) is **40 MiB** and the total multi-key cap (`MAX_DETECTION_KEYS_TOTAL_BYTES`) is **80 MiB**.
 
 ## Cross-client parity (required)
@@ -121,26 +121,26 @@ client-side streaming to split this into ~1 MiB chunks. The per-key cap (`MAX_DE
 | Param2 `unifomr-v2` (`blackhawk-unifomr`) | ✓ | via LWD | via `blackhawk` | via `blackhawk` | via `blackhawk` |
 | Per-message SIMD packing + `slot_heights` map + `complete=false` clamp | ✓ | via LWD | via `blackhawk` | via `blackhawk` | via `blackhawk` |
 | Ownership proof (network + key_version = 1) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Streaming Batch PIR (`FetchPirBatchStream`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Fixed-shape message PIR (`FetchPirMessages`) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Ops hardening above | ✓ | ✓ | ✓ | ✓ | ✓ (TLS pin via prefs) |
 | Supplemental trial on empty OMR | — | ✓ | ✓ | ✓ | ✓ |
-| PIR-failure fallback = full padded window (never sparse match-set fetch) | n/a | ✓ | ✓ | ✓ | ✓ |
+| Round 2 every window, same shape with or without matches; PIR failure fails closed | n/a | ✓ | ✓ | ✓ | ✓ |
 | Power-of-2 padded digest windows, tip-clamped (min bucket 1024) | n/a | ✓ | ✓ | ✓ | ✓ |
 | Network privacy | n/a | Tor pref defaults on | Nym by default; Tor is in-process Arti | Nym by default; Tor is in-process Arti | Nym by default; Tor is in-process Arti |
 
-Malformed UnifOMR clues are rejected at validation; clients fall back to trial decrypt over the window when OMR returns no matches (including decoy-directory / unregistered receivers).
+Malformed UnifOMR clues are rejected at validation; clients fall back to trial decrypt over the window when OMR returns no matches (including unregistered receivers).
 
 **Round-2 privacy invariant:** the server may learn the padded digest window,
-but never which heights matched. Matched blocks are fetched via batch PIR; on
-any PIR failure clients stream the **entire padded window** (`GetBlockRange`)
-instead of issuing a per-height fetch of the match set. The sparse
-`GetCompactBlocksAtHeights` path is reserved for supplemental/gap trial
-decrypt ranges that are not the OMR match set.
+but never which messages, or whether any, matched. Every window with
+clue-carrying outputs gets exactly one `FetchPirMessages` request whose query
+and response sizes depend only on the window's message count. A pertinent
+output larger than the PIR entry bound is reported as an error (sync fails
+closed and suggests `--force-trial`); no fallback request reveals the match.
 
 **Wire compatibility note:** the UnifOMR v2 wire format (`crates/blackhawk-unifomr/WIRE.md`),
-`OmrDigestResponse.slot_heights`, `omit_omr_clues`, and `FetchPirBatchStream` are lockstep
-changes — server and clients must be deployed from the same revision. Testnet wallets ship
-this layout with proto `2.2.0` (`unifomr-v2`).
+`OmrDigestResponse.slot_heights`, `omit_omr_clues`, `FetchPirMessages`, and `GetClueKeyBucket` are lockstep
+changes — server and clients must be deployed from the same revision. Wallets ship this layout
+with proto `3.0.0` (`unifomr-v2`).
 
 ## TLS for funded / remote e2e
 

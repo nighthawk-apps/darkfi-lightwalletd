@@ -130,10 +130,6 @@ fn trusted_proxy_match_exact_and_cidr() {
         "fd00::/8"
     ));
     assert!(!ip_matches_proxy_entry(v6, "fd00::/8"));
-    assert_eq!(
-        padded_decoy_clue_public_key(&[1; 32], &[2; 32]).len(),
-        CLUE_PUBLIC_KEY_WIRE_LEN
-    );
     let trusted = vec!["127.0.0.1".to_string()];
     // nginx appends; leftmost hop is client-spoofable and must be ignored.
     assert_eq!(
@@ -615,6 +611,7 @@ fn clue_window_cache_keeps_notes_not_digest_bytes() {
         prepared,
         slot_heights_wire: crate::unifomr::pack_slot_heights(&[4]),
         truncated: false,
+        pir_payloads: Arc::new(vec![vec![1, 2, 3]]),
     });
     let hash = [7u8; 32];
     cache.insert(0, 1023, hash, Arc::clone(&window));
@@ -623,70 +620,6 @@ fn clue_window_cache_keeps_notes_not_digest_bytes() {
     assert_eq!(hit.prepared.message_count(), 1);
     assert_eq!(hit.slot_heights_wire, window.slot_heights_wire);
     assert!(cache.get(0, 1023, [8u8; 32]).is_none());
-}
-
-#[cfg(feature = "unifomr")]
-#[test]
-fn pir_window_cache_reuses_stripped_payload_arc() {
-    let mut cache = PirWindowCache::new();
-    let payloads = Arc::new(vec![vec![1, 2], vec![3]]);
-    let hash = [9u8; 32];
-    cache.insert(10, 11, hash, Arc::clone(&payloads));
-    let hit = cache.get(10, 11, hash).unwrap();
-    assert!(Arc::ptr_eq(&hit, &payloads));
-    assert!(cache.get(10, 11, [0u8; 32]).is_none());
-}
-
-#[cfg(feature = "unifomr")]
-#[test]
-fn pir_encode_strips_omr_clue_under_payload_cap() {
-    use prost::Message;
-    let clue = vec![0x5Au8; crate::pir_server::MAX_PIR_PAYLOAD_BYTES + 1];
-    let block = CompactBlock {
-        height: 7,
-        hash: [1u8; 32],
-        prev_hash: [2u8; 32],
-        timestamp: 9,
-        txs: vec![crate::compact_block::CompactTx {
-            tx_hash: [3u8; 32],
-            outputs: vec![crate::compact_block::CompactOutput {
-                coin: [4u8; 32],
-                encrypted_note: vec![0x11; 40],
-                value_commit: vec![0x22; 33],
-                token_commit: [0x33; 32],
-                omr_clue: clue,
-                omr_metadata_enc: vec![0x44; 16],
-                func_code: 0,
-            }],
-            nullifiers: vec![[0x55; 32]],
-            fee: 1,
-        }],
-        dao_calls: vec![],
-        func_events: vec![],
-    };
-    let raw = block.to_proto().encode_to_vec();
-    assert!(raw.len() > crate::pir_server::MAX_PIR_PAYLOAD_BYTES);
-    assert_eq!(
-        crate::pir_server::payload_limb(&raw, 0),
-        crate::pir_server::MAX_PIR_PAYLOAD_BYTES as u64 + 1,
-        "unstripped clue must still overflow; this test must not hide that"
-    );
-
-    let stripped = encode_compact_block_for_pir(&block);
-    assert!(stripped.len() <= crate::pir_server::MAX_PIR_PAYLOAD_BYTES);
-    assert_eq!(
-        crate::pir_server::payload_limb(&stripped, 0),
-        stripped.len() as u64
-    );
-    let decoded = proto::CompactBlock::decode(stripped.as_slice()).unwrap();
-    let out = &decoded.txs[0].outputs[0];
-    assert!(out.omr_clue.is_empty());
-    assert_eq!(out.coin, vec![4u8; 32]);
-    assert_eq!(out.encrypted_note, vec![0x11; 40]);
-    assert_eq!(out.omr_metadata_enc, vec![0x44; 16]);
-    assert_eq!(decoded.txs[0].nullifiers, vec![vec![0x55; 32]]);
-    assert_eq!(PIR_RATE_LIMIT_PER_MIN, 4096);
-    assert_eq!(crate::pir_server::MAX_PIR_LIMBS, 32_768);
 }
 
 async fn spawn_mock_darkfid(pending_contains_hash: bool, hash_hex: String) -> String {
@@ -1464,57 +1397,92 @@ async fn register_clue_public_key_enforces_payload_and_entry_caps() {
     assert_eq!(err_v0.code(), tonic::Code::InvalidArgument);
 }
 
+/// A bucket lookup returns the recipient's own registration proof, which the
+/// sender verifies against the payment key; unregistered keys are absent.
 #[tokio::test]
-async fn get_clue_public_key_decoy_matches_client_key_version_and_attestation() {
+async fn clue_key_bucket_returns_recipient_signed_entries() {
+    use darkfi::util::pcg::Pcg32;
+    use darkfi_sdk::crypto::Keypair;
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
     let (svc, _) = test_service(Arc::clone(&cache));
 
-    let attest_pk = svc.directory_attest_pubkey().unwrap();
-    let unregistered = [0x42u8; 32];
-
-    let r1 = DarkFiLightWallet::get_clue_public_key(
+    #[cfg(feature = "unifomr")]
+    let clue_bytes = {
+        let (_, cpk) = crate::unifomr::clue_keypair_from_wallet(&[0x11u8; 32], 0x01).unwrap();
+        crate::unifomr::serialize_public_key(&cpk)
+    };
+    #[cfg(not(feature = "unifomr"))]
+    let clue_bytes = vec![0xCCu8; 32];
+    let kp = Keypair::random(&mut Pcg32::new(7));
+    let pk = kp.public.to_bytes();
+    let proof =
+        crate::clue_ownership::sign_clue_pk_ownership(&kp.secret, 0x01, 1, &pk, &clue_bytes);
+    DarkFiLightWallet::register_clue_public_key(
         &svc,
-        Request::new(proto::PaymentPubkey {
-            payment_pubkey: unregistered.to_vec(),
+        Request::new(proto::CluePublicKeyRegistration {
+            payment_pubkey: pk.to_vec(),
+            clue_public_key: clue_bytes.clone(),
+            ownership_proof: proof,
+            key_version: 1,
         }),
+    )
+    .await
+    .unwrap();
+
+    let bucket = crate::clue_ownership::clue_key_bucket(&pk);
+    let resp = DarkFiLightWallet::get_clue_key_bucket(
+        &svc,
+        Request::new(proto::ClueKeyBucketRequest { bucket }),
     )
     .await
     .unwrap()
     .into_inner();
-    let r2 = DarkFiLightWallet::get_clue_public_key(
-        &svc,
-        Request::new(proto::PaymentPubkey {
-            payment_pubkey: unregistered.to_vec(),
-        }),
-    )
-    .await
-    .unwrap()
-    .into_inner();
-
-    assert!(r1.found, "decoy must report found=true");
-    assert_eq!(
-        r1.key_version, 1,
-        "decoy key_version must match client constant 1"
-    );
-    assert_eq!(r1.clue_public_key.len(), CLUE_PUBLIC_KEY_WIRE_LEN);
-    assert_eq!(
-        r1.clue_public_key, r2.clue_public_key,
-        "decoy key must be deterministic for the same payment_pubkey"
-    );
-    assert_eq!(
-        r1.ownership_proof.len(),
-        crate::clue_ownership::OWNERSHIP_PROOF_WIRE_LEN
-    );
-    crate::clue_ownership::verify_directory_attestation(
-        &attest_pk,
+    let entry = resp
+        .entries
+        .iter()
+        .find(|e| e.payment_pubkey == pk.to_vec())
+        .expect("registered key is in its bucket");
+    assert_eq!(entry.clue_public_key, clue_bytes);
+    crate::clue_ownership::verify_clue_pk_ownership(
         0x01,
-        r1.key_version,
-        &unregistered,
-        &r1.clue_public_key,
-        &r1.ownership_proof,
+        entry.key_version,
+        &pk,
+        &entry.clue_public_key,
+        &entry.ownership_proof,
     )
-    .expect("decoy directory attestation must verify against LightInfo key");
+    .expect("sender verifies the recipient's own proof");
+    // A substituted key would not verify against the recipient's payment key.
+    assert!(
+        crate::clue_ownership::verify_clue_pk_ownership(
+            0x01,
+            entry.key_version,
+            &pk,
+            &[0xEEu8; 32],
+            &entry.ownership_proof,
+        )
+        .is_err()
+    );
+
+    // Another bucket does not list it, and out-of-range buckets are refused.
+    let other = (bucket + 1) % crate::clue_ownership::CLUE_BUCKET_COUNT;
+    let resp = DarkFiLightWallet::get_clue_key_bucket(
+        &svc,
+        Request::new(proto::ClueKeyBucketRequest { bucket: other }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert!(resp.entries.iter().all(|e| e.payment_pubkey != pk.to_vec()));
+    let err = DarkFiLightWallet::get_clue_key_bucket(
+        &svc,
+        Request::new(proto::ClueKeyBucketRequest {
+            bucket: crate::clue_ownership::CLUE_BUCKET_COUNT,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
 
 #[test]
@@ -1719,8 +1687,7 @@ async fn service_metrics_counts_requests_rate_limits_and_active_streams() {
 
 #[cfg(feature = "unifomr")]
 #[tokio::test]
-async fn unifomr_v2_pooled_digest_and_streaming_pir_e2e() {
-    use prost::Message;
+async fn unifomr_v2_pooled_digest_and_fixed_shape_pir_e2e() {
     use tokio_stream::StreamExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1803,13 +1770,13 @@ async fn unifomr_v2_pooled_digest_and_streaming_pir_e2e() {
     .await
     .unwrap();
 
-    // Verify capabilities report unifomr-v2 and LightInfo reports 2.2.0.
+    // Verify capabilities report unifomr-v2 and LightInfo reports 3.0.0.
     let info = client
         .get_light_info(proto::Empty {})
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(info.proto_version, "2.2.0");
+    assert_eq!(info.proto_version, "3.0.0");
     let caps = client
         .get_omr_capabilities(proto::Empty {})
         .await
@@ -1826,8 +1793,6 @@ async fn unifomr_v2_pooled_digest_and_streaming_pir_e2e() {
         .map(|(i, sl)| {
             let is_last = (i + 1) * (1024 * 1024) >= det_key.len();
             proto::DetectionKeyChunk {
-                start_height: 0,
-                end_height: tip_height,
                 num_keys: if i == 0 { 1 } else { 0 },
                 data: sl.to_vec(),
                 key_done: is_last,
@@ -1858,60 +1823,53 @@ async fn unifomr_v2_pooled_digest_and_streaming_pir_e2e() {
         .unwrap();
     assert_eq!(matched, vec![target_height]);
 
-    // 3. Round-2 PIR: length limb via FetchPirBatch + body limbs via FetchPirBatchStream.
+    // 3. Round-2 PIR over the window's messages: one request, a fixed number
+    // of limbs, for the match and for an empty (dummy) selection alike.
+    let message_count = slot_heights.len();
+    let selected = alice_client
+        .decrypt_matching_slots(&digest_resp.encrypted_digest, message_count)
+        .unwrap();
+    assert_eq!(selected.len(), 1);
     let pir_client = crate::pir_server::BatchPirClient::from_wallet(&alice, 0x01).unwrap();
-    let window = (tip_height + 1) as usize;
-    let queries = pir_client
-        .generate_sealpir_queries(&[target_height as usize], window)
-        .unwrap();
-
-    let len_resp = client
-        .fetch_pir_batch(proto::BatchPirRequest {
-            query_ciphertexts: queries.clone(),
-            start_height: 0,
-            end_height: tip_height,
-            limb_index: 0,
-            limb_count: 1,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let len_col = pir_client
-        .decrypt_sealpir_stripes(&len_resp.payload_ciphertexts, window)
-        .unwrap();
-    let needed_limbs =
-        crate::pir_server::pir_payload_limb_count(len_col[target_height as usize]).unwrap();
-    let padded_limbs = crate::pir_server::padded_limb_count(needed_limbs);
-
-    let mut pir_stream = client
-        .fetch_pir_batch_stream(proto::BatchPirRequest {
-            query_ciphertexts: queries,
-            start_height: 0,
-            end_height: tip_height,
-            limb_index: 1,
-            limb_count: (padded_limbs - 1) as u32,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    let mut limb_cols = vec![len_col];
-    while let Some(chunk) = pir_stream.next().await {
-        let chunk = chunk.unwrap();
-        limb_cols.push(
-            pir_client
-                .decrypt_sealpir_stripes(&chunk.payload_ciphertexts, window)
-                .unwrap(),
-        );
+    let mut shapes = Vec::new();
+    for selection in [selected.clone(), Vec::new()] {
+        let queries = pir_client
+            .message_queries(&selection, message_count)
+            .unwrap();
+        let query_shape: Vec<usize> = queries.iter().map(Vec::len).collect();
+        let mut stream = client
+            .fetch_pir_messages(proto::PirMessagesRequest {
+                start_height: 0,
+                end_height: tip_height,
+                query_ciphertexts: queries,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut responses = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            assert_eq!(chunk.limb_index as usize, responses.len());
+            responses.push(chunk.payload_ciphertexts);
+        }
+        assert_eq!(responses.len(), crate::unifomr::PIR_MESSAGE_LIMBS);
+        shapes.push((query_shape, responses.len()));
+        let messages = pir_client
+            .decode_messages(&responses, &selection, message_count)
+            .unwrap();
+        if let Some(message) = messages.first() {
+            assert_eq!(message.height, target_height);
+            let mut expected_coin = [0u8; 32];
+            expected_coin[0] = 0x77;
+            assert_eq!(message.coin, expected_coin);
+        } else {
+            assert!(selection.is_empty());
+        }
     }
-    assert_eq!(limb_cols.len(), padded_limbs);
-    let payloads = crate::pir_server::assemble_payloads(&[target_height as usize], &limb_cols);
-    let recovered = proto::CompactBlock::decode(payloads[0].as_slice()).unwrap();
-    assert_eq!(recovered.height, target_height);
-    let mut expected_coin = vec![0u8; 32];
-    expected_coin[0] = 0x77;
-    assert_eq!(recovered.txs[0].outputs[0].coin, expected_coin);
-    assert!(recovered.txs[0].outputs[0].omr_clue.is_empty());
+    assert_eq!(
+        shapes[0], shapes[1],
+        "match and no-match requests look alike"
+    );
 
     server_handle.abort();
 }
@@ -2019,20 +1977,20 @@ async fn bounded_codec_rejects_amplified_wire_payloads_over_grpc() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
-    // 3. BatchPirRequest with 9 empty query ciphertexts rejected pre-decode.
+    // 3. PirMessagesRequest with 9 empty query ciphertexts rejected pre-decode.
     let mut pir_bomb = Vec::new();
     for _ in 0..=MAX_PIR_STRIPES {
-        pir_bomb.push((1 << 3) | 2);
+        pir_bomb.push((3 << 3) | 2);
         pir_bomb.push(0x00);
     }
     grpc.ready().await.unwrap();
     let err = grpc
-        .unary(
+        .server_streaming(
             tonic::Request::new(RawWireMessage(pir_bomb)),
             tonic::codegen::http::uri::PathAndQuery::from_static(
-                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirBatch",
+                "/darkfi.lightwallet.DarkFiLightWallet/FetchPirMessages",
             ),
-            crate::bounded_codec::BoundedProstCodec::<RawWireMessage, proto::BatchPirResponse>::default(),
+            crate::bounded_codec::BoundedProstCodec::<RawWireMessage, proto::PirMessagesChunk>::default(),
         )
         .await
         .unwrap_err();

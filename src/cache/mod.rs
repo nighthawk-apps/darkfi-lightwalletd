@@ -66,12 +66,17 @@ pub(super) const COINS_TREE: &str = "lightwalletd_coins";
 pub(super) const MERKLE_SNAPSHOTS_TREE: &str = "lightwalletd_merkle_snapshots";
 pub(super) const OMR_CLUE_HINTS_TREE: &str = "lightwalletd_omr_clue_hints";
 pub(super) const OMR_CLUE_HINT_META_TREE: &str = "lightwalletd_omr_clue_hint_meta";
-pub(super) const OMR_CLUE_PUBKEYS_TREE: &str = "lightwalletd_omr_clue_pubkeys";
+/// `bucket (u16 BE) || payment_pubkey` → registration. The bucket prefix lets
+/// GetClueKeyBucket list one bucket with a prefix scan.
+pub(super) const OMR_CLUE_PUBKEYS_TREE: &str = "lightwalletd_omr_clue_key_buckets";
 pub(super) const OMR_METADATA_ENC_TREE: &str = "lightwalletd_omr_metadata_enc";
 pub(super) const OMR_METADATA_ENC_META_TREE: &str = "lightwalletd_omr_metadata_enc_meta";
 
 /// Stored clue public key registry entry: `(key_version, ownership_proof, clue_pk)`.
 pub type CluePublicKeyEntry = (u64, Vec<u8>, Vec<u8>);
+
+/// One directory row: `(payment_pubkey, key_version, ownership_proof, clue_pk)`.
+pub type ClueBucketEntry = ([u8; 32], u64, Vec<u8>, Vec<u8>);
 
 /// Hard cap on registered entries in `omr_clue_pubkeys` to bound sled disk growth.
 pub const MAX_CLUE_PUBKEY_ENTRIES: usize = 100_000;
@@ -95,7 +100,7 @@ pub const OMR_CLUE_HINT_TTL_SECS: u64 = 86_400;
 /// Full hint-meta scan period. A single expired key is still dropped on read.
 pub(super) const OMR_CLUE_HINT_SWEEP_SECS: u64 = 60;
 /// Max opaque recipient OMR metadata size (DoS / cache bloat).
-pub const MAX_OMR_METADATA_ENC_BYTES: usize = 4096;
+pub const MAX_OMR_METADATA_ENC_BYTES: usize = 448;
 
 // Meta keys
 pub(super) const META_TIP_HEIGHT: &[u8] = b"tip_height";
@@ -103,7 +108,6 @@ pub(super) const META_TIP_HASH: &[u8] = b"tip_hash";
 pub(super) const META_TIP_MERKLE_TREE: &[u8] = b"tip_merkle_tree";
 pub(super) const META_TIP_MERKLE_HEIGHT: &[u8] = b"tip_merkle_height";
 pub(super) const META_CACHE_FORMAT: &[u8] = b"cache_format";
-pub(super) const META_CLUE_DIR_PEPPER: &[u8] = b"unifomr_clue_dir_pepper";
 pub(super) const META_TIP_FETCHED_UNIX: &[u8] = b"tip_fetched_unix";
 /// Height the in-progress rewind must reach. Cleared only after the tip matches.
 pub(super) const META_REWINDING_TO: &[u8] = b"rewinding_to";

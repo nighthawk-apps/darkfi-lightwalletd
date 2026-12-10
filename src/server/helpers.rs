@@ -95,22 +95,21 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_STREAM_RPCS: usize = 400;
 /// Default aggregate in-flight `SendTransaction` memory budget in MiB (0 = disabled).
 pub(crate) const DEFAULT_MAX_CONCURRENT_SENDTX_MIB: usize = 16;
 /// Max SealPIR stripe query ciphertexts (window ≤ stripes × BFV degree).
+/// Equals `blackhawk_unifomr::MAX_PIR_STRIPES` (checked by a unifomr test).
 pub(crate) const MAX_PIR_STRIPES: usize = 8;
 /// Max bytes per SealPIR query ciphertext (rejects multi-MB garbage; v2 symmetric query is ~61 KiB).
 pub(crate) const MAX_PIR_QUERY_CT_BYTES: usize = 256 * 1024;
-/// Max protobuf-encoded compact-block bytes materialized for one PIR window.
-#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
-pub(super) const MAX_PIR_WINDOW_ENCODED_BYTES: usize = 64 * 1024 * 1024;
-/// FetchPirBatch rate cap (streaming handles normal fetches in 2 RPCs; fallback unary stays allowed).
+/// Round-2 PIR rate budget per peer per minute. One FetchPirMessages request
+/// costs `PIR_MESSAGE_LIMBS x stripes / 8` units.
 pub(super) const PIR_RATE_LIMIT_PER_MIN: u32 = 4096;
 /// Max opaque recipient OMR metadata on SendTransaction / RegisterOmrClue.
-pub(crate) const MAX_OMR_METADATA_ENC_BYTES: usize = 4096;
+/// Equals `blackhawk_unifomr::MAX_PIR_METADATA_BYTES`, so every stored row fits a
+/// Round-2 PIR entry.
+pub(crate) const MAX_OMR_METADATA_ENC_BYTES: usize = 448;
 /// Extra OMR clue hints on SendTransaction. DarkFi allows 20 calls per
 /// transaction; 64 leaves room for a few outputs per call and still stops
 /// the quadratic hint rewrite.
 pub(crate) const MAX_EXTRA_OMR_CLUES: usize = 64;
-/// Serialized UnifOMR v2 clue public key (`n = 1024`: 4 B header + 32 B seed_a + 2560 B packed b).
-pub(super) const CLUE_PUBLIC_KEY_WIRE_LEN: usize = 4 + 32 + (1024usize * 20).div_ceil(8);
 /// Upper bound on `CluePublicKeyRegistration.clue_public_key` before signature verify.
 pub(crate) const MAX_CLUE_PUBLIC_KEY_BYTES: usize = 8192;
 /// Upper bound on `CluePublicKeyRegistration.ownership_proof` before signature verify.
@@ -121,7 +120,7 @@ pub(crate) const MAX_OWNERSHIP_PROOF_BYTES: usize = 4096;
 /// 2.1.0: compact DAO calls and Money `func_code` (token mint, auth-token history).
 /// 2.0.0: historical snapshots, padded ranges, detection-key pool,
 /// ChainTip subscribe, compact output bodies. No 1.0.0 compatibility path.
-pub(super) const LIGHTWALLET_PROTO_VERSION: &str = "2.2.0";
+pub(super) const LIGHTWALLET_PROTO_VERSION: &str = "3.0.0";
 
 /// Default max raw tx bytes (overridden by Config.max_tx_bytes).
 pub(super) const DEFAULT_MAX_TX_BYTES: usize = 2_000_000;
@@ -387,55 +386,6 @@ pub(super) fn digest_evaluable_end(
         return Ok((hole.checked_sub(1).filter(|&p| p >= start), false));
     }
     Ok((Some(last), tip >= end))
-}
-
-/// Decoy clue key of the same wire length and format as a real UnifOMR v2 public key.
-///
-/// Default builds cannot run BFV keygen, so we emit a structurally valid
-/// v2 header (`[0x02, 0x05, 0x00, 0x04]`), 32-byte `a_seed`, and 1024
-/// coefficients `< CLUE_Q (1_032_193)` packed 20-bit LE.
-#[cfg_attr(feature = "unifomr", allow(dead_code))]
-pub(super) fn padded_decoy_clue_public_key(
-    payment_pubkey: &[u8; 32],
-    pepper: &[u8; 32],
-) -> Vec<u8> {
-    const CLUE_Q: u32 = 1_032_193;
-    const CLUE_N: usize = 1024;
-    // Rejection-sampling threshold for uniform 32-bit -> [0, CLUE_Q).
-    const REJECT_THRESHOLD: u32 = (u32::MAX / CLUE_Q) * CLUE_Q;
-
-    let mut hasher = blake3::Hasher::new_keyed(pepper);
-    hasher.update(b"unifomr-clue-decoy-v2");
-    hasher.update(payment_pubkey);
-    let mut xof = hasher.finalize_xof();
-
-    let mut out = Vec::with_capacity(CLUE_PUBLIC_KEY_WIRE_LEN);
-    // [CLUE_VERSION=2, SCHEME_UNIFOMR=5, CLUE_N=1024u16 LE]
-    out.extend_from_slice(&[0x02, 0x05, 0x00, 0x04]);
-
-    let mut a_seed = [0u8; 32];
-    xof.fill(&mut a_seed);
-    out.extend_from_slice(&a_seed);
-
-    let mut coeffs = [0u32; CLUE_N];
-    let mut buf = [0u8; 4];
-    for c in &mut coeffs {
-        loop {
-            xof.fill(&mut buf);
-            let word = u32::from_le_bytes(buf);
-            if word < REJECT_THRESHOLD {
-                *c = word % CLUE_Q;
-                break;
-            }
-        }
-    }
-
-    for pair in coeffs.as_chunks::<2>().0 {
-        let packed: u64 = (pair[0] as u64) | ((pair[1] as u64) << 20);
-        out.extend_from_slice(&packed.to_le_bytes()[..5]);
-    }
-    debug_assert_eq!(out.len(), CLUE_PUBLIC_KEY_WIRE_LEN);
-    out
 }
 
 /// Expand `[start, end]` into a padded bucket the server will accept.
@@ -1019,6 +969,8 @@ pub(super) struct FlattenedClueWindow {
     pub(super) prepared: Arc<crate::unifomr::PreparedClueWindow>,
     pub(super) slot_heights_wire: Vec<u8>,
     pub(super) truncated: bool,
+    /// Round-2 PIR entries (encoded `PirMessage`s), one per digest slot.
+    pub(super) pir_payloads: Arc<Vec<Vec<u8>>>,
 }
 
 #[cfg(feature = "unifomr")]
@@ -1054,6 +1006,7 @@ impl ClueWindowCache {
             .prepared
             .approx_bytes()
             .saturating_add(window.slot_heights_wire.len())
+            .saturating_add(window.pir_payloads.iter().map(Vec::len).sum::<usize>())
     }
 
     pub(super) fn get(
@@ -1113,146 +1066,6 @@ impl ClueWindowCache {
             },
         );
     }
-}
-
-/// Clue-stripped protobuf payloads for one PIR window.
-///
-/// Limb RPCs share this buffer. The end-block hash drops the entry after a
-/// reorg. Digest ciphertexts are not stored.
-#[cfg(feature = "unifomr")]
-pub(super) struct PirWindowEntry {
-    pub(super) end_hash: [u8; 32],
-    pub(super) payloads: Arc<Vec<Vec<u8>>>,
-}
-
-#[cfg(feature = "unifomr")]
-pub(super) struct PirWindowCache {
-    pub(super) map: HashMap<(u32, u32), PirWindowEntry>,
-    pub(super) order: std::collections::VecDeque<(u32, u32)>,
-}
-
-#[cfg(feature = "unifomr")]
-impl PirWindowCache {
-    const CAP: usize = 4;
-
-    pub(super) fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-            order: std::collections::VecDeque::new(),
-        }
-    }
-
-    pub(super) fn get(
-        &self,
-        start: u32,
-        end: u32,
-        end_hash: [u8; 32],
-    ) -> Option<Arc<Vec<Vec<u8>>>> {
-        if end_hash == [0u8; 32] {
-            return None;
-        }
-        let hit = self.map.get(&(start, end))?;
-        if hit.end_hash != end_hash {
-            return None;
-        }
-        Some(Arc::clone(&hit.payloads))
-    }
-
-    pub(super) fn insert(
-        &mut self,
-        start: u32,
-        end: u32,
-        end_hash: [u8; 32],
-        payloads: Arc<Vec<Vec<u8>>>,
-    ) {
-        if end_hash == [0u8; 32] {
-            return;
-        }
-        let key = (start, end);
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.map.entry(key) {
-            entry.insert(PirWindowEntry { end_hash, payloads });
-            return;
-        }
-        while self.order.len() >= Self::CAP {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
-            } else {
-                break;
-            }
-        }
-        self.order.push_back(key);
-        self.map.insert(key, PirWindowEntry { end_hash, payloads });
-    }
-}
-
-/// End-block hash for a PIR window, or the tip hash when `end` is the tip
-/// and the height index has no row yet.
-#[cfg(feature = "unifomr")]
-pub(super) fn pir_window_end_hash(cache: &Cache, end: u32) -> [u8; 32] {
-    if let Ok(Some(hash)) = cache.get_block_hash(end) {
-        return hash;
-    }
-    match cache.get_tip() {
-        Ok(Some((tip_h, tip_hash))) if tip_h == end => tip_hash,
-        _ => [0u8; 32],
-    }
-}
-
-/// Prost-encode one compact block for PIR with every `omr_clue` cleared.
-///
-/// Round 1 already matched the clue. A real UnifOMR clue is larger than
-/// `MAX_PIR_PAYLOAD_BYTES`, so limb 0 would be the overflow sentinel and
-/// the note could not be reassembled. Coin, encrypted note, metadata, and
-/// nullifiers stay on the wire.
-#[cfg(feature = "unifomr")]
-pub(super) fn encode_compact_block_for_pir(block: &CompactBlock) -> Vec<u8> {
-    use prost::Message;
-    let mut proto_block = block.to_proto();
-    for tx in &mut proto_block.txs {
-        for output in &mut tx.outputs {
-            output.omr_clue.clear();
-        }
-    }
-    proto_block.encode_to_vec()
-}
-
-/// Sled → bincode → clue-stripped prost for `[start, end]`, one payload per height.
-#[cfg(feature = "unifomr")]
-#[allow(clippy::result_large_err)]
-pub(super) fn load_pir_window_payloads(
-    cache: &Cache,
-    start: u32,
-    end: u32,
-) -> Result<Arc<Vec<Vec<u8>>>, Status> {
-    if start > end {
-        return Err(Status::invalid_argument(format!(
-            "Invalid height range: start={start} > end={end}"
-        )));
-    }
-    let expected = (end.saturating_sub(start)).saturating_add(1) as usize;
-    let mut payloads = Vec::with_capacity(expected.min(1024));
-    let mut prev: Option<CompactBlock> = None;
-    let mut encoded_total: usize = 0;
-
-    for height in start..=end {
-        let block = cache
-            .get_compact_block(height)
-            .map_err(cache_status)?
-            .ok_or_else(|| Status::aborted("chain discontinuity during PIR read"))?;
-        if let Some(ref p) = prev {
-            check_successor(p, &block)?;
-        }
-        let encoded = encode_compact_block_for_pir(&block);
-        encoded_total = encoded_total.saturating_add(encoded.len());
-        if encoded_total > MAX_PIR_WINDOW_ENCODED_BYTES {
-            return Err(Status::resource_exhausted(format!(
-                "PIR window encoded size {encoded_total} exceeds {MAX_PIR_WINDOW_ENCODED_BYTES}"
-            )));
-        }
-        payloads.push(encoded);
-        prev = Some(block);
-    }
-    Ok(Arc::new(payloads))
 }
 
 pub(super) struct CachedTipFacts {
