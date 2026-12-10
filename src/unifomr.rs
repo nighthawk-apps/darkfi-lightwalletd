@@ -13,10 +13,10 @@ pub use blackhawk_unifomr::*;
 
 // Re-export ownership helpers so callers can use `unifomr::sign_clue_pk_ownership`.
 pub use crate::clue_ownership::{
+    CLUE_PK_OWNERSHIP_DOMAIN, DIRECTORY_ATTEST_DOMAIN, OWNERSHIP_PROOF_WIRE_LEN,
     clue_pk_ownership_message, directory_attest_message, pad_ownership_proof,
     sign_clue_pk_ownership, sign_directory_attestation, unpad_ownership_proof,
-    verify_clue_pk_ownership, verify_directory_attestation, CLUE_PK_OWNERSHIP_DOMAIN,
-    DIRECTORY_ATTEST_DOMAIN, OWNERSHIP_PROOF_WIRE_LEN,
+    verify_clue_pk_ownership, verify_directory_attestation,
 };
 
 /// Convert cache notes into UnifOMR clue notes.
@@ -42,8 +42,8 @@ pub fn block_notes_from_detection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
     use std::time::Instant;
 
     #[test]

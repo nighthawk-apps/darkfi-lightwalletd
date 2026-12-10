@@ -23,8 +23,8 @@
 #![cfg(feature = "unifomr")]
 
 use darkfi_lightwalletd::unifomr::{
-    clue_keypair_from_wallet, flatten_messages, serialize_clue, validate_unifomr_clue, ClueNote,
-    UnifOmrClient, UnifOmrDetector, SCHEME_UNIFOMR,
+    ClueNote, SCHEME_UNIFOMR, UnifOmrClient, UnifOmrDetector, clue_keypair_from_wallet,
+    flatten_messages, serialize_clue, validate_unifomr_clue,
 };
 use rand::rng;
 

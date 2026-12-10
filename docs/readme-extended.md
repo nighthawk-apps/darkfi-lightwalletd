@@ -21,11 +21,11 @@ The server:
 
 ## Workspace setup & build
 
-`Cargo.toml` path-depends on sibling directories `../darkfi-nighthawk-testnet` (pin `ad255f5f847e2968ab62e772310e739516bc1614` from `nighthawk24/darkfi`, not `git.dark.fi` master) and `../blackhawk`:
+`Cargo.toml` path-depends on sibling directories `../darkfi-nighthawk-testnet` (pin `8d2a24c484dc1a4f1d45321d9b4a47583a0dbda3` from `nighthawk24/darkfi`, not `git.dark.fi` master) and `../blackhawk`:
 
 ```text
 parent/
-  darkfi-nighthawk-testnet/   # pin ad255f5f8 (or symlink to Android third_party/darkfi)
+  darkfi-nighthawk-testnet/   # pin 8d2a24c48 (or symlink to Android third_party/darkfi)
   blackhawk/                  # shared blackhawk-unifomr crate
   darkfi-lightwalletd/        # this repo
   moonshine/

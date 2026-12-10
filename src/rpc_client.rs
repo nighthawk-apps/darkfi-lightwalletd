@@ -18,7 +18,6 @@
 
 //! JSON-RPC client for communicating with a `darkfid` full node.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use darkfi::{blockchain::block_store::BlockInfo, util::encoding::base64};
@@ -485,11 +484,6 @@ fn parse_difficulty_response(response: &JsonValue) -> Result<String> {
             "Expected array, string, or number for difficulty".to_string(),
         )),
     }
-}
-
-#[allow(dead_code)]
-fn _socket_addr_hint(addr: &str) -> Option<SocketAddr> {
-    addr.parse().ok()
 }
 
 #[cfg(test)]

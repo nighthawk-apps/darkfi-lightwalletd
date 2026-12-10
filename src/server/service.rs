@@ -798,12 +798,11 @@ impl LightWalletService {
             .get_block_hash(end)
             .map_err(cache_status)?
             .unwrap_or([0u8; 32]);
-        if end_hash != [0u8; 32] {
-            if let Ok(guard) = clue_windows.lock() {
-                if let Some(hit) = guard.get(start, end, end_hash) {
-                    return Ok(hit);
-                }
-            }
+        if end_hash != [0u8; 32]
+            && let Ok(guard) = clue_windows.lock()
+            && let Some(hit) = guard.get(start, end, end_hash)
+        {
+            return Ok(hit);
         }
         let mut prev: Option<CompactBlock> = None;
         let expected = (end.saturating_sub(start)).saturating_add(1) as usize;
@@ -872,10 +871,10 @@ impl LightWalletService {
             slot_heights_wire,
             truncated,
         });
-        if end_hash_after != [0u8; 32] {
-            if let Ok(mut guard) = clue_windows.lock() {
-                guard.insert(start, end, end_hash_after, Arc::clone(&window));
-            }
+        if end_hash_after != [0u8; 32]
+            && let Ok(mut guard) = clue_windows.lock()
+        {
+            guard.insert(start, end, end_hash_after, Arc::clone(&window));
         }
         Ok(window)
     }
@@ -1145,12 +1144,12 @@ impl LightWalletService {
         if keys.iter().any(|k| k.is_empty()) {
             return Err(Status::invalid_argument("empty detection key not allowed"));
         }
-        if let Some(max_len) = keys.iter().map(|k| k.len()).max() {
-            if keys.len().saturating_mul(max_len) > self.max_detection_keys_total_bytes {
-                return Err(Status::invalid_argument(
-                    "UnifOMR detection_keys count×size exceeds total size budget",
-                ));
-            }
+        if let Some(max_len) = keys.iter().map(|k| k.len()).max()
+            && keys.len().saturating_mul(max_len) > self.max_detection_keys_total_bytes
+        {
+            return Err(Status::invalid_argument(
+                "UnifOMR detection_keys count×size exceeds total size budget",
+            ));
         }
 
         // The upload is network I/O. The FHE permit is taken by the caller

@@ -160,12 +160,12 @@ impl Cache {
 
     /// Stable server pepper for clue-directory decoys (hides registration bit).
     pub fn get_or_create_clue_dir_pepper(&self) -> Result<[u8; 32]> {
-        if let Some(existing) = self.meta.get(META_CLUE_DIR_PEPPER)? {
-            if existing.len() == 32 {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(&existing);
-                return Ok(out);
-            }
+        if let Some(existing) = self.meta.get(META_CLUE_DIR_PEPPER)?
+            && existing.len() == 32
+        {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&existing);
+            return Ok(out);
         }
         let mut pepper = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut pepper);
@@ -190,14 +190,14 @@ impl Cache {
         use darkfi_sdk::pasta::group::ff::PrimeField;
         const KEY: &[u8] = b"unifomr_dir_attest_sk";
         let current = self.meta.get(KEY)?;
-        if let Some(existing) = current.as_ref() {
-            if existing.len() == 32 {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(existing);
-                return SecretKey::from_bytes(out).map_err(|e| {
-                    LightWalletError::CacheError(format!("invalid directory attest secret: {e}"))
-                });
-            }
+        if let Some(existing) = current.as_ref()
+            && existing.len() == 32
+        {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(existing);
+            return SecretKey::from_bytes(out).map_err(|e| {
+                LightWalletError::CacheError(format!("invalid directory attest secret: {e}"))
+            });
         }
         let sk = loop {
             let mut bytes = [0u8; 32];
@@ -357,33 +357,31 @@ impl Cache {
 
             // Merge FHE clues, one per output index. An expired hint for this
             // tx is dropped here without scanning the rest of the meta tree.
-            if !self.drop_omr_clue_hint_if_expired(&tx_hash)? {
-                if let Some(stored_bytes) = self.omr_clue_hints.get(tx_hash.as_slice())? {
-                    let clues = decode_omr_clue_hints(&stored_bytes);
-                    if clues.is_empty() || clues.iter().all(|(_, c)| c.is_empty()) {
-                        self.delete_omr_clue_hint(tx_hash.as_slice())?;
-                    } else {
-                        for (output_index, clue) in clues {
-                            if clue.is_empty() {
-                                continue;
-                            }
-                            // Unindexed hints must not be stamped onto every
-                            // empty output. Named indexes are independent:
-                            // identical clue bytes still belong on each one.
-                            if output_index.is_none()
-                                && tx.outputs.iter().any(|o| o.omr_clue == clue)
-                            {
-                                continue;
-                            }
-                            let target = match output_index {
-                                Some(idx) => tx.outputs.get_mut(idx as usize),
-                                None => tx.outputs.iter_mut().find(|o| o.omr_clue.is_empty()),
-                            };
-                            if let Some(output) = target {
-                                if output.omr_clue.is_empty() {
-                                    output.omr_clue = clue;
-                                }
-                            }
+            if !self.drop_omr_clue_hint_if_expired(&tx_hash)?
+                && let Some(stored_bytes) = self.omr_clue_hints.get(tx_hash.as_slice())?
+            {
+                let clues = decode_omr_clue_hints(&stored_bytes);
+                if clues.is_empty() || clues.iter().all(|(_, c)| c.is_empty()) {
+                    self.delete_omr_clue_hint(tx_hash.as_slice())?;
+                } else {
+                    for (output_index, clue) in clues {
+                        if clue.is_empty() {
+                            continue;
+                        }
+                        // Unindexed hints must not be stamped onto every
+                        // empty output. Named indexes are independent:
+                        // identical clue bytes still belong on each one.
+                        if output_index.is_none() && tx.outputs.iter().any(|o| o.omr_clue == clue) {
+                            continue;
+                        }
+                        let target = match output_index {
+                            Some(idx) => tx.outputs.get_mut(idx as usize),
+                            None => tx.outputs.iter_mut().find(|o| o.omr_clue.is_empty()),
+                        };
+                        if let Some(output) = target
+                            && output.omr_clue.is_empty()
+                        {
+                            output.omr_clue = clue;
                         }
                     }
                 }
@@ -391,26 +389,26 @@ impl Cache {
 
             // Merge recipient-encrypted OMR metadata (kept until TTL expiry so
             // reorgs can re-merge it, matching omr_clue_hints).
-            if !self.drop_omr_metadata_enc_if_expired(&tx_hash)? {
-                if let Some(stored_meta) = self.omr_metadata_enc.get(tx_hash.as_slice())? {
-                    let (output_index, meta_enc) = parse_stored_omr_clue_hint(&stored_meta);
-                    if meta_enc.is_empty() {
-                        self.delete_omr_metadata_enc(tx_hash.as_slice())?;
-                    } else if output_index.is_some()
-                        || !tx.outputs.iter().any(|o| o.omr_metadata_enc == meta_enc)
+            if !self.drop_omr_metadata_enc_if_expired(&tx_hash)?
+                && let Some(stored_meta) = self.omr_metadata_enc.get(tx_hash.as_slice())?
+            {
+                let (output_index, meta_enc) = parse_stored_omr_clue_hint(&stored_meta);
+                if meta_enc.is_empty() {
+                    self.delete_omr_metadata_enc(tx_hash.as_slice())?;
+                } else if output_index.is_some()
+                    || !tx.outputs.iter().any(|o| o.omr_metadata_enc == meta_enc)
+                {
+                    let target = match output_index {
+                        Some(idx) => tx.outputs.get_mut(idx as usize),
+                        None => tx
+                            .outputs
+                            .iter_mut()
+                            .find(|o| o.omr_metadata_enc.is_empty()),
+                    };
+                    if let Some(output) = target
+                        && output.omr_metadata_enc.is_empty()
                     {
-                        let target = match output_index {
-                            Some(idx) => tx.outputs.get_mut(idx as usize),
-                            None => tx
-                                .outputs
-                                .iter_mut()
-                                .find(|o| o.omr_metadata_enc.is_empty()),
-                        };
-                        if let Some(output) = target {
-                            if output.omr_metadata_enc.is_empty() {
-                                output.omr_metadata_enc = meta_enc;
-                            }
-                        }
+                        output.omr_metadata_enc = meta_enc;
                     }
                 }
             }

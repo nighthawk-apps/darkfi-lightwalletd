@@ -94,8 +94,8 @@ pub fn verify_clue_pk_ownership(
     clue_public_key: &[u8],
     ownership_proof: &[u8],
 ) -> Result<(), String> {
-    use darkfi_sdk::crypto::schnorr::SchnorrPublic;
     use darkfi_sdk::crypto::PublicKey;
+    use darkfi_sdk::crypto::schnorr::SchnorrPublic;
     use darkfi_serial::deserialize;
     // Registration stores the raw Schnorr serialization. Directory responses
     // use the fixed-length pad and are checked by `verify_directory_attestation`.
@@ -154,8 +154,8 @@ pub fn verify_directory_attestation(
     clue_public_key: &[u8],
     attestation: &[u8],
 ) -> Result<(), String> {
-    use darkfi_sdk::crypto::schnorr::SchnorrPublic;
     use darkfi_sdk::crypto::PublicKey;
+    use darkfi_sdk::crypto::schnorr::SchnorrPublic;
     use darkfi_serial::deserialize;
     if server_pk.len() != 32 {
         return Err("directory attest pubkey must be 32 bytes".into());

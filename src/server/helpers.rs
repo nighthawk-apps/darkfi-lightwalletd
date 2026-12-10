@@ -916,17 +916,17 @@ pub(super) fn ip_matches_proxy_entry(ip: IpAddr, entry: &str) -> bool {
     let Ok(bits) = bits.parse::<u32>() else {
         return false;
     };
-    if let (IpAddr::V4(ip4), Ok(base4)) = (ip, base.parse::<Ipv4Addr>()) {
-        if bits <= 32 {
-            let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
-            return (u32::from(ip4) & mask) == (u32::from(base4) & mask);
-        }
+    if let (IpAddr::V4(ip4), Ok(base4)) = (ip, base.parse::<Ipv4Addr>())
+        && bits <= 32
+    {
+        let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
+        return (u32::from(ip4) & mask) == (u32::from(base4) & mask);
     }
-    if let (IpAddr::V6(ip6), Ok(base6)) = (ip, base.parse::<Ipv6Addr>()) {
-        if bits <= 128 {
-            let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
-            return (u128::from(ip6) & mask) == (u128::from(base6) & mask);
-        }
+    if let (IpAddr::V6(ip6), Ok(base6)) = (ip, base.parse::<Ipv6Addr>())
+        && bits <= 128
+    {
+        let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
+        return (u128::from(ip6) & mask) == (u128::from(base6) & mask);
     }
     false
 }
@@ -940,10 +940,10 @@ pub(super) fn parse_forwarded_hop(hop: &str) -> Option<IpAddr> {
     if let Ok(sa) = hop.parse::<SocketAddr>() {
         return Some(canonical_ip(sa.ip()));
     }
-    if let Some(inner) = hop.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        if let Ok(ip) = inner.parse::<Ipv6Addr>() {
-            return Some(canonical_ip(IpAddr::V6(ip)));
-        }
+    if let Some(inner) = hop.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<Ipv6Addr>()
+    {
+        return Some(canonical_ip(IpAddr::V6(ip)));
     }
     None
 }
@@ -1354,11 +1354,12 @@ pub(super) fn store_tip_fact(
 fn note_tip_fact_failure(facts: &Mutex<Option<CachedTipFacts>>, height: u32, hash: [u8; 32]) {
     let mut guard = facts.lock().unwrap_or_else(|e| e.into_inner());
     let until = Some(Instant::now() + Duration::from_secs(5));
-    if let Some(entry) = guard.as_mut() {
-        if entry.height == height && entry.hash == hash {
-            entry.retry_after = until;
-            return;
-        }
+    if let Some(entry) = guard.as_mut()
+        && entry.height == height
+        && entry.hash == hash
+    {
+        entry.retry_after = until;
+        return;
     }
     *guard = Some(CachedTipFacts {
         height,

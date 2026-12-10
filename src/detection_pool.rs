@@ -360,11 +360,6 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-#[allow(dead_code)]
-pub fn expiry_from(now_unix: u64) -> u64 {
-    now_unix.saturating_add(DETECTION_KEY_TTL_SECS)
-}
-
 #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub fn expiry_from_ttl(now_unix: u64, ttl_secs: u64) -> u64 {
     now_unix.saturating_add(ttl_secs.max(1))

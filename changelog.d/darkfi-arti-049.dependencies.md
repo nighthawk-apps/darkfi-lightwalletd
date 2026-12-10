@@ -1,0 +1,1 @@
+- DarkFi pin `8d2a24c48` (Arti 0.49). Arti's transitive `rusqlite` moves to 0.42, which bundles SQLite 3.54.1 and clears RUSTSEC-2026-0459.
