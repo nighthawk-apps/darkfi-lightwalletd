@@ -1,5 +1,14 @@
 use super::*;
 
+/// Registry key: the payment key's directory bucket, then the key itself.
+fn clue_registry_key(payment_pubkey: &[u8; 32]) -> [u8; 34] {
+    let bucket = crate::clue_ownership::clue_key_bucket(payment_pubkey) as u16;
+    let mut key = [0u8; 34];
+    key[..2].copy_from_slice(&bucket.to_be_bytes());
+    key[2..].copy_from_slice(payment_pubkey);
+    key
+}
+
 impl Cache {
     /// Store UnifOMR clue public key + ownership proof for a payment pubkey.
     ///
@@ -38,9 +47,10 @@ impl Cache {
         value.extend_from_slice(ownership_proof);
         value.extend_from_slice(clue_pk);
 
+        let key = clue_registry_key(payment_pubkey);
         let mut reserved_slot = false;
         loop {
-            let existing = self.omr_clue_pubkeys.get(payment_pubkey.as_slice())?;
+            let existing = self.omr_clue_pubkeys.get(key)?;
             if let Some(ref existing_bytes) = existing {
                 if let Some((stored_version, _stored_proof, stored_clue)) =
                     Self::parse_clue_pubkey_value(existing_bytes)
@@ -63,6 +73,12 @@ impl Cache {
                     }
                 }
             } else if !reserved_slot {
+                let bucket_len = self.omr_clue_pubkeys.scan_prefix(&key[..2]).count();
+                if bucket_len >= crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES {
+                    return Err(LightWalletError::CacheError(
+                        "clue key directory bucket is full".into(),
+                    ));
+                }
                 let cap = self.max_clue_pubkey_entries.load(Ordering::Relaxed);
                 let mut cur = self.clue_pubkey_count.load(Ordering::Acquire);
                 loop {
@@ -85,7 +101,7 @@ impl Cache {
             }
 
             match self.omr_clue_pubkeys.compare_and_swap(
-                payment_pubkey.as_slice(),
+                key,
                 existing.as_deref(),
                 Some(value.as_slice()),
             ) {
@@ -139,14 +155,6 @@ impl Cache {
         Some((key_version, proof, clue))
     }
 
-    /// Lookup UnifOMR clue public key by payment pubkey.
-    pub fn get_clue_public_key(&self, payment_pubkey: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .omr_clue_pubkeys
-            .get(payment_pubkey.as_slice())?
-            .and_then(|v| Self::parse_clue_pubkey_value(&v).map(|(_, _, clue)| clue)))
-    }
-
     /// Lookup clue PK + ownership proof + key_version.
     pub fn get_clue_public_key_entry(
         &self,
@@ -154,74 +162,34 @@ impl Cache {
     ) -> Result<Option<CluePublicKeyEntry>> {
         Ok(self
             .omr_clue_pubkeys
-            .get(payment_pubkey.as_slice())?
+            .get(clue_registry_key(payment_pubkey))?
             .and_then(|v| Self::parse_clue_pubkey_value(&v)))
     }
 
-    /// Stable server pepper for clue-directory decoys (hides registration bit).
-    pub fn get_or_create_clue_dir_pepper(&self) -> Result<[u8; 32]> {
-        if let Some(existing) = self.meta.get(META_CLUE_DIR_PEPPER)?
-            && existing.len() == 32
-        {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&existing);
-            return Ok(out);
+    /// Every registration in one directory bucket (at most
+    /// [`crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES`]).
+    pub fn list_clue_bucket(&self, bucket: u32) -> Result<Vec<ClueBucketEntry>> {
+        if bucket >= crate::clue_ownership::CLUE_BUCKET_COUNT {
+            return Err(LightWalletError::CacheError(format!(
+                "clue key bucket {bucket} out of range"
+            )));
         }
-        let mut pepper = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut pepper);
-        let current = self.meta.get(META_CLUE_DIR_PEPPER)?;
-        match self
-            .meta
-            .compare_and_swap(META_CLUE_DIR_PEPPER, current, Some(pepper.as_slice()))?
+        let prefix = (bucket as u16).to_be_bytes();
+        let mut out = Vec::new();
+        for row in self
+            .omr_clue_pubkeys
+            .scan_prefix(prefix)
+            .take(crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES)
         {
-            Ok(()) => Ok(pepper),
-            // A concurrent first lookup won; use its pepper.
-            Err(_) => self.get_or_create_clue_dir_pepper(),
-        }
-    }
-
-    /// Stable lightwalletd SecretKey used to attest `GetCluePublicKey` entries.
-    ///
-    /// Persisted in sled meta so a restart does not rotate the advertised
-    /// `GetLightInfo.directory_attest_pubkey`. Real and decoy lookups are
-    /// signed with the same key so Schnorr-verify does not leak registration.
-    pub fn get_or_create_directory_attest_secret(&self) -> Result<darkfi_sdk::crypto::SecretKey> {
-        use darkfi_sdk::crypto::SecretKey;
-        use darkfi_sdk::pasta::group::ff::PrimeField;
-        const KEY: &[u8] = b"unifomr_dir_attest_sk";
-        let current = self.meta.get(KEY)?;
-        if let Some(existing) = current.as_ref()
-            && existing.len() == 32
-        {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(existing);
-            return SecretKey::from_bytes(out).map_err(|e| {
-                LightWalletError::CacheError(format!("invalid directory attest secret: {e}"))
-            });
-        }
-        let sk = loop {
-            let mut bytes = [0u8; 32];
-            rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
-            if let Ok(sk) = SecretKey::from_bytes(bytes) {
-                break sk;
+            let (k, v) = row?;
+            let Ok(payment_pubkey) = <[u8; 32]>::try_from(&k[2..]) else {
+                continue;
+            };
+            if let Some((version, proof, clue)) = Self::parse_clue_pubkey_value(&v) {
+                out.push((payment_pubkey, version, proof, clue));
             }
-        };
-        // Same compare-and-swap as the clue-directory pepper: two cold starts
-        // must not each publish a different attestation key.
-        let repr = sk.inner().to_repr();
-        match self
-            .meta
-            .compare_and_swap(KEY, current, Some(repr.as_slice()))?
-        {
-            Ok(()) => Ok(sk),
-            Err(_) => self.get_or_create_directory_attest_secret(),
         }
-    }
-
-    /// 32-byte directory attest public key advertised in `GetLightInfo`.
-    pub fn directory_attest_public_key(&self) -> Result<[u8; 32]> {
-        let sk = self.get_or_create_directory_attest_secret()?;
-        Ok(darkfi_sdk::crypto::PublicKey::from_secret(sk).to_bytes())
+        Ok(out)
     }
 
     /// Drop orphan OMR clue hints older than [`OMR_CLUE_HINT_TTL_SECS`] (S21).

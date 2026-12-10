@@ -11,13 +11,10 @@
 
 pub use blackhawk_unifomr::*;
 
-// Re-export ownership helpers so callers can use `unifomr::sign_clue_pk_ownership`.
-pub use crate::clue_ownership::{
-    CLUE_PK_OWNERSHIP_DOMAIN, DIRECTORY_ATTEST_DOMAIN, OWNERSHIP_PROOF_WIRE_LEN,
-    clue_pk_ownership_message, directory_attest_message, pad_ownership_proof,
-    sign_clue_pk_ownership, sign_directory_attestation, unpad_ownership_proof,
-    verify_clue_pk_ownership, verify_directory_attestation,
-};
+// Ownership helpers, so callers can use `unifomr::verify_clue_pk_ownership`.
+// `CLUE_PK_OWNERSHIP_DOMAIN` and `clue_pk_ownership_message` come from
+// blackhawk-unifomr's directory module through the glob above.
+pub use crate::clue_ownership::{sign_clue_pk_ownership, verify_clue_pk_ownership};
 
 /// Convert cache notes into UnifOMR clue notes.
 pub fn block_notes_from_detection(
@@ -104,8 +101,8 @@ mod tests {
     }
 
     #[test]
-    fn decoy_key_version_matches_wallet_constant() {
-        assert_eq!(decoy_key_version(), 1);
+    fn clue_key_version_matches_wallet_constant() {
+        assert_eq!(CLUE_KEY_VERSION, 1);
     }
 
     /// Measure release-mode UnifOMR / PIR / Merkle-append timings for hosting sizing.

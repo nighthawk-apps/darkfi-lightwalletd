@@ -1,9 +1,12 @@
 //! Live UnifOMR registration matrix against a running lightwalletd.
 //!
 //! Cases (verification checklist):
-//! - both / recv_only → directory returns registered clue PK (UnifOMR buildable)
-//! - send_only / neither → directory returns decoy (found always true; ≠ real key)
-//! - GetUnifOmrDigest decrypt + range-check for registered wallet crypto
+//! - registered → its directory bucket holds the recipient-signed clue PK,
+//!   which verifies against the payment key and builds a UnifOMR clue
+//! - unregistered → absent from its bucket (the sender sends without a clue)
+//! - pooled digest decrypts for the registered wallet's detection key
+//! - Round-2 PIR has the same request/response shape for a match and for an
+//!   empty selection
 //!
 //! Usage:
 //!   E2E_LWD_URL=http://127.0.0.1:9067 cargo run --release --features unifomr --bin e2e_unifomr_matrix
@@ -13,15 +16,16 @@
 use darkfi::util::pcg::Pcg32;
 use darkfi_lightwalletd::proto::dark_fi_light_wallet_client::DarkFiLightWalletClient;
 use darkfi_lightwalletd::proto::{
-    CluePublicKeyRegistration, DetectionKeyChunk, Empty, PaymentPubkey,
+    ClueKeyBucketRequest, ClueKeyEntry, CluePublicKeyRegistration, DetectionKeyChunk, Empty,
+    PirMessagesRequest, PoolDigestRequest,
 };
 use darkfi_lightwalletd::unifomr::{
-    SCHEME_UNIFOMR, UnifOmrClient, build_omr_clue_from_pk, clue_keypair_from_wallet,
-    clue_public_key_wire_len, decoy_key_version, deserialize_public_key, serialize_public_key,
-    sign_clue_pk_ownership, unpack_slot_heights, unpad_ownership_proof, verify_clue_pk_ownership,
-    verify_directory_attestation,
+    BatchPirClient, CLUE_KEY_VERSION, PIR_MESSAGE_LIMBS, SCHEME_UNIFOMR, UnifOmrClient,
+    build_omr_clue_from_pk, clue_key_bucket, clue_keypair_for_address, deserialize_public_key,
+    serialize_public_key, sign_clue_pk_ownership, unpack_slot_heights, verify_clue_pk_ownership,
 };
 use darkfi_sdk::crypto::Keypair;
+use futures::StreamExt;
 
 type Client = DarkFiLightWalletClient<tonic::transport::Channel>;
 
@@ -80,159 +84,158 @@ async fn register(
     pay: &[u8; 32],
     clue_pk: &[u8],
 ) -> Result<(), String> {
-    let key_version = decoy_key_version();
-    let ownership_proof = sign_clue_pk_ownership(pay_sk, network, key_version, pay, clue_pk);
+    let ownership_proof = sign_clue_pk_ownership(pay_sk, network, CLUE_KEY_VERSION, pay, clue_pk);
     client
         .register_clue_public_key(CluePublicKeyRegistration {
             payment_pubkey: pay.to_vec(),
             clue_public_key: clue_pk.to_vec(),
             ownership_proof,
-            key_version,
+            key_version: CLUE_KEY_VERSION,
         })
         .await
         .map_err(|e| format!("RegisterCluePublicKey: {e}"))?;
     Ok(())
 }
 
-async fn lookup(
-    client: &mut Client,
-    pay: &[u8; 32],
-) -> Result<(bool, Vec<u8>, Vec<u8>, u64), String> {
+/// The recipient's entry from its directory bucket, if registered.
+async fn lookup(client: &mut Client, pay: &[u8; 32]) -> Result<Option<ClueKeyEntry>, String> {
     let resp = client
-        .get_clue_public_key(PaymentPubkey {
-            payment_pubkey: pay.to_vec(),
+        .get_clue_key_bucket(ClueKeyBucketRequest {
+            bucket: clue_key_bucket(pay),
         })
         .await
-        .map_err(|e| format!("GetCluePublicKey: {e}"))?
+        .map_err(|e| format!("GetClueKeyBucket: {e}"))?
         .into_inner();
-    Ok((
-        resp.found,
-        resp.clue_public_key,
-        resp.ownership_proof,
-        resp.key_version,
-    ))
+    Ok(resp
+        .entries
+        .into_iter()
+        .find(|e| e.payment_pubkey.as_slice() == pay.as_slice()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expect_registered_clue(
-    found: bool,
-    clue_pk: &[u8],
-    ownership_proof: &[u8],
-    key_version: u64,
-    expected: &[u8],
-    payment_pk: &[u8; 32],
-    network: u8,
-    attest_pk: &[u8],
-    label: &str,
-) {
-    if !found {
-        fail(label, "expected found=true (privacy: always true)");
+fn expect_registered(entry: Option<ClueKeyEntry>, pay: &[u8; 32], expected: &[u8], network: u8) {
+    let label = "registered: bucket entry signed by the recipient";
+    let Some(entry) = entry else {
+        fail(label, "registered key missing from its bucket");
+        return;
+    };
+    if entry.clue_public_key != expected {
+        fail(label, "bucket returned a different clue key");
         return;
     }
-    if clue_pk != expected {
-        fail(
-            label,
-            "registered lookup must return exact registered clue pk",
-        );
-        return;
-    }
-    if let Err(e) = verify_directory_attestation(
-        attest_pk,
+    if let Err(e) = verify_clue_pk_ownership(
         network,
-        key_version,
-        payment_pk,
-        clue_pk,
-        ownership_proof,
+        entry.key_version,
+        pay,
+        &entry.clue_public_key,
+        &entry.ownership_proof,
     ) {
-        fail(label, &format!("directory attestation verify failed: {e}"));
+        fail(label, &format!("ownership proof: {e}"));
         return;
     }
-    if let Ok(raw_proof) = unpad_ownership_proof(ownership_proof)
-        && verify_clue_pk_ownership(network, key_version, payment_pk, clue_pk, raw_proof).is_ok()
-    {
-        fail(
-            label,
-            "lookup proof must not verify as a payment-key Schnorr",
-        );
-        return;
-    }
-    match deserialize_public_key(clue_pk) {
-        Ok(pk) => {
-            let clue = build_omr_clue_from_pk(&pk);
-            if clue.len() > 16 && clue[1] == SCHEME_UNIFOMR {
-                pass(label);
-            } else {
-                fail(
-                    label,
-                    &format!(
-                        "bad UnifOMR clue len={} scheme={:?}",
-                        clue.len(),
-                        clue.get(1)
-                    ),
-                );
-            }
-        }
+    match deserialize_public_key(&entry.clue_public_key) {
+        Ok(pk) if build_omr_clue_from_pk(&pk).get(1) == Some(&SCHEME_UNIFOMR) => pass(label),
+        Ok(_) => fail(label, "built clue has the wrong scheme"),
         Err(e) => fail(label, &format!("deserialize clue pk: {e}")),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expect_decoy_no_leak(
-    found: bool,
-    clue_pk: &[u8],
-    ownership_proof: &[u8],
-    key_version: u64,
-    payment_pk: &[u8; 32],
-    network: u8,
-    attest_pk: &[u8],
-    not_equal_to: &[u8],
-    label: &str,
-) {
-    if !found {
-        fail(
-            label,
-            "expected found=true (registration bit must not leak)",
-        );
-        return;
-    }
-    if clue_pk.len() != clue_public_key_wire_len() {
-        fail(
-            label,
-            &format!(
-                "decoy wire len {} != {}",
-                clue_pk.len(),
-                clue_public_key_wire_len()
-            ),
-        );
-        return;
-    }
-    if clue_pk == not_equal_to {
-        fail(label, "decoy unexpectedly equals a real clue pk");
-        return;
-    }
-    if let Err(e) = verify_directory_attestation(
-        attest_pk,
-        network,
-        key_version,
-        payment_pk,
-        clue_pk,
-        ownership_proof,
-    ) {
-        fail(
-            label,
-            &format!("decoy directory attestation must verify: {e}"),
-        );
-        return;
-    }
-    if let Ok(raw_proof) = unpad_ownership_proof(ownership_proof)
-        && verify_clue_pk_ownership(network, key_version, payment_pk, clue_pk, raw_proof).is_ok()
+async fn digest_and_pir(client: &mut Client, wallet: &[u8; 32], network: u8) {
+    let crypto = match UnifOmrClient::from_wallet(wallet, network) {
+        Ok(c) => c,
+        Err(e) => return fail("UnifOmrClient", &e),
+    };
+    let det_key = match crypto.build_detection_key(network) {
+        Ok(k) => k,
+        Err(e) => return fail("build_detection_key", &e),
+    };
+    let chunks: Vec<DetectionKeyChunk> = det_key
+        .chunks(1024 * 1024)
+        .enumerate()
+        .map(|(i, data)| DetectionKeyChunk {
+            num_keys: if i == 0 { 1 } else { 0 },
+            data: data.to_vec(),
+            key_done: (i + 1) * 1024 * 1024 >= det_key.len(),
+        })
+        .collect();
+    let handle = match client
+        .register_detection_key(futures::stream::iter(chunks))
+        .await
     {
-        fail(label, "decoy must not verify as a payment-key Schnorr");
+        Ok(r) => r.into_inner().handle,
+        Err(e) => return fail("RegisterDetectionKey", &e.to_string()),
+    };
+    let tip = client
+        .get_light_info(Empty {})
+        .await
+        .map(|r| r.into_inner().block_height)
+        .unwrap_or(0);
+    let start = (tip / 1024) * 1024;
+    let digest = match client
+        .get_unif_omr_digest_from_pool(PoolDigestRequest {
+            handle,
+            start_height: start,
+            end_height: tip,
+        })
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(e) => return fail("GetUnifOmrDigestFromPool", &e.to_string()),
+    };
+    let slot_heights = match unpack_slot_heights(&digest.slot_heights) {
+        Ok(h) => h,
+        Err(e) => return fail("digest slot_heights", &e),
+    };
+    let selected = match crypto.decrypt_matching_slots(&digest.encrypted_digest, slot_heights.len())
+    {
+        Ok(s) => s,
+        Err(e) => return fail("digest decrypt", &e.to_string()),
+    };
+    pass(&format!(
+        "pooled digest decrypts ({start}..={tip}, msgs={}, matches={})",
+        slot_heights.len(),
+        selected.len()
+    ));
+    if slot_heights.is_empty() {
+        pass("PIR skipped: window has no clue-carrying outputs");
         return;
     }
-    match deserialize_public_key(clue_pk) {
-        Ok(_) => pass(label),
-        Err(e) => fail(label, &format!("decoy must deserialize as RLWE pk: {e}")),
+    let pir = match BatchPirClient::from_wallet(wallet, network) {
+        Ok(p) => p,
+        Err(e) => return fail("BatchPirClient", &e),
+    };
+    let mut shapes = Vec::new();
+    for selection in [selected, Vec::new()] {
+        let queries = match pir.message_queries(&selection, slot_heights.len()) {
+            Ok(q) => q,
+            Err(e) => return fail("PIR queries", &e.to_string()),
+        };
+        let query_shape: Vec<usize> = queries.iter().map(Vec::len).collect();
+        let mut stream = match client
+            .fetch_pir_messages(PirMessagesRequest {
+                start_height: start,
+                end_height: tip,
+                query_ciphertexts: queries,
+            })
+            .await
+        {
+            Ok(s) => s.into_inner(),
+            Err(e) => return fail("FetchPirMessages", &e.to_string()),
+        };
+        let mut limbs = 0usize;
+        while let Some(chunk) = stream.next().await {
+            if let Err(e) = chunk {
+                return fail("FetchPirMessages stream", &e.to_string());
+            }
+            limbs += 1;
+        }
+        shapes.push((query_shape, limbs));
+    }
+    if shapes[0] == shapes[1] && shapes[0].1 == PIR_MESSAGE_LIMBS {
+        pass(&format!(
+            "PIR fixed shape ({PIR_MESSAGE_LIMBS} limbs, match == no match)"
+        ));
+    } else {
+        fail("PIR fixed shape", &format!("{shapes:?}"));
     }
 }
 
@@ -261,57 +264,25 @@ async fn main() {
         Ok(resp) => {
             let caps = resp.into_inner();
             if caps.enabled && caps.scheme == darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME {
-                pass(&format!(
-                    "capabilities enabled scheme={} max_range={}",
-                    caps.scheme, caps.max_range_per_request
-                ));
+                pass(&format!("capabilities enabled scheme={}", caps.scheme));
             } else {
                 fail(
                     "capabilities",
-                    &format!("OMR disabled or empty scheme={}", caps.scheme),
+                    &format!("OMR disabled or scheme={}", caps.scheme),
                 );
             }
         }
         Err(e) => fail("capabilities", &e.to_string()),
     }
 
-    let attest_pk = match client.get_light_info(Empty {}).await {
-        Ok(resp) => {
-            let pk = resp.into_inner().directory_attest_pubkey;
-            if pk.len() == 32 {
-                pass("lightinfo directory_attest_pubkey");
-                pk
-            } else {
-                fail(
-                    "lightinfo",
-                    &format!("directory_attest_pubkey len {}", pk.len()),
-                );
-                Vec::new()
-            }
-        }
-        Err(e) => {
-            fail("lightinfo", &e.to_string());
-            Vec::new()
-        }
-    };
-
-    let alice_wallet = [0xA1u8; 32];
+    // Seeded keys keep matrix runs stable across machines.
     let bob_wallet = [0xB2u8; 32];
-    // Real DarkFi payment keypairs (required for ownership proofs).
-    // Seeded Pcg32 keeps matrix runs stable across machines.
-    let alice_pay_kp = Keypair::random(&mut Pcg32::new(0xA11CE));
     let bob_pay_kp = Keypair::random(&mut Pcg32::new(0xB0B));
-    let neither_pay_kp = Keypair::random(&mut Pcg32::new(0x4E17));
-    let alice_pay = alice_pay_kp.public.to_bytes();
     let bob_pay = bob_pay_kp.public.to_bytes();
-    let neither_pay = neither_pay_kp.public.to_bytes();
-
-    let (_alice_sk, alice_clue_pk) = clue_keypair_from_wallet(&alice_wallet, network).unwrap();
-    let alice_clue_bytes = serialize_public_key(&alice_clue_pk);
-    let (_bob_sk, bob_clue_pk) = clue_keypair_from_wallet(&bob_wallet, network).unwrap();
+    let (_bob_sk, bob_clue_pk) = clue_keypair_for_address(&bob_wallet, network, &bob_pay).unwrap();
     let bob_clue_bytes = serialize_public_key(&bob_clue_pk);
 
-    if let Err(e) = register(
+    match register(
         &mut client,
         &bob_pay_kp.secret,
         network,
@@ -320,165 +291,21 @@ async fn main() {
     )
     .await
     {
-        fail("both:register_receiver", &e);
-    } else {
-        match lookup(&mut client, &bob_pay).await {
-            Ok((found, pk, proof, ver)) => expect_registered_clue(
-                found,
-                &pk,
-                &proof,
-                ver,
-                &bob_clue_bytes,
-                &bob_pay,
-                network,
-                &attest_pk,
-                "both: GetClue→registered",
-            ),
-            Err(e) => fail("both:lookup", &e),
-        }
-    }
-
-    match lookup(&mut client, &bob_pay).await {
-        Ok((found, pk, proof, ver)) => expect_registered_clue(
-            found,
-            &pk,
-            &proof,
-            ver,
-            &bob_clue_bytes,
-            &bob_pay,
-            network,
-            &attest_pk,
-            "recv_only: GetClue→registered",
-        ),
-        Err(e) => fail("recv_only:lookup", &e),
-    }
-
-    if let Err(e) = register(
-        &mut client,
-        &alice_pay_kp.secret,
-        network,
-        &alice_pay,
-        &alice_clue_bytes,
-    )
-    .await
-    {
-        fail("send_only:register_sender", &e);
-    } else {
-        match lookup(&mut client, &neither_pay).await {
-            Ok((found, pk, proof, ver)) => expect_decoy_no_leak(
-                found,
-                &pk,
-                &proof,
-                ver,
-                &neither_pay,
-                network,
-                &attest_pk,
-                &alice_clue_bytes,
-                "send_only: decoy (no registration leak)",
-            ),
-            Err(e) => fail("send_only:lookup", &e),
-        }
-    }
-
-    let other = Keypair::random(&mut Pcg32::new(0x61505)).public.to_bytes();
-    match lookup(&mut client, &other).await {
-        Ok((found, pk, proof, ver)) => expect_decoy_no_leak(
-            found,
-            &pk,
-            &proof,
-            ver,
-            &other,
-            network,
-            &attest_pk,
-            &bob_clue_bytes,
-            "neither: decoy (no registration leak)",
-        ),
-        Err(e) => fail("neither:lookup", &e),
-    }
-
-    match UnifOmrClient::from_wallet(&bob_wallet, network) {
-        Ok(crypto) => match crypto.build_detection_key(network) {
-            Ok(det_key) => {
-                // Prefer a tiny fixed window so the matrix does not depend on
-                // a synced tip (digest decrypt still exercises the UnifOMR path).
-                let tip = client
-                    .get_light_info(Empty {})
-                    .await
-                    .ok()
-                    .map(|r| r.into_inner().block_height)
-                    .unwrap_or(0);
-                let end = tip.max(1);
-                let start = end.saturating_sub(3).min(end);
-                let stream = async_stream::stream! {
-                    yield DetectionKeyChunk {
-                        start_height: start,
-                        end_height: end,
-                        num_keys: 1,
-                        data: vec![],
-                        key_done: false,
-                    };
-
-                    let chunk_size = 1024 * 1024;
-                    let mut offset = 0;
-                    while offset < det_key.len() {
-                        let end_offset = std::cmp::min(offset + chunk_size, det_key.len());
-                        let chunk_data = det_key[offset..end_offset].to_vec();
-                        offset = end_offset;
-                        let is_last = offset == det_key.len();
-
-                        yield DetectionKeyChunk {
-                            start_height: 0,
-                            end_height: 0,
-                            num_keys: 0,
-                            data: chunk_data,
-                            key_done: is_last,
-                        };
-                    }
-                    if det_key.is_empty() {
-                         yield DetectionKeyChunk {
-                            start_height: 0,
-                            end_height: 0,
-                            num_keys: 0,
-                            data: vec![],
-                            key_done: true,
-                        };
-                    }
-                };
-                match client
-                    .get_unif_omr_digest(tonic::Request::new(stream))
-                    .await
-                {
-                    Ok(resp) => {
-                        let resp = resp.into_inner();
-                        let digest = resp.encrypted_digest;
-                        match unpack_slot_heights(&resp.slot_heights) {
-                            Ok(slot_heights) => match crypto.decrypt_digest_slots(&digest) {
-                                Ok(slots) => {
-                                    match UnifOmrClient::range_check_matches(&slots, &slot_heights)
-                                    {
-                                        Ok(_) => pass(&format!(
-                                            "GetUnifOmrDigest decrypt ok (range {start}..={end}, \
-                                         msgs={}, slots={})",
-                                            slot_heights.len(),
-                                            slots.len()
-                                        )),
-                                        Err(e) => {
-                                            fail("GetUnifOmrDigest range_check", &e.to_string())
-                                        }
-                                    }
-                                }
-                                Err(e) => fail("GetUnifOmrDigest decrypt", &e),
-                            },
-                            Err(e) => fail("GetUnifOmrDigest slot_heights", &e),
-                        }
-                    }
-                    Err(e) => fail("GetUnifOmrDigest RPC", &e.to_string()),
-                }
-            }
-            Err(e) => fail("build_detection_key", &e),
+        Err(e) => fail("register", &e),
+        Ok(()) => match lookup(&mut client, &bob_pay).await {
+            Ok(entry) => expect_registered(entry, &bob_pay, &bob_clue_bytes, network),
+            Err(e) => fail("registered:lookup", &e),
         },
-        Err(e) => fail("UnifOmrClient", &e),
     }
+
+    let neither_pay = Keypair::random(&mut Pcg32::new(0x4E17)).public.to_bytes();
+    match lookup(&mut client, &neither_pay).await {
+        Ok(None) => pass("unregistered: absent from its bucket"),
+        Ok(Some(_)) => fail("unregistered", "an unregistered key appeared in its bucket"),
+        Err(e) => fail("unregistered:lookup", &e),
+    }
+
+    digest_and_pir(&mut client, &bob_wallet, network).await;
 
     println!("=== matrix complete ===");
 }

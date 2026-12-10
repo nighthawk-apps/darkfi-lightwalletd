@@ -18,7 +18,7 @@ UnifOMR-only (`scheme=0x05`).
 
 ## Fallback policy
 
-1. Attempt UnifOMR via `GetUnifOmrDigest` + `FetchPirBatch`.
+1. Attempt UnifOMR via `GetUnifOmrDigestFromPool` + `FetchPirMessages`.
 2. On OMR miss / failure threshold → trial decrypt compact blocks from
    lightwalletd (not darkfid). This covers decoy-directory recipients.
 3. Direct `darkfid.scan_blocks` is disabled on the mobile production path.

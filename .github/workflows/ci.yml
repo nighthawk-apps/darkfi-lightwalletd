@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: 3296421d3e3fc6f4dd357131e4930286c408d899
+          ref: 7a85ed1c4b0bd556c9e85b7d6970fce0ed121e05
           path: blackhawk
 
       - name: Install protoc

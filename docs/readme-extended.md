@@ -92,7 +92,7 @@ Clients must target the same `network` / `chain_name` family as the server.
 
 ## gRPC API
 
-Defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `2.2.0`).
+Defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `3.0.0`).
 
 | RPC | Purpose |
 |---|---|
@@ -103,8 +103,8 @@ Defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `2.2.0
 | `SendTransaction` | Broadcast + optional `omr_clue` / `extra_omr_clues` → `clue_accepted` |
 | `RegisterOmrClue` | Transitional peer-bound clue registration |
 | `GetUnifOmrDigest` / `RegisterDetectionKey` / `GetUnifOmrDigestFromPool` | UnifOMR v2 Round 1 (`unifomr-v2`, scheme `0x05`) |
-| `FetchPirBatch` / `FetchPirBatchStream` | UnifOMR Round 2 unary & streaming Batch PIR (2-RPC retrieval) |
-| `RegisterCluePublicKey` / `GetCluePublicKey` | UnifOMR send-path registry (`2,596 B` seed-compressed keys, decoy directory) |
+| `FetchPirMessages` | UnifOMR Round 2: fixed-shape PIR over the digest window's messages (always 568 limbs) |
+| `RegisterCluePublicKey` / `GetClueKeyBucket` | UnifOMR clue-key directory (`2,596 B` seed-compressed keys, recipient-signed entries, 8-bit buckets) |
 | `GetOmrCapabilities` | Disabled in default binary; advertises `"unifomr-v2"` with `--features unifomr` |
 | `GetNullifiers` / `GetNoteCommitments` / `GetCheckpointSnapshot` | Spend, commitment, and instant checkpoint sync |
 
@@ -144,7 +144,7 @@ Streaming `DetectionKeyChunk` framing:
 | Empty-height FHE slots (S19) | ✅ | Every height in range occupies a SIMD slot |
 | Clue hint TTL (S21) | ✅ | Orphan hints expire after **24h** |
 | First-empty / indexed clue apply (S20) | ✅ | One clue → first empty output or explicit index |
-| Decoy clue PK directory | ✅ | Always `found=true` + **250 ms** minimum timing pad |
+| Clue-key directory | ✅ | Recipient-signed entries returned by bucket; unregistered keys absent |
 | Per-message SIMD packing | ✅ | One clue per SIMD slot (`slot_heights`), `ℓ=2` bit AND |
 | Multi-key digest (S17) | ✅ | Cap **16** keys; offloaded to `spawn_blocking` |
 | UnifOMR clue validation | ✅ | Size, parse, and noise bound verified |

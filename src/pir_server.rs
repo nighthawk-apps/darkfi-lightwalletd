@@ -2,7 +2,8 @@
  *
  * Copyright (C) 2026 Nighthawk Apps
  *
- * Batch PIR over BFV for UnifOMR Round 2 (ePrint 2026/910).
+ * Batch PIR over BFV for UnifOMR Round 2 (ePrint 2026/910): fixed-shape
+ * retrieval of the digest window's messages (see blackhawk-unifomr pir_message).
  * Re-exports shared primitives from `blackhawk-unifomr::batch_pir` and adds
  * O(1)-per-height `payload_limb` extraction for server PIR windows.
  */
@@ -10,10 +11,9 @@
 #![cfg(feature = "unifomr")]
 
 pub use blackhawk_unifomr::batch_pir::{
-    BatchPirClient, BatchPirServer, MAX_PIR_LIMBS, MAX_PIR_PAYLOAD_BYTES, MAX_PIR_STRIPES,
-    PIR_LIMB_BYTES, UNIFOMR_PIR_DOMAIN, assemble_payloads, bytes_to_limbs,
-    decode_length_prefixed_limbs, derive_pir_seed, limbs_to_bytes, padded_limb_count,
-    pir_payload_limb_count, sealpir_stripe_count,
+    BatchPirClient, BatchPirServer, MAX_PIR_LIMBS, MAX_PIR_PAYLOAD_BYTES, PIR_LIMB_BYTES,
+    UNIFOMR_PIR_DOMAIN, assemble_payloads, bytes_to_limbs, decode_length_prefixed_limbs,
+    derive_pir_seed, limbs_to_bytes, pir_payload_limb_count, sealpir_stripe_count,
 };
 
 fn chunk_to_limb(chunk: &[u8]) -> u64 {
@@ -48,17 +48,28 @@ pub fn limb_column(payloads: &[Vec<u8>], limb_index: usize) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_caps_match_blackhawk() {
+        assert_eq!(
+            crate::server::MAX_PIR_STRIPES,
+            blackhawk_unifomr::MAX_PIR_STRIPES
+        );
+        // Every stored metadata row must fit a Round-2 PIR entry.
+        assert_eq!(
+            crate::server::MAX_OMR_METADATA_ENC_BYTES,
+            blackhawk_unifomr::MAX_PIR_METADATA_BYTES
+        );
+        assert_eq!(
+            crate::cache::MAX_OMR_METADATA_ENC_BYTES,
+            blackhawk_unifomr::MAX_PIR_METADATA_BYTES
+        );
+        assert_eq!(blackhawk_unifomr::PIR_MESSAGE_LIMBS, 568);
+    }
     use fhe::bfv::Ciphertext;
     use fhe_traits::{DeserializeParametrized, Serialize};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
-
-    #[test]
-    fn padded_limb_count_hides_exact_size() {
-        assert_eq!(padded_limb_count(1), 8);
-        assert_eq!(padded_limb_count(9), 16);
-        assert_eq!(padded_limb_count(MAX_PIR_LIMBS), MAX_PIR_LIMBS);
-    }
 
     #[test]
     fn test_batch_pir_single_select() {
@@ -116,7 +127,7 @@ mod tests {
 
     #[test]
     fn test_limb_format_constants() {
-        assert_eq!(MAX_PIR_PAYLOAD_BYTES, 65_534);
+        assert_eq!(MAX_PIR_LIMBS, blackhawk_unifomr::PIR_MESSAGE_LIMBS);
         assert_eq!(pir_payload_limb_count(0), None);
         assert_eq!(pir_payload_limb_count(1), Some(2));
         assert_eq!(pir_payload_limb_count(3), Some(3));
@@ -167,80 +178,55 @@ mod tests {
         assert_eq!(payload_limb(&big, 0), MAX_PIR_PAYLOAD_BYTES as u64 + 1);
     }
 
+    /// Server-side columns (`limb_column`) carry PIR entries that the
+    /// shared client decodes, for any selection, in the fixed limb count.
     #[test]
-    fn test_pir_bfv_roundtrip_compact_block() {
-        use prost::Message;
-        let output = crate::proto::CompactOutput {
-            coin: vec![0x11; 32],
-            encrypted_note: vec![0xFF; 2800],
-            value_commit: vec![0xFE; 33],
-            token_commit: vec![0x7F; 32],
-            omr_clue: Vec::new(),
+    fn test_pir_message_window_roundtrip() {
+        use blackhawk_unifomr::PirMessage;
+        let entry = |i: u32| PirMessage {
+            height: 100 + i / 2,
+            block_hash: [i as u8; 32],
+            prev_hash: [0xFF; 32],
+            tx_hash: [0xEE; 32],
+            output_index: i % 2,
+            func_code: 3,
+            coin: [0x11; 32],
+            encrypted_note: vec![0xFF; 505],
             omr_metadata_enc: vec![0xFF; 64],
-            func_code: 0,
         };
-        let block = |height: u32| crate::proto::CompactBlock {
-            height,
-            hash: vec![height as u8; 32],
-            prev_hash: vec![0xFF; 32],
-            timestamp: 1_780_000_000 + height as u64,
-            txs: vec![crate::proto::CompactTx {
-                tx_hash: vec![0xEE; 32],
-                outputs: vec![output.clone()],
-                nullifiers: vec![vec![0xFF; 32]],
-                fee: u64::MAX,
-            }],
-        };
-        let payloads: Vec<Vec<u8>> = (0..3).map(|h| block(100 + h).encode_to_vec()).collect();
-        let target = 1usize;
-        let window = payloads.len();
-        let limbs = bytes_to_limbs(&payloads[target]);
-        assert!((3000..3300).contains(&payloads[target].len()));
-        assert!(
-            limbs.contains(&0xFFFF),
-            "payload must exercise 0xFFFF limbs"
-        );
-
+        let window: Vec<PirMessage> = (0..6).map(entry).collect();
+        let payloads: Vec<Vec<u8>> = window.iter().map(|m| m.encode().unwrap()).collect();
         let client = BatchPirClient::from_seed([0x5Cu8; 32]).unwrap();
         let server = BatchPirServer::with_unifomr_params().unwrap();
-        let queries = client.generate_sealpir_queries(&[target], window).unwrap();
+        let selected = [1usize, 4];
+        let queries = client.message_queries(&selected, window.len()).unwrap();
         let parsed = server.parse_queries(&queries).unwrap();
-        let needed = pir_payload_limb_count(limbs[0]).unwrap();
-        let limb_dbs: Vec<Vec<u64>> = (0..padded_limb_count(needed))
-            .map(|limb_index| limb_column(&payloads, limb_index))
+        let columns: Vec<Vec<u64>> = (0..MAX_PIR_LIMBS)
+            .map(|limb| limb_column(&payloads, limb))
             .collect();
-        let resps = server
-            .evaluate_parsed_limb_range(&parsed, &limb_dbs, window)
+        let responses = server
+            .evaluate_messages(&parsed, &columns, window.len())
             .unwrap();
-        let cols: Vec<Vec<u64>> = resps
-            .iter()
-            .map(|resp| client.decrypt_sealpir_stripes(resp, window).unwrap())
-            .collect();
-        let got = assemble_payloads(&[target], &cols);
-        assert_eq!(got[0], payloads[target]);
-        let decoded = crate::proto::CompactBlock::decode(got[0].as_slice()).unwrap();
-        assert_eq!(decoded.height, 101);
+        let got = client
+            .decode_messages(&responses, &selected, window.len())
+            .unwrap();
+        assert_eq!(got, vec![window[1].clone(), window[4].clone()]);
     }
 
     #[test]
     fn test_pir_rejects_non_fresh_query() {
         let client = BatchPirClient::from_seed([0x71u8; 32]).unwrap();
         let server = BatchPirServer::with_unifomr_params().unwrap();
-        let db = vec![1u64; 4];
-        let q = client.generate_query(0, 4).unwrap();
-        assert!(server.evaluate_limb_bytes(&q, &db).is_ok());
+        let q = client.generate_sealpir_queries(&[0], 4).unwrap();
+        assert!(server.parse_queries(&q).is_ok());
 
-        let mut ct = Ciphertext::from_bytes(&q, &client.params).unwrap();
+        let mut ct = Ciphertext::from_bytes(&q[0], &client.params).unwrap();
         let squared = &ct * &ct;
         assert_eq!(squared.len(), 3);
-        assert!(
-            server
-                .evaluate_limb_bytes(&squared.to_bytes(), &db)
-                .is_err()
-        );
+        assert!(server.parse_queries(&[squared.to_bytes()]).is_err());
 
         ct.switch_to_level(1).unwrap();
-        let err = server.evaluate_limb_bytes(&ct.to_bytes(), &db).unwrap_err();
+        let err = server.parse_queries(&[ct.to_bytes()]).unwrap_err();
         assert!(err.contains("level"), "{err}");
     }
 }

@@ -622,9 +622,6 @@ fn test_clue_public_key_roundtrip_strips_u64_version() {
     cache
         .store_clue_public_key(&payment_pk, &clue_pk, key_version, &proof)
         .unwrap();
-    let got = cache.get_clue_public_key(&payment_pk).unwrap().unwrap();
-    assert_eq!(got, clue_pk, "must return clue_pk without framing");
-
     let (ver, got_proof, got_clue) = cache
         .get_clue_public_key_entry(&payment_pk)
         .unwrap()
@@ -638,8 +635,25 @@ fn test_clue_public_key_roundtrip_strips_u64_version() {
         .store_clue_public_key(&payment_pk, &clue_pk, key_version, &proof)
         .unwrap();
     assert_eq!(
-        cache.get_clue_public_key(&payment_pk).unwrap().unwrap(),
+        cache
+            .get_clue_public_key_entry(&payment_pk)
+            .unwrap()
+            .unwrap()
+            .2,
         clue_pk
+    );
+    // The row is listed in exactly its own directory bucket.
+    let bucket = crate::clue_ownership::clue_key_bucket(&payment_pk);
+    let listed = cache.list_clue_bucket(bucket).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, payment_pk);
+    assert_eq!(listed[0].3, clue_pk);
+    let other = (bucket + 1) % crate::clue_ownership::CLUE_BUCKET_COUNT;
+    assert!(cache.list_clue_bucket(other).unwrap().is_empty());
+    assert!(
+        cache
+            .list_clue_bucket(crate::clue_ownership::CLUE_BUCKET_COUNT)
+            .is_err()
     );
 }
 

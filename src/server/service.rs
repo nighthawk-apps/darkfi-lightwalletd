@@ -62,9 +62,6 @@ pub struct LightWalletService {
     /// Flattened clue/note lists keyed by evaluated `(start, end)`. Not digests.
     #[cfg(feature = "unifomr")]
     pub(super) clue_windows: Arc<Mutex<ClueWindowCache>>,
-    /// Clue-stripped PIR payloads keyed by `(start, end)` plus end-block hash.
-    #[cfg(feature = "unifomr")]
-    pub(super) pir_windows: Arc<Mutex<PirWindowCache>>,
     /// Byte budget for in-flight detection-key uploads (one permit per byte).
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) upload_bytes: Arc<tokio::sync::Semaphore>,
@@ -81,8 +78,6 @@ pub struct LightWalletService {
     pub(super) tip_facts: Arc<Mutex<Option<CachedTipFacts>>>,
     /// Serializes the fallback darkfid read when the poller has not stored facts yet.
     pub(super) tip_fact_fetch: Arc<tokio::sync::Mutex<()>>,
-    /// Cached 32-byte directory attestation public key (derived once from sled secret).
-    pub(super) directory_attest_pubkey: std::sync::OnceLock<[u8; 32]>,
     /// Lock-free atomic metrics counters for periodic INFO summaries.
     pub(super) metrics: Arc<ServiceMetrics>,
     /// Configurable TTL for registered detection-key handles.
@@ -144,10 +139,6 @@ impl LightWalletService {
         tip_notify: tokio::sync::watch::Receiver<u32>,
         trusted_proxies: Vec<String>,
     ) -> Self {
-        let directory_attest_pubkey = std::sync::OnceLock::new();
-        if let Ok(pk) = cache.directory_attest_public_key() {
-            let _ = directory_attest_pubkey.set(pk);
-        }
         Self {
             cache,
             rpc_client,
@@ -162,9 +153,8 @@ impl LightWalletService {
                 omr_rate_limit_per_min,
                 Duration::from_secs(60),
             )),
-            // PIR is one RPC per limb (2 payload bytes each, padded to a power
-            // of two). The digest limiter (default 30/min) would fail every window.
-            // 4096 covers a full MAX_PIR_LIMBS fan-out for one block per minute.
+            // One FetchPirMessages request is charged PIR_MESSAGE_LIMBS x stripes / 8
+            // units, so this budget allows a few full retrievals per minute.
             pir_rate_limiter: Arc::new(PeerRateLimiter::new(
                 PIR_RATE_LIMIT_PER_MIN,
                 Duration::from_secs(60),
@@ -202,8 +192,6 @@ impl LightWalletService {
             tip_notice: Arc::new(tokio::sync::Notify::new()),
             #[cfg(feature = "unifomr")]
             clue_windows: Arc::new(Mutex::new(ClueWindowCache::new())),
-            #[cfg(feature = "unifomr")]
-            pir_windows: Arc::new(Mutex::new(PirWindowCache::new())),
             upload_bytes: Arc::new(tokio::sync::Semaphore::new(upload_budget_permits(
                 DEFAULT_UPLOAD_BUDGET_MIB,
             ))),
@@ -214,7 +202,6 @@ impl LightWalletService {
             subscribe_slots: Arc::new(Mutex::new(HashMap::new())),
             tip_facts: Arc::new(Mutex::new(None)),
             tip_fact_fetch: Arc::new(tokio::sync::Mutex::new(())),
-            directory_attest_pubkey,
             metrics: Arc::new(ServiceMetrics::new()),
             detection_key_ttl_secs: detection_pool::DETECTION_KEY_TTL_SECS,
             #[cfg(feature = "unifomr")]
@@ -416,19 +403,6 @@ impl LightWalletService {
             }
             None => false,
         }
-    }
-
-    #[allow(clippy::result_large_err)]
-    pub(super) fn directory_attest_pubkey(&self) -> Result<[u8; 32], Status> {
-        if let Some(&pk) = self.directory_attest_pubkey.get() {
-            return Ok(pk);
-        }
-        let pk = self
-            .cache
-            .directory_attest_public_key()
-            .map_err(cache_status)?;
-        let _ = self.directory_attest_pubkey.set(pk);
-        Ok(*self.directory_attest_pubkey.get().unwrap_or(&pk))
     }
 
     pub(super) fn remember_mempool_tx(&self, tx_hash: [u8; 32], raw_tx: Vec<u8>) {
@@ -815,20 +789,34 @@ impl LightWalletService {
             if let Some(ref p) = prev {
                 check_successor(p, &block)?;
             }
-            let block_notes = block
+            let block_notes: Vec<(crate::unifomr::ClueNote, Vec<u8>)> = block
                 .txs
                 .iter()
                 .flat_map(|tx| {
-                    tx.outputs
-                        .iter()
-                        .map(|o| crate::omr_detector::NoteForDetection {
-                            encrypted_note: if o.omr_clue.is_empty() {
-                                o.encrypted_note.clone()
-                            } else {
-                                Vec::new()
+                    let block = &block;
+                    tx.outputs.iter().enumerate().map(move |(idx, o)| {
+                        // Round-2 PIR entry for this output; an oversized one is
+                        // stored empty and reported to a client that selects it.
+                        let entry = crate::unifomr::PirMessage {
+                            height: block.height,
+                            block_hash: block.hash,
+                            prev_hash: block.prev_hash,
+                            tx_hash: tx.tx_hash,
+                            output_index: idx as u32,
+                            func_code: o.func_code,
+                            coin: o.coin,
+                            encrypted_note: o.encrypted_note.clone(),
+                            omr_metadata_enc: o.omr_metadata_enc.clone(),
+                        }
+                        .encode()
+                        .unwrap_or_default();
+                        (
+                            crate::unifomr::ClueNote {
+                                omr_clue: o.omr_clue.clone(),
                             },
-                            omr_clue: o.omr_clue.clone(),
-                        })
+                            entry,
+                        )
+                    })
                 })
                 .collect();
             notes.push((height, block_notes));
@@ -842,10 +830,9 @@ impl LightWalletService {
         if end_hash != [0u8; 32] && end_hash != end_hash_after {
             return Err(Status::aborted("chain tip shifted during OMR clue read"));
         }
-        let clue_notes = crate::unifomr::block_notes_from_detection(&notes);
+        let (mut messages, mut slot_heights, mut pir_payloads) =
+            crate::unifomr::flatten_messages_with(&notes);
         drop(notes);
-        let (mut messages, mut slot_heights) = crate::unifomr::flatten_messages(&clue_notes);
-        drop(clue_notes);
         let truncated =
             crate::unifomr::cap_messages_to_whole_heights(&mut messages, &mut slot_heights)
                 .map_err(|e| {
@@ -855,6 +842,7 @@ impl LightWalletService {
                     );
                     Status::resource_exhausted("OMR window message cap exceeded")
                 })?;
+        pir_payloads.truncate(messages.len());
         let slot_heights_wire = crate::unifomr::pack_slot_heights(&slot_heights);
         drop(slot_heights);
         let prepared = fhe_pool
@@ -870,6 +858,7 @@ impl LightWalletService {
             prepared: Arc::new(prepared),
             slot_heights_wire,
             truncated,
+            pir_payloads: Arc::new(pir_payloads),
         });
         if end_hash_after != [0u8; 32]
             && let Ok(mut guard) = clue_windows.lock()
@@ -877,43 +866,6 @@ impl LightWalletService {
             guard.insert(start, end, end_hash_after, Arc::clone(&window));
         }
         Ok(window)
-    }
-
-    #[cfg(feature = "unifomr")]
-    #[allow(clippy::result_large_err)]
-    pub(super) async fn evaluate_wire_keys(
-        &self,
-        keys: Vec<Arc<Vec<u8>>>,
-        start: u32,
-        end: u32,
-        permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<proto::OmrDigestResponse, Status> {
-        let expected_net = self.network_byte;
-        let detector = crate::unifomr::UnifOmrDetector::new(expected_net)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let (parsed, permit) = tokio::task::spawn_blocking({
-            let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
-            move || {
-                let parsed = fhe_pool.install(|| {
-                    let mut out = Vec::with_capacity(keys.len());
-                    for key in &keys {
-                        let (net, p) = crate::unifomr::parse_detection_key(key, &detector.params)?;
-                        if net != expected_net {
-                            return Err(
-                                "detection key network does not match this server".to_string()
-                            );
-                        }
-                        out.push(Arc::new(p));
-                    }
-                    Ok::<_, String>(out)
-                })?;
-                Ok::<_, String>((parsed, permit))
-            }
-        })
-        .await
-        .map_err(|e| Status::internal(format!("UnifOMR key parse join error: {e}")))?
-        .map_err(|e| Status::invalid_argument(format!("detection key: {e}")))?;
-        self.evaluate_parsed_keys(parsed, start, end, permit).await
     }
 
     /// Evaluate pre-parsed BFV detection keys using cached `PreparedClueWindow`.
@@ -962,6 +914,7 @@ impl LightWalletService {
                             prepared: Arc::new(empty_prepared),
                             slot_heights_wire: Vec::new(),
                             truncated: false,
+                            pir_payloads: Arc::new(Vec::new()),
                         })
                     }
                 };
@@ -1006,8 +959,8 @@ impl LightWalletService {
         })
     }
 
-    /// Read a detection-key upload. `enforce_range` is false for registration,
-    /// which ignores start/end; the digest window is `PoolDigestRequest`.
+    /// Read a detection-key upload for registration. The digest window comes
+    /// later, on `PoolDigestRequest`.
     #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) async fn read_detection_key_upload(
@@ -1015,12 +968,9 @@ impl LightWalletService {
         mut stream: tonic::Streaming<proto::DetectionKeyChunk>,
         peer: IpAddr,
         slot: SlotGuard,
-        enforce_range: bool,
     ) -> Result<DetectionKeyUpload, Status> {
         use tokio_stream::StreamExt;
 
-        let mut start = 0;
-        let mut end = 0;
         let mut num_keys = 0;
         let mut header_received = false;
         let mut current_key = Vec::new();
@@ -1066,8 +1016,6 @@ impl LightWalletService {
             }
 
             if !header_received {
-                start = chunk.start_height;
-                end = chunk.end_height;
                 num_keys = chunk.num_keys;
                 header_received = true;
 
@@ -1078,9 +1026,6 @@ impl LightWalletService {
                     return Err(Status::invalid_argument(
                         "Too many UnifOMR detection_keys (max 16)",
                     ));
-                }
-                if enforce_range {
-                    reject_oversized_window(start, end)?;
                 }
                 if num_keys > 1 {
                     self.check_omr_rate_limit(peer, num_keys - 1)?;
@@ -1159,19 +1104,12 @@ impl LightWalletService {
             _bytes: byte_permits,
             _slot: slot,
         };
-        Ok(DetectionKeyUpload {
-            start,
-            end,
-            keys,
-            reservation,
-        })
+        Ok(DetectionKeyUpload { keys, reservation })
     }
 }
 
 #[cfg(feature = "unifomr")]
 pub(super) struct DetectionKeyUpload {
-    pub(super) start: u32,
-    pub(super) end: u32,
     pub(super) keys: Vec<Vec<u8>>,
     pub(super) reservation: UploadReservation,
 }

@@ -2,12 +2,12 @@
 
 Privacy-preserving gRPC light-wallet server for the **DarkFi** network. Indexes blocks from `darkfid` into compact blocks in sled and serves light clients over gRPC.
 
-**0.3.21** · gRPC proto `2.2.0` · DarkFi pin `8d2a24c48` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · Aligns with Nighthawk Android `3.2.10`, iOS `3.2.10`, Desktop `3.2.10`, and Moonshine `3.2.10`. Public testnet clients use `https://testnet.lightwalletd.com`.
+**0.3.21** · gRPC proto `3.0.0` · DarkFi pin `8d2a24c48` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · Aligns with Nighthawk Android `3.2.10`, iOS `3.2.10`, Desktop `3.2.10`, and Moonshine `3.2.10`. Public testnet clients use `https://testnet.lightwalletd.com`.
 
 ## Overview
 
 - **Default binary:** Compact-block sync for wallet trial decryption (`omit_omr_clues` strips unused OMR clues on `GetCompactOutputBodies`), nullifiers, note commitments, checkpoints, and mempool-verified broadcast.
-- **Opt-in UnifOMR v2 (`--features unifomr`):** Experimental `unifomr-v2` detector (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests, parsed key pool) + 2-RPC streaming Batch PIR (`FetchPirBatchStream`).
+- **Opt-in UnifOMR v2 (`--features unifomr`):** Experimental `unifomr-v2` detector (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests, parsed key pool) + fixed-shape message PIR (`FetchPirMessages`) and a recipient-signed, bucketed clue-key directory (`GetClueKeyBucket`).
 - **Fail-closed transport:** Cleartext is permitted only on loopback (`127.0.0.1` / `::1` / `localhost`); public binds require TLS PEM certs.
 
 ## Prerequisites & build
