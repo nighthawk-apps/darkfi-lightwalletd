@@ -19,7 +19,7 @@
 //! Note containers for the UnifOMR / cache path.
 //!
 //! Detection lives in [`crate::unifomr`] and is exposed over gRPC via
-//! `GetUnifOmrDigest` + `FetchPirBatch`. This module only holds
+//! `GetUnifOmrDigestFromPool` + `FetchPirMessages`. This module only holds
 //! [`NoteForDetection`] shared by the cache and UnifOMR evaluators.
 
 /// A note prepared for UnifOMR detection.

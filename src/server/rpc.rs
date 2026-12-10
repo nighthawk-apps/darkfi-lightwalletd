@@ -1230,7 +1230,7 @@ impl DarkFiLightWallet for LightWalletService {
             }
             let mut handle = [0u8; 32];
             handle.copy_from_slice(&req.handle);
-            // Same OMR limiter as GetUnifOmrDigest. A miss still costs one credit
+            // Same OMR limiter as RegisterDetectionKey. A miss still costs one credit
             // so handle scanning cannot skip the limiter. Do not log the handle.
             self.check_omr_rate_limit(peer, 1)?;
             let pooled = {

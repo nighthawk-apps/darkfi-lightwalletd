@@ -60,7 +60,7 @@ pub(crate) const MAX_SPARSE_HEIGHTS: usize = 512;
 pub(super) const MAX_DETECTION_KEY_BYTES: usize = 40 * 1024 * 1024;
 /// Cap on sum of all detection_keys lengths in one request.
 pub(super) const MAX_DETECTION_KEYS_TOTAL_BYTES: usize = 80 * 1024 * 1024;
-/// Concurrent FHE worker slots (GetUnifOmrDigest / FetchPirBatch).
+/// Concurrent FHE worker slots (pooled digests and FetchPirMessages).
 pub(super) const DEFAULT_FHE_PERMITS: usize = 2;
 /// Max wait for the first DetectionKeyChunk before header is parsed.
 #[cfg(feature = "unifomr")]
@@ -80,7 +80,7 @@ pub(super) const FHE_PERMIT_WAIT: Duration = Duration::from_secs(10);
 pub(super) const DEFAULT_UPLOAD_BUDGET_MIB: usize = 512;
 /// Default concurrent detection-key uploads from one IP.
 pub(super) const DEFAULT_MAX_UPLOADS_PER_IP: usize = 2;
-/// One IP must not hold both FHE permits via FetchPirBatch.
+/// One IP must not hold both FHE permits via FetchPirMessages.
 #[cfg(feature = "unifomr")]
 pub(super) const MAX_PIR_INFLIGHT_PER_IP: usize = 1;
 /// A client that stops reading ends the stream instead of pinning the task.
@@ -116,7 +116,9 @@ pub(crate) const MAX_CLUE_PUBLIC_KEY_BYTES: usize = 8192;
 pub(crate) const MAX_OWNERSHIP_PROOF_BYTES: usize = 4096;
 /// Compact-block wire version reported by GetLightInfo.
 /// Bump when the compact format or RPC contract changes.
-/// 2.2.0: UnifOMR v2 (`unifomr-v2`), `omit_omr_clues` on BlockRange, streaming `FetchPirBatchStream`.
+/// 3.0.0: recipient-signed bucketed clue directory (`GetClueKeyBucket`) and
+/// fixed-shape message PIR (`FetchPirMessages`); no decoys or attest key.
+/// 2.2.0: UnifOMR v2 (`unifomr-v2`), `omit_omr_clues` on BlockRange.
 /// 2.1.0: compact DAO calls and Money `func_code` (token mint, auth-token history).
 /// 2.0.0: historical snapshots, padded ranges, detection-key pool,
 /// ChainTip subscribe, compact output bodies. No 1.0.0 compatibility path.

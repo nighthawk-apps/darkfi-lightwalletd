@@ -14,7 +14,7 @@ pub struct LightWalletService {
     pub(super) network_byte: u8,
     /// Per-peer UnifOMR digest rate limiter (S6)
     pub(super) omr_rate_limiter: Arc<PeerRateLimiter>,
-    /// Per-peer FetchPirBatch limiter (higher than digest — one window is many limbs)
+    /// Per-peer FetchPirMessages limiter (charged per limb and stripe)
     pub(super) pir_rate_limiter: Arc<PeerRateLimiter>,
     /// Per-peer RegisterOmrClue rate limiter (S12) — tighter than digest.
     pub(super) clue_rate_limiter: Arc<PeerRateLimiter>,
@@ -40,7 +40,7 @@ pub struct LightWalletService {
     /// Limits concurrent FHE digest/registration `spawn_blocking` workers.
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) fhe_permits: Arc<tokio::sync::Semaphore>,
-    /// Separate permit pool for millisecond `FetchPirBatch` limbs so multi-second
+    /// Separate permit pool for millisecond `FetchPirMessages` limbs so multi-second
     /// digests do not starve Round-2 PIR fetches.
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) pir_permits: Arc<tokio::sync::Semaphore>,
@@ -69,7 +69,7 @@ pub struct LightWalletService {
     pub(super) upload_slots: Arc<Mutex<HashMap<IpAddr, usize>>>,
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) max_uploads_per_ip: usize,
-    /// In-flight FetchPirBatch count per IP.
+    /// In-flight FetchPirMessages count per IP.
     #[cfg(feature = "unifomr")]
     pub(super) pir_inflight: Arc<Mutex<HashMap<IpAddr, usize>>>,
     /// Concurrent `SubscribeBlocks` streams per peer IP.
@@ -636,7 +636,7 @@ impl LightWalletService {
     pub(super) fn begin_pir(&self, peer: IpAddr) -> Result<SlotGuard, Status> {
         Self::try_slot(&self.pir_inflight, peer, MAX_PIR_INFLIGHT_PER_IP).map_err(|_| {
             Status::resource_exhausted(
-                "too many in-flight FetchPirBatch requests from this address",
+                "too many in-flight FetchPirMessages requests from this address",
             )
         })
     }

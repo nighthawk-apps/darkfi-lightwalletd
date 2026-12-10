@@ -49,7 +49,7 @@ pub struct Config {
     #[serde(default = "default_network")]
     pub network: String,
 
-    /// Max GetUnifOmrDigest / FetchPirBatch requests per peer IP per minute.
+    /// Max UnifOMR digest requests per peer IP per minute.
     /// Set to 0 to disable (not recommended for public listen).
     #[serde(default = "default_omr_rate_limit_per_min")]
     pub omr_rate_limit_per_min: u32,
