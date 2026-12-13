@@ -14,7 +14,6 @@
 
 #![cfg(feature = "testnet-e2e")]
 
-use darkfi::util::pcg::Pcg32;
 use std::time::Duration;
 use tokio::time::sleep;
 use tonic::transport::Channel;
@@ -116,27 +115,25 @@ async fn testnet_compact_block_stream() {
 }
 
 // =========================================================================
-// Test 3: OMR clue registration round-trip — register a PK, then fetch it
+// Test 3: clue-key directory round-trip — register a PK, then find it in
+// its bucket (needs a `--features unifomr` server)
 // =========================================================================
 
+#[cfg(feature = "unifomr")]
 #[tokio::test]
 async fn testnet_clue_pk_register_and_fetch() {
     let mut client = connect().await;
 
     // Real payment keypair — ownership_proof is a Schnorr sig under this SK.
-    let pay_kp = darkfi_sdk::crypto::Keypair::random(&mut Pcg32::new(0x7E57));
-    let test_pubkey = pay_kp.public.to_bytes().to_vec();
+    let pay_kp = darkfi_sdk::crypto::Keypair::random(&mut darkfi::util::pcg::Pcg32::new(0x7E57));
+    let payment_pubkey = pay_kp.public.to_bytes();
 
-    // Clue public key must be a valid UnifOMR RLWE pk when unifomr is enabled.
-    #[cfg(feature = "unifomr")]
     let clue_pk = {
         let wallet = [0x7Eu8; 32];
         let (_sk, pk) =
             darkfi_lightwalletd::unifomr::clue_keypair_from_wallet(&wallet, 0x01).unwrap();
         darkfi_lightwalletd::unifomr::serialize_public_key(&pk)
     };
-    #[cfg(not(feature = "unifomr"))]
-    let clue_pk = vec![0xAB; 128];
 
     let key_version = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -146,15 +143,15 @@ async fn testnet_clue_pk_register_and_fetch() {
         &pay_kp.secret,
         0x01, // testnet network byte
         key_version,
-        &pay_kp.public.to_bytes(),
+        &payment_pubkey,
         &clue_pk,
     );
 
     // Register
     let reg = proto::CluePublicKeyRegistration {
-        payment_pubkey: test_pubkey.clone(),
+        payment_pubkey: payment_pubkey.to_vec(),
         clue_public_key: clue_pk.clone(),
-        ownership_proof,
+        ownership_proof: ownership_proof.clone(),
         key_version,
     };
     client
@@ -164,21 +161,25 @@ async fn testnet_clue_pk_register_and_fetch() {
 
     println!("✅ Registered clue PK for test pubkey");
 
-    // Fetch it back
-    let fetch = proto::PaymentPubkey {
-        payment_pubkey: test_pubkey,
-    };
+    // Fetch its bucket back
+    let bucket = darkfi_lightwalletd::clue_ownership::clue_key_bucket(&payment_pubkey);
     let resp = client
-        .get_clue_public_key(fetch)
+        .get_clue_key_bucket(proto::ClueKeyBucketRequest { bucket })
         .await
-        .expect("GetCluePublicKey failed")
+        .expect("GetClueKeyBucket failed")
         .into_inner();
 
-    assert!(resp.found, "Clue PK should be found after registration");
+    let entry = resp
+        .entries
+        .iter()
+        .find(|e| e.payment_pubkey == payment_pubkey)
+        .expect("registered clue PK should be in its bucket");
     assert_eq!(
-        resp.clue_public_key, clue_pk,
+        entry.clue_public_key, clue_pk,
         "Fetched clue PK should match registered PK"
     );
+    assert_eq!(entry.key_version, key_version);
+    assert_eq!(entry.ownership_proof, ownership_proof);
     println!("✅ Fetched clue PK matches registration");
 }
 

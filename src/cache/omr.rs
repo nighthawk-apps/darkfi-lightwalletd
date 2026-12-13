@@ -1,126 +1,226 @@
 use super::*;
 
 /// Registry key: the payment key's directory bucket, then the key itself.
-fn clue_registry_key(payment_pubkey: &[u8; 32]) -> [u8; 34] {
-    let bucket = crate::clue_ownership::clue_key_bucket(payment_pubkey) as u16;
+fn clue_registry_key(bucket: u32, payment_pubkey: &[u8; 32]) -> [u8; 34] {
     let mut key = [0u8; 34];
-    key[..2].copy_from_slice(&bucket.to_be_bytes());
+    key[..2].copy_from_slice(&(bucket as u16).to_be_bytes());
     key[2..].copy_from_slice(payment_pubkey);
     key
 }
 
+/// Sanity bounds on stored registration fields. RegisterCluePublicKey admits
+/// only exact-length UnifOMR keys and short Schnorr proofs.
+const MAX_STORED_CLUE_PK_BYTES: usize = 65_536;
+const MAX_STORED_OWNERSHIP_PROOF_BYTES: usize = 65_536;
+
+const CLUE_BUCKET_FULL: &str = "clue key directory bucket is full";
+const CLUE_REGISTRY_FULL: &str = "clue public key registry is full";
+const CLUE_BUCKET_RATE_LIMITED: &str =
+    "clue key directory bucket is admitting new keys too fast; retry later";
+
+/// One parsed directory row (see [`Cache::omr_clue_pubkeys`] for the layout).
+pub(super) struct ClueRow<'a> {
+    pub(super) key_version: u64,
+    pub(super) refreshed_unix: u64,
+    pub(super) ownership_proof: &'a [u8],
+    pub(super) clue_pk: &'a [u8],
+}
+
+/// Leading tag of every v2 directory row. A row without it is unreadable.
+pub(super) const CLUE_ROW_MAGIC: &[u8; 4] = b"CLD2";
+
+/// Magic, key_version, refreshed_unix, proof_len.
+const CLUE_ROW_HEADER_LEN: usize = CLUE_ROW_MAGIC.len() + 8 + 8 + 4;
+
+pub(super) fn encode_clue_row(
+    key_version: u64,
+    refreshed_unix: u64,
+    ownership_proof: &[u8],
+    clue_pk: &[u8],
+) -> Vec<u8> {
+    let mut value = Vec::with_capacity(CLUE_ROW_HEADER_LEN + ownership_proof.len() + clue_pk.len());
+    value.extend_from_slice(CLUE_ROW_MAGIC);
+    value.extend_from_slice(&key_version.to_le_bytes());
+    value.extend_from_slice(&refreshed_unix.to_le_bytes());
+    value.extend_from_slice(&(ownership_proof.len() as u32).to_le_bytes());
+    value.extend_from_slice(ownership_proof);
+    value.extend_from_slice(clue_pk);
+    value
+}
+
+/// Parse a v2 directory row. `None` for a missing magic, `key_version` 0,
+/// or an empty proof or clue key.
+pub(super) fn parse_clue_row(v: &[u8]) -> Option<ClueRow<'_>> {
+    let v = v.strip_prefix(CLUE_ROW_MAGIC.as_slice())?;
+    let key_version = u64::from_le_bytes(v.get(0..8)?.try_into().ok()?);
+    let refreshed_unix = u64::from_le_bytes(v.get(8..16)?.try_into().ok()?);
+    let proof_len = u32::from_le_bytes(v.get(16..20)?.try_into().ok()?) as usize;
+    let proof_end = 20usize.checked_add(proof_len)?;
+    let ownership_proof = v.get(20..proof_end)?;
+    let clue_pk = v.get(proof_end..)?;
+    if key_version == 0 || ownership_proof.is_empty() || clue_pk.is_empty() {
+        return None;
+    }
+    Some(ClueRow {
+        key_version,
+        refreshed_unix,
+        ownership_proof,
+        clue_pk,
+    })
+}
+
+impl ClueBucketState {
+    /// Whether the bucket may admit one more new payment key at `now`.
+    fn has_new_key_credit(&mut self, now: u64) -> bool {
+        if now < self.window_start
+            || now.saturating_sub(self.window_start) >= CLUE_BUCKET_RATE_WINDOW_SECS
+        {
+            self.window_start = now;
+            self.new_keys = 0;
+        }
+        self.new_keys < CLUE_BUCKET_NEW_KEYS_PER_WINDOW
+    }
+}
+
 impl Cache {
-    /// Store UnifOMR clue public key + ownership proof for a payment pubkey.
-    ///
-    /// Value: `key_version u64 LE || proof_len u32 LE || ownership_proof || clue_pk`.
+    /// Store a UnifOMR clue public key and its ownership proof for a payment
+    /// key, stamped with the current time.
     ///
     /// Monotonic anti-replay: a lower `key_version` is rejected. An equal
     /// version replaces the proof only when the clue public key is unchanged
     /// (Schnorr proofs are randomized). A different clue key at the same
     /// version is rejected. A higher version replaces the row. `0` is rejected.
+    /// Every accepted call refreshes the row's timestamp.
+    ///
+    /// A new payment key needs room in its bucket and in the directory. When
+    /// either is full, the bucket's least recently refreshed row is evicted if
+    /// it is older than [`CLUE_KEY_STALE_SECS`]; otherwise the call fails with
+    /// [`ClueStoreError::Exhausted`]. Each bucket also admits at most
+    /// [`CLUE_BUCKET_NEW_KEYS_PER_WINDOW`] new keys per window.
     pub fn store_clue_public_key(
         &self,
         payment_pubkey: &[u8; 32],
         clue_pk: &[u8],
         key_version: u64,
         ownership_proof: &[u8],
-    ) -> Result<()> {
-        // n=1024 → 4 + 16*1024 = 16388 bytes; leave headroom for future params.
-        if clue_pk.is_empty() || clue_pk.len() > 65_536 {
-            return Err(LightWalletError::CacheError(
+    ) -> std::result::Result<(), ClueStoreError> {
+        self.store_clue_public_key_at(
+            payment_pubkey,
+            clue_pk,
+            key_version,
+            ownership_proof,
+            omr_hint_unix_now(),
+        )
+    }
+
+    /// [`Self::store_clue_public_key`] at an explicit unix time.
+    pub(crate) fn store_clue_public_key_at(
+        &self,
+        payment_pubkey: &[u8; 32],
+        clue_pk: &[u8],
+        key_version: u64,
+        ownership_proof: &[u8],
+        now: u64,
+    ) -> std::result::Result<(), ClueStoreError> {
+        if clue_pk.is_empty() || clue_pk.len() > MAX_STORED_CLUE_PK_BYTES {
+            return Err(ClueStoreError::Rejected(
                 "invalid clue public key size".into(),
             ));
         }
-        if ownership_proof.is_empty() || ownership_proof.len() > 65_536 {
-            return Err(LightWalletError::CacheError(
+        if ownership_proof.is_empty() || ownership_proof.len() > MAX_STORED_OWNERSHIP_PROOF_BYTES {
+            return Err(ClueStoreError::Rejected(
                 "invalid ownership proof size".into(),
             ));
         }
         if key_version == 0 {
-            return Err(LightWalletError::CacheError(
+            return Err(ClueStoreError::Rejected(
                 "clue key_version 0 is rejected".into(),
             ));
         }
-        let mut value = Vec::with_capacity(8 + 4 + ownership_proof.len() + clue_pk.len());
-        value.extend_from_slice(&key_version.to_le_bytes());
-        value.extend_from_slice(&(ownership_proof.len() as u32).to_le_bytes());
-        value.extend_from_slice(ownership_proof);
-        value.extend_from_slice(clue_pk);
+        let bucket = crate::clue_ownership::clue_key_bucket(payment_pubkey);
+        let key = clue_registry_key(bucket, payment_pubkey);
+        let value = encode_clue_row(key_version, now, ownership_proof, clue_pk);
 
-        let key = clue_registry_key(payment_pubkey);
-        let mut reserved_slot = false;
-        loop {
-            let existing = self.omr_clue_pubkeys.get(key)?;
-            if let Some(ref existing_bytes) = existing {
-                if let Some((stored_version, _stored_proof, stored_clue)) =
-                    Self::parse_clue_pubkey_value(existing_bytes)
-                {
-                    if key_version < stored_version {
-                        if reserved_slot {
-                            self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
-                        }
-                        return Err(LightWalletError::CacheError(format!(
-                            "stale clue registration: key_version {key_version} < registered {stored_version}"
-                        )));
-                    }
-                    if key_version == stored_version && stored_clue.as_slice() != clue_pk {
-                        if reserved_slot {
-                            self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
-                        }
-                        return Err(LightWalletError::CacheError(
-                            "clue public key already registered at this key_version".into(),
-                        ));
-                    }
+        // Every write to the bucket holds this lock, so the room check, the
+        // eviction, and the insert cannot interleave with another
+        // registration and push the bucket past its cap.
+        let mut state = self.clue_buckets[bucket as usize]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(existing) = self.omr_clue_pubkeys.get(key)? {
+            // A row that does not parse is replaced.
+            if let Some(row) = parse_clue_row(&existing) {
+                if key_version < row.key_version {
+                    return Err(ClueStoreError::Rejected(format!(
+                        "stale clue registration: key_version {key_version} < registered {}",
+                        row.key_version
+                    )));
                 }
-            } else if !reserved_slot {
-                let bucket_len = self.omr_clue_pubkeys.scan_prefix(&key[..2]).count();
-                if bucket_len >= crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES {
-                    return Err(LightWalletError::CacheError(
-                        "clue key directory bucket is full".into(),
+                if key_version == row.key_version && row.clue_pk != clue_pk {
+                    return Err(ClueStoreError::Rejected(
+                        "clue public key already registered at this key_version".into(),
                     ));
                 }
-                let cap = self.max_clue_pubkey_entries.load(Ordering::Relaxed);
-                let mut cur = self.clue_pubkey_count.load(Ordering::Acquire);
-                loop {
-                    if cur >= cap {
-                        return Err(LightWalletError::CacheError(
-                            "clue public key registry is full".into(),
-                        ));
-                    }
-                    match self.clue_pubkey_count.compare_exchange_weak(
-                        cur,
-                        cur + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur = actual,
-                    }
-                }
-                reserved_slot = true;
             }
+            // Refresh or rotation: the key keeps its slot.
+            self.omr_clue_pubkeys.insert(key, value)?;
+            return Ok(());
+        }
 
-            match self.omr_clue_pubkeys.compare_and_swap(
-                key,
-                existing.as_deref(),
-                Some(value.as_slice()),
-            ) {
-                Ok(Ok(())) => {
-                    if reserved_slot && existing.is_some() {
-                        self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    break;
-                }
-                Ok(Err(_)) => continue,
-                Err(e) => {
-                    if reserved_slot {
-                        self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    return Err(e.into());
-                }
+        if !state.has_new_key_credit(now) {
+            return Err(ClueStoreError::Exhausted(CLUE_BUCKET_RATE_LIMITED));
+        }
+        let mut rows = 0usize;
+        let mut stalest: Option<(sled::IVec, u64)> = None;
+        for item in self.omr_clue_pubkeys.scan_prefix(&key[..2]) {
+            let (k, v) = item?;
+            rows += 1;
+            // A row that does not parse sorts first.
+            let refreshed = parse_clue_row(&v).map_or(0, |row| row.refreshed_unix);
+            if stalest.as_ref().is_none_or(|(_, t)| refreshed < *t) {
+                stalest = Some((k, refreshed));
             }
         }
+        let reserved =
+            rows < crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES && self.reserve_clue_slot();
+        let mut batch = sled::Batch::default();
+        if !reserved {
+            let full = if rows >= crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES {
+                CLUE_BUCKET_FULL
+            } else {
+                CLUE_REGISTRY_FULL
+            };
+            match stalest {
+                Some((old, refreshed)) if now.saturating_sub(refreshed) >= CLUE_KEY_STALE_SECS => {
+                    debug!(
+                        target: "lightwalletd::cache",
+                        "Evicting a stale clue key from bucket {bucket} for a new registration"
+                    );
+                    batch.remove(old);
+                }
+                _ => return Err(ClueStoreError::Exhausted(full)),
+            }
+        }
+        batch.insert(&key[..], value);
+        if let Err(e) = self.omr_clue_pubkeys.apply_batch(batch) {
+            if reserved {
+                self.clue_pubkey_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            return Err(e.into());
+        }
+        state.new_keys += 1;
         Ok(())
+    }
+
+    /// Take one directory slot unless the directory is at its cap.
+    fn reserve_clue_slot(&self) -> bool {
+        let cap = self.max_clue_pubkey_entries.load(Ordering::Relaxed);
+        self.clue_pubkey_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < cap).then_some(cur + 1)
+            })
+            .is_ok()
     }
 
     #[cfg(test)]
@@ -129,30 +229,14 @@ impl Cache {
     }
 
     #[cfg(test)]
+    pub(crate) fn clue_pubkey_count(&self) -> usize {
+        self.clue_pubkey_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_max_omr_metadata_enc_entries(&self, max: usize) {
         self.max_omr_metadata_enc_entries
             .store(max, Ordering::Relaxed);
-    }
-
-    /// Parse stored clue-directory value → `(key_version, ownership_proof, clue_pk)`.
-    ///
-    /// Format: `key_version u64 LE || proof_len u32 LE || proof || clue_pk`.
-    pub(super) fn parse_clue_pubkey_value(v: &[u8]) -> Option<(u64, Vec<u8>, Vec<u8>)> {
-        if v.len() < 8 + 4 {
-            return None;
-        }
-        let key_version = u64::from_le_bytes(v[0..8].try_into().ok()?);
-        let proof_len = u32::from_le_bytes(v[8..12].try_into().ok()?) as usize;
-        let end = 12usize.checked_add(proof_len)?;
-        if end > v.len() {
-            return None;
-        }
-        let proof = v[12..end].to_vec();
-        let clue = v[end..].to_vec();
-        if clue.is_empty() || proof.is_empty() {
-            return None;
-        }
-        Some((key_version, proof, clue))
     }
 
     /// Lookup clue PK + ownership proof + key_version.
@@ -160,14 +244,24 @@ impl Cache {
         &self,
         payment_pubkey: &[u8; 32],
     ) -> Result<Option<CluePublicKeyEntry>> {
+        let bucket = crate::clue_ownership::clue_key_bucket(payment_pubkey);
         Ok(self
             .omr_clue_pubkeys
-            .get(clue_registry_key(payment_pubkey))?
-            .and_then(|v| Self::parse_clue_pubkey_value(&v)))
+            .get(clue_registry_key(bucket, payment_pubkey))?
+            .and_then(|v| {
+                parse_clue_row(&v).map(|r| {
+                    (
+                        r.key_version,
+                        r.ownership_proof.to_vec(),
+                        r.clue_pk.to_vec(),
+                    )
+                })
+            }))
     }
 
-    /// Every registration in one directory bucket (at most
-    /// [`crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES`]).
+    /// Every registration in one directory bucket. Inserts are serialized per
+    /// bucket, so a bucket never holds more than
+    /// [`crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES`] rows.
     pub fn list_clue_bucket(&self, bucket: u32) -> Result<Vec<ClueBucketEntry>> {
         if bucket >= crate::clue_ownership::CLUE_BUCKET_COUNT {
             return Err(LightWalletError::CacheError(format!(
@@ -176,17 +270,18 @@ impl Cache {
         }
         let prefix = (bucket as u16).to_be_bytes();
         let mut out = Vec::new();
-        for row in self
-            .omr_clue_pubkeys
-            .scan_prefix(prefix)
-            .take(crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES)
-        {
+        for row in self.omr_clue_pubkeys.scan_prefix(prefix) {
             let (k, v) = row?;
             let Ok(payment_pubkey) = <[u8; 32]>::try_from(&k[2..]) else {
                 continue;
             };
-            if let Some((version, proof, clue)) = Self::parse_clue_pubkey_value(&v) {
-                out.push((payment_pubkey, version, proof, clue));
+            if let Some(r) = parse_clue_row(&v) {
+                out.push((
+                    payment_pubkey,
+                    r.key_version,
+                    r.ownership_proof.to_vec(),
+                    r.clue_pk.to_vec(),
+                ));
             }
         }
         Ok(out)

@@ -17,7 +17,7 @@ The server:
 2. Strips ZK proofs, signatures, and PoW data into compact blocks.
 3. Caches compact blocks in a local network-scoped sled database.
 4. Serves compact records over gRPC for default trial decryption.
-5. Runs experimental UnifOMR v2 detection and streaming Batch PIR only when compiled with `--features unifomr`.
+5. Runs experimental UnifOMR detection and fixed-shape message PIR only when compiled with `--features unifomr`.
 
 ## Workspace setup & build
 
@@ -102,16 +102,16 @@ Defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `3.0.0
 | `GetChainTip` / `SubscribeBlocks` | Tip height + hash / live block stream |
 | `SendTransaction` | Broadcast + optional `omr_clue` / `extra_omr_clues` → `clue_accepted` |
 | `RegisterOmrClue` | Transitional peer-bound clue registration |
-| `GetUnifOmrDigest` / `RegisterDetectionKey` / `GetUnifOmrDigestFromPool` | UnifOMR v2 Round 1 (`unifomr-v2`, scheme `0x05`) |
-| `FetchPirMessages` | UnifOMR Round 2: fixed-shape PIR over the digest window's messages (always 568 limbs) |
+| `RegisterDetectionKey` / `GetUnifOmrDigestFromPool` | UnifOMR Round 1: pool a detection key, then digest a padded window (scheme `0x05`). `window_end_hash` binds the digest to the chain |
+| `FetchPirMessages` | UnifOMR Round 2: fixed-shape PIR over the digest window's messages (always 568 limbs). `expected_end_hash` answers `ABORTED` after a reorg |
 | `RegisterCluePublicKey` / `GetClueKeyBucket` | UnifOMR clue-key directory (`2,596 B` seed-compressed keys, recipient-signed entries, 8-bit buckets) |
 | `GetOmrCapabilities` | Disabled in default binary; advertises `"unifomr-v2"` with `--features unifomr` |
 | `GetNullifiers` / `GetNoteCommitments` / `GetCheckpointSnapshot` | Spend, commitment, and instant checkpoint sync |
 
 Streaming `DetectionKeyChunk` framing:
-- First chunk carries header fields (`start_height`, `end_height`, `num_keys`, up to 16).
-- Subsequent chunks stream raw detection-key bytes (`data`), delimiting each key with `key_done = true`.
-- Pooled keys use `GetUnifOmrDigestFromPool(PoolDigestRequest)` with the 32-byte server handle.
+- The first chunk carries `num_keys` (up to 16).
+- Chunks stream raw detection-key bytes (`data`), delimiting each key with `key_done = true`.
+- `RegisterDetectionKey` returns a 32-byte handle. `GetUnifOmrDigestFromPool(PoolDigestRequest)` takes the handle and the padded window.
 - Multi-key `OmrDigestResponse.encrypted_digest` framing: repeated `[u32 LE len][digest bytes]`.
 
 ### Wire constants
@@ -119,7 +119,7 @@ Streaming `DetectionKeyChunk` framing:
 | Field | Values |
 |---|---|
 | Network byte | Mainnet `0x00` · Testnet `0x01` |
-| OMR scheme | **UnifOMR v2 `0x05`** (`"unifomr-v2"`) |
+| OMR scheme | **UnifOMR `0x05`** (`"unifomr-v2"`) |
 | Multi-address cap | **16** keys; SIMD slots = block heights |
 | `func_code` (`CompactOutput` / `CompactOutputBody`) | `MoneyFunction` discriminant: `0` = `FeeV1`, `1` = `GenesisMintV1`, `2` = `PoWRewardV1`, `3` = `TransferV1`, `4` = `AuthTokenMintV1`, `5` = `AuthTokenFreezeV1`, `6` = `TokenMintV1`, `7` = `BurnV1` (proto `2.1.0`+ `CACHE_FORMAT_VERSION >= 2`). |
 
@@ -133,7 +133,7 @@ Streaming `DetectionKeyChunk` framing:
 | PEM TLS | ✅ | `tls_cert_path` + `tls_key_path` |
 | OMR / PIR rate limits | ✅ | `omr_rate_limit_per_min` + proportional PIR limiter |
 | Clue rate limit | ✅ | Tighter limit on `RegisterOmrClue` |
-| Detection key size cap | ✅ | `40 MiB` per-key default cap (`~30.03 MiB` v2 keys); `512 MiB` upload budget |
+| Detection key size cap | ✅ | `40 MiB` per-key default cap (`~30.03 MiB` keys); `512 MiB` upload budget |
 | Max block range | ✅ | Caps range RPCs (`10,000` default) |
 
 ### Compact blocks, OMR & transactions
@@ -159,7 +159,7 @@ Streaming `DetectionKeyChunk` framing:
 
 ## Infrastructure sizing
 
-Default **trial decryption** is cheap per client and supports `omit_omr_clues`. **UnifOMR v2** (`--features unifomr`) requires sizing for detection-key RAM (`~30.03 MiB` wire / `64 MiB` parsed NTT RAM in pool) and FHE CPU.
+Default **trial decryption** is cheap per client and supports `omit_omr_clues`. **UnifOMR** (`--features unifomr`) requires sizing for detection-key RAM (`~30.03 MiB` wire / `64 MiB` parsed NTT RAM in pool) and FHE CPU.
 
 ### Configurable caps (`lightwalletd.toml.example`)
 
@@ -189,7 +189,7 @@ Default **trial decryption** is cheap per client and supports `omit_omr_clues`. 
 | Storage | 100 GB SSD | 200–500 GB NVMe |
 | NIC | 100–200 Mbps | 500 Mbps–1 Gbps |
 
-### Host specs (UnifOMR v2 — `--features unifomr`)
+### Host specs (UnifOMR — `--features unifomr`)
 
 | Resource | 100 UnifOMR-capable clients | 1,000 UnifOMR-capable clients |
 |---|---|---|
@@ -200,22 +200,22 @@ Default **trial decryption** is cheap per client and supports `omit_omr_clues`. 
 
 Lab starting point (≤100 wallets): 8-core ARM/x86, 32 GB RAM, 200 GB NVMe, 1 Gbps, `request_timeout_s ≥ 300`, `fhe_workers = 4`, reverse-proxy body ≥ 80 MB ([`docs/deploy-hardening.md`](deploy-hardening.md)).
 
-### Measured UnifOMR v2 timings (Void Linux x86_64, 2026-11-28)
+### Measured UnifOMR timings (Void Linux x86_64, 2026-11-28)
 
 Command: `cargo test --release --features unifomr --lib measure_hosting_timings -- --ignored --nocapture`
 
-| Operation | UnifOMR v1 | UnifOMR v2 |
-|---|---|---|
-| Detection key size | 120.0 MiB | **30.03 MiB** (64 MiB parsed RAM) |
-| `from_wallet` / `build_detection_key` | 21 ms / 759 ms | **7.90 ms / 121.94 ms** |
-| `parse_detection_key` | 685.76 ms | **57.64 ms** (skipped on pooled hits) |
-| Prepare 4,096 clues (amortized) | — | **117.65 ms** |
-| Evaluate 4,096 clues per key | 717.15 ms | **41.78 ms** |
-| Digest size (1 chunk = 4,096 clues) | 81,997 B | **40.0 KiB** (40,965 B) |
-| Decrypt digest slots | — | **0.85 ms** |
-| PIR query CT size | 122,910 B | **30.0 KiB** (30,769 B) |
-| PIR evaluate 1 stripe (1 limb / 16-limb batch) | — | **0.31 ms / 5.01 ms** |
-| Money-tree append 1,000 coins (Sinsemilla) | — | **122.01 ms** (`694 B` tree) |
+| Operation | Measured |
+|---|---|
+| Detection key size | **30.03 MiB** (64 MiB parsed RAM) |
+| `from_wallet` / `build_detection_key` | **7.90 ms / 121.94 ms** |
+| `parse_detection_key` | **57.64 ms** (skipped on pooled hits) |
+| Prepare 4,096 clues (amortized) | **117.65 ms** |
+| Evaluate 4,096 clues per key | **41.78 ms** |
+| Digest size (1 chunk = 4,096 clues) | **40.0 KiB** (40,965 B) |
+| Decrypt digest slots | **0.85 ms** |
+| PIR query CT size | **30.0 KiB** (30,769 B) |
+| PIR evaluate 1 stripe (1 limb / 16-limb batch) | **0.31 ms / 5.01 ms** |
+| Money-tree append 1,000 coins (Sinsemilla) | **122.01 ms** (`694 B` tree) |
 
 ## Compact-block Money-tree sync (Sinsemilla)
 

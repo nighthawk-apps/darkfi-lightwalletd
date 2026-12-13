@@ -2,6 +2,8 @@
 
 Date: 2026-07-12
 
+> Historical record. `GetCluePublicKey` and the decoy directory below were replaced by the recipient-signed, bucketed `GetClueKeyBucket` directory (no decoys; an unregistered recipient is absent). See [`unifomr_mvp_limits.md`](unifomr_mvp_limits.md).
+
 ## Automated (ran)
 
 | Check | Result |

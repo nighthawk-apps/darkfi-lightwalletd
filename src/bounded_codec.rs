@@ -25,13 +25,13 @@ use crate::server::{
 /// `BlockRange`, `FuncBlockRange`, `CheckpointRequest`).
 pub const MAX_SCALAR_REQUEST_WIRE_BYTES: usize = 64;
 /// Max wire size for 32-byte key/hash lookup requests (`TxHash`,
-/// `PaymentPubkey`, `PoolDigestRequest`).
+/// `PoolDigestRequest`).
 pub const MAX_HASH_REQUEST_WIRE_BYTES: usize = 128;
 /// Max wire size for `ContractId` (`LookupZkas`).
 pub const MAX_CONTRACT_ID_WIRE_BYTES: usize = 512;
 /// Max wire size for `HeightList` (`GetCompactBlocksAtHeights`, max 512 uint32s).
 pub const MAX_HEIGHT_LIST_WIRE_BYTES: usize = 8 * 1024;
-/// Max wire size for `BatchPirRequest` (up to `MAX_PIR_STRIPES` query CTs).
+/// Max wire size for `PirMessagesRequest` (up to `MAX_PIR_STRIPES` query CTs).
 pub const MAX_BATCH_PIR_WIRE_BYTES: usize = MAX_PIR_STRIPES * (MAX_PIR_QUERY_CT_BYTES + 16) + 512;
 /// Max wire size for `OmrClueRegistration`.
 pub const MAX_OMR_CLUE_REG_WIRE_BYTES: usize = 128 * 1024;
@@ -99,6 +99,12 @@ const BATCH_PIR_REPEATED: &[RepeatedCap] = &[RepeatedCap {
     kind: RepeatedKind::LenDelimited,
     max_count: MAX_PIR_STRIPES,
     max_elem_bytes: MAX_PIR_QUERY_CT_BYTES,
+}];
+
+/// `PirMessagesRequest.expected_end_hash` (field 4): empty or one block hash.
+const PIR_MESSAGES_FIELDS: &[FieldByteCap] = &[FieldByteCap {
+    field_number: 4,
+    max_bytes: 32,
 }];
 
 const OMR_CLUE_REG_FIELDS: &[FieldByteCap] = &[
@@ -208,7 +214,7 @@ fn policy_for<U: 'static>() -> Option<WirePolicy> {
             name: "PirMessagesRequest",
             max_wire_bytes: MAX_BATCH_PIR_WIRE_BYTES,
             repeated_caps: BATCH_PIR_REPEATED,
-            field_caps: &[],
+            field_caps: PIR_MESSAGES_FIELDS,
         })
     } else if tid == TypeId::of::<proto::RawTransaction>() {
         // Total wire cap for `RawTransaction` stays governed by server-level

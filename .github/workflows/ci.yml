@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # blackhawk commit providing blackhawk-unifomr and the shared lightwallet.proto.
+  BLACKHAWK_PIN: 40e540c9e573b9e343eea5e87212e304e8047538
 
 jobs:
   check:
@@ -23,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: 40e540c9e573b9e343eea5e87212e304e8047538
+          ref: ${{ env.BLACKHAWK_PIN }}
           path: blackhawk
 
       - name: Install protoc
@@ -47,28 +49,33 @@ jobs:
         working-directory: darkfi-lightwalletd
         run: cargo fmt --check
 
+      - name: Proto matches the pinned blackhawk copy
+        run: diff -u darkfi-lightwalletd/proto/lightwallet.proto blackhawk/crates/blackhawk/proto/lightwallet.proto
+
       - name: Clippy (default features)
         working-directory: darkfi-lightwalletd
-        run: cargo clippy --all-targets --no-deps -- -D warnings
+        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
 
       - name: Clippy (unifomr feature)
         working-directory: darkfi-lightwalletd
-        run: cargo clippy --all-targets --no-deps --features unifomr -- -D warnings
+        run: cargo clippy --locked --all-targets --no-deps --features unifomr -- -D warnings
 
       - name: Test (default features)
         working-directory: darkfi-lightwalletd
-        run: cargo test
+        run: cargo test --locked --all-targets
 
       - name: Test (unifomr feature)
         working-directory: darkfi-lightwalletd
-        run: cargo test --release --features unifomr
+        run: cargo test --locked --release --features unifomr
 
-      - name: Dependency advisory check (cargo-deny)
+      # cargo deny --locked --all-features check advisories sources: the
+      # optional unifomr dependencies are audited too.
+      - name: Dependency advisory check (cargo-deny, all features)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          arguments: --locked --all-features
           command: check advisories sources
           manifest-path: darkfi-lightwalletd/Cargo.toml
-          config: darkfi-lightwalletd/deny.toml
 
       - name: Validate changelog fragments
         working-directory: darkfi-lightwalletd

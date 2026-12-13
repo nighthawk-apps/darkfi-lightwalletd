@@ -1230,6 +1230,9 @@ impl DarkFiLightWallet for LightWalletService {
             }
             let mut handle = [0u8; 32];
             handle.copy_from_slice(&req.handle);
+            // An unpadded range would publish the scan cursor. Refuse it
+            // before any pool lookup or FHE work.
+            require_padded_block_range(&self.cache, req.start_height, req.end_height)?;
             // Same OMR limiter as RegisterDetectionKey. A miss still costs one credit
             // so handle scanning cannot skip the limiter. Do not log the handle.
             self.check_omr_rate_limit(peer, 1)?;
@@ -1265,6 +1268,12 @@ impl DarkFiLightWallet for LightWalletService {
     /// Round 2: fixed-shape PIR over the digest window's messages. Always
     /// streams exactly `PIR_MESSAGE_LIMBS` limbs, so the response does not
     /// depend on what (or whether) the client selected.
+    ///
+    /// The range must be the padded bucket Round 1 evaluated. Queries are
+    /// shape-checked and parsed before any block is read, and the window is
+    /// read as PIR entries only: Round 2 never BFV-prepares clues and never
+    /// inserts into the Round-1 clue-window cache. A non-empty
+    /// `expected_end_hash` must match the window's end block, else ABORTED.
     async fn fetch_pir_messages(
         &self,
         request: Request<proto::PirMessagesRequest>,
@@ -1286,27 +1295,10 @@ impl DarkFiLightWallet for LightWalletService {
             let peer = self.peer_rate_ip(&request);
             self.check_pir_rate_limit(peer)?;
             let req = request.into_inner();
-            let start = req.start_height;
-            let end = req.end_height;
-            reject_oversized_window(start, end)?;
-            if req.query_ciphertexts.is_empty() {
-                return Err(Status::invalid_argument("query_ciphertexts required"));
-            }
-            if req.query_ciphertexts.len() > MAX_PIR_STRIPES {
-                return Err(Status::invalid_argument(format!(
-                    "PIR query has {} stripes (max {MAX_PIR_STRIPES})",
-                    req.query_ciphertexts.len()
-                )));
-            }
-            if req
-                .query_ciphertexts
-                .iter()
-                .any(|ct| ct.len() > MAX_PIR_QUERY_CT_BYTES)
-            {
-                return Err(Status::invalid_argument(format!(
-                    "PIR query ciphertext exceeds {MAX_PIR_QUERY_CT_BYTES} bytes"
-                )));
-            }
+            let (start, end) =
+                require_padded_block_range(&self.cache, req.start_height, req.end_height)?;
+            let expected_end_hash = parse_expected_end_hash(&req.expected_end_hash)?;
+            check_pir_query_shape(&req.query_ciphertexts)?;
             let stripes = req.query_ciphertexts.len();
             // Charge the whole fixed-size retrieval up front.
             let rate_cost = ((limbs * stripes) as u32).div_ceil(8).max(1);
@@ -1315,46 +1307,22 @@ impl DarkFiLightWallet for LightWalletService {
             }
             let stream_guard = self.acquire_stream_guard()?;
             let pir_slot = self.begin_pir(peer)?;
-            // The same window the digest evaluated, so slots line up.
-            let (eval_end, _) = digest_evaluable_end(&self.cache, start, end)?;
-            let Some(eval_end) = eval_end else {
-                return Err(Status::invalid_argument("PIR window has no messages"));
-            };
 
             let parse_permit = self.acquire_pir_permit().await?;
             let cache = Arc::clone(&self.cache);
             let clue_windows = Arc::clone(&self.clue_windows);
+            let pir_windows = Arc::clone(&self.pir_windows);
             let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
             let metrics = Arc::clone(&self.metrics);
             let pir_permits = Arc::clone(&self.pir_permits);
-            let network_byte = self.network_byte;
             let queries = req.query_ciphertexts;
 
             let (payloads, server, parsed) = tokio::task::spawn_blocking({
                 let fhe_pool = Arc::clone(&fhe_pool);
                 move || {
                     let _permit = parse_permit;
-                    let detector = crate::unifomr::UnifOmrDetector::new(network_byte)
-                        .map_err(|e| Box::new(Status::internal(format!("UnifOMR init: {e}"))))?;
-                    let window = Self::cached_flattened_clues_from(
-                        &cache,
-                        &clue_windows,
-                        &detector,
-                        &fhe_pool,
-                        start,
-                        eval_end,
-                    )
-                    .map_err(Box::new)?;
-                    let payloads = Arc::clone(&window.pir_payloads);
-                    let expected = crate::unifomr::message_stripes(payloads.len())
-                        .map_err(|e| Box::new(Status::invalid_argument(e.to_string())))?;
-                    if payloads.is_empty() || queries.len() != expected {
-                        return Err(Box::new(Status::invalid_argument(format!(
-                            "window has {} messages: expected {expected} stripe queries, got {}",
-                            payloads.len(),
-                            queries.len()
-                        ))));
-                    }
+                    // Parse first: a malformed query costs no block reads and
+                    // no cache slot.
                     let server = crate::pir_server::BatchPirServer::with_unifomr_params()
                         .map_err(|e| Box::new(Status::internal(format!("PIR init error: {e}"))))?;
                     let parsed = fhe_pool
@@ -1362,6 +1330,44 @@ impl DarkFiLightWallet for LightWalletService {
                         .map_err(|e| {
                             Box::new(Status::invalid_argument(format!("PIR query error: {e}")))
                         })?;
+                    drop(queries);
+                    // The same window the digest evaluated, so slots line up.
+                    let (eval_end, _) =
+                        digest_evaluable_end(&cache, start, end).map_err(Box::new)?;
+                    let Some(eval_end) = eval_end else {
+                        return Err(Box::new(Status::invalid_argument(
+                            "PIR window has no messages",
+                        )));
+                    };
+                    let end_hash = cache
+                        .get_block_hash(eval_end)
+                        .map_err(|e| Box::new(cache_status(e)))?
+                        .ok_or_else(|| {
+                            Box::new(Status::aborted("PIR window end block is missing; retry"))
+                        })?;
+                    if expected_end_hash.is_some_and(|expected| expected != end_hash) {
+                        return Err(Box::new(Status::aborted(
+                            "chain changed since the digest; request the window's digest again",
+                        )));
+                    }
+                    let payloads = Self::pir_window_payloads(
+                        &cache,
+                        &clue_windows,
+                        &pir_windows,
+                        start,
+                        eval_end,
+                        end_hash,
+                    )
+                    .map_err(Box::new)?;
+                    let expected = crate::unifomr::message_stripes(payloads.len())
+                        .map_err(|e| Box::new(Status::invalid_argument(e.to_string())))?;
+                    if payloads.is_empty() || parsed.len() != expected {
+                        return Err(Box::new(Status::invalid_argument(format!(
+                            "window has {} messages: expected {expected} stripe queries, got {}",
+                            payloads.len(),
+                            parsed.len()
+                        ))));
+                    }
                     Ok::<_, Box<Status>>((payloads, Arc::new(server), Arc::new(parsed)))
                 }
             })
@@ -1452,68 +1458,75 @@ impl DarkFiLightWallet for LightWalletService {
         }
     }
 
+    /// Register a recipient-signed UnifOMR clue public key in the directory.
+    ///
+    /// Only `unifomr` builds keep a directory; others answer UNIMPLEMENTED
+    /// without storing anything. The key must be an exact-length UnifOMR
+    /// public key, signed by the payment key for this network.
     async fn register_clue_public_key(
         &self,
         request: Request<proto::CluePublicKeyRegistration>,
     ) -> Result<Response<proto::Empty>, Status> {
         self.metrics.record_request();
-        self.check_clue_rate_limit(&request)?;
-        let req = request.into_inner();
-        if req.payment_pubkey.len() != 32 {
-            return Err(Status::invalid_argument("payment_pubkey must be 32 bytes"));
+        #[cfg(not(feature = "unifomr"))]
+        {
+            let _ = request;
+            return Err(Status::unimplemented(
+                "UnifOMR clue directory requires the unifomr feature",
+            ));
         }
-        if req.clue_public_key.is_empty() {
-            return Err(Status::invalid_argument("clue_public_key required"));
-        }
-        if req.clue_public_key.len() > MAX_CLUE_PUBLIC_KEY_BYTES {
-            return Err(Status::invalid_argument(format!(
-                "clue_public_key too large: {} bytes (max {MAX_CLUE_PUBLIC_KEY_BYTES})",
-                req.clue_public_key.len()
-            )));
-        }
-        if req.ownership_proof.is_empty() {
-            return Err(Status::invalid_argument("ownership_proof required"));
-        }
-        if req.ownership_proof.len() > MAX_OWNERSHIP_PROOF_BYTES {
-            return Err(Status::invalid_argument(format!(
-                "ownership_proof too large: {} bytes (max {MAX_OWNERSHIP_PROOF_BYTES})",
-                req.ownership_proof.len()
-            )));
-        }
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(&req.payment_pubkey);
-        // The ownership proof binds this server's network byte (no cross-network replay)
-        // and the client's monotonic key_version (no stale-registration replay).
-        crate::clue_ownership::verify_clue_pk_ownership(
-            self.network_byte,
-            req.key_version,
-            &pk,
-            &req.clue_public_key,
-            &req.ownership_proof,
-        )
-        .map_err(Status::invalid_argument)?;
         #[cfg(feature = "unifomr")]
         {
+            self.check_clue_rate_limit(&request)?;
+            let req = request.into_inner();
+            let pk = <[u8; 32]>::try_from(req.payment_pubkey.as_slice())
+                .map_err(|_| Status::invalid_argument("payment_pubkey must be 32 bytes"))?;
+            if req.clue_public_key.len() != crate::unifomr::CLUE_PK_WIRE_LEN {
+                return Err(Status::invalid_argument(format!(
+                    "clue_public_key must be {} bytes, got {}",
+                    crate::unifomr::CLUE_PK_WIRE_LEN,
+                    req.clue_public_key.len()
+                )));
+            }
+            if req.ownership_proof.is_empty() {
+                return Err(Status::invalid_argument("ownership_proof required"));
+            }
+            if req.ownership_proof.len() > MAX_OWNERSHIP_PROOF_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "ownership_proof too large: {} bytes (max {MAX_OWNERSHIP_PROOF_BYTES})",
+                    req.ownership_proof.len()
+                )));
+            }
+            // The ownership proof binds this server's network byte (no
+            // cross-network replay) and the client's monotonic key_version
+            // (no stale-registration replay). key_version 0 is refused.
+            crate::clue_ownership::verify_clue_pk_ownership(
+                self.network_byte,
+                req.key_version,
+                &pk,
+                &req.clue_public_key,
+                &req.ownership_proof,
+            )
+            .map_err(Status::invalid_argument)?;
             crate::unifomr::deserialize_public_key(&req.clue_public_key).map_err(|e| {
                 Status::invalid_argument(format!("invalid UnifOMR clue public key: {e}"))
             })?;
+            self.cache
+                .store_clue_public_key(
+                    &pk,
+                    &req.clue_public_key,
+                    req.key_version,
+                    &req.ownership_proof,
+                )
+                .map_err(|e| match e {
+                    ClueStoreError::Rejected(msg) => {
+                        Status::invalid_argument(format!("Failed to store clue pk: {msg}"))
+                    }
+                    ClueStoreError::Exhausted(msg) => Status::resource_exhausted(msg),
+                    ClueStoreError::Cache(e) => cache_status(e),
+                })?;
+            Ok(Response::new(proto::Empty {}))
         }
-        self.cache
-            .store_clue_public_key(
-                &pk,
-                &req.clue_public_key,
-                req.key_version,
-                &req.ownership_proof,
-            )
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("registry is full") {
-                    Status::resource_exhausted("clue public key registry is full")
-                } else {
-                    Status::invalid_argument(format!("Failed to store clue pk: {e}"))
-                }
-            })?;
-        Ok(Response::new(proto::Empty {}))
     }
 
     async fn get_clue_key_bucket(

@@ -11,6 +11,7 @@ pub struct LightWalletService {
     /// Chain name
     pub(super) chain_name: String,
     /// UnifOMR wire network byte (`0x00` mainnet / `0x01` testnet)
+    #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) network_byte: u8,
     /// Per-peer UnifOMR digest rate limiter (S6)
     pub(super) omr_rate_limiter: Arc<PeerRateLimiter>,
@@ -59,9 +60,12 @@ pub struct LightWalletService {
     pub(super) detection_pool: Arc<Mutex<DetectionKeyPool>>,
     /// Wakes tests observing SubscribeBlocks enqueue attempts.
     pub(super) tip_notice: Arc<tokio::sync::Notify>,
-    /// Flattened clue/note lists keyed by evaluated `(start, end)`. Not digests.
+    /// Round-1 prepared clue windows keyed by evaluated `(start, end)`. Not digests.
     #[cfg(feature = "unifomr")]
     pub(super) clue_windows: Arc<Mutex<ClueWindowCache>>,
+    /// Round-2 PIR entries for windows not in `clue_windows`.
+    #[cfg(feature = "unifomr")]
+    pub(super) pir_windows: Arc<Mutex<PirPayloadCache>>,
     /// Byte budget for in-flight detection-key uploads (one permit per byte).
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
     pub(super) upload_bytes: Arc<tokio::sync::Semaphore>,
@@ -192,6 +196,8 @@ impl LightWalletService {
             tip_notice: Arc::new(tokio::sync::Notify::new()),
             #[cfg(feature = "unifomr")]
             clue_windows: Arc::new(Mutex::new(ClueWindowCache::new())),
+            #[cfg(feature = "unifomr")]
+            pir_windows: Arc::new(Mutex::new(PirPayloadCache::new())),
             upload_bytes: Arc::new(tokio::sync::Semaphore::new(upload_budget_permits(
                 DEFAULT_UPLOAD_BUDGET_MIB,
             ))),
@@ -758,29 +764,26 @@ impl LightWalletService {
             .map_err(|_| Status::internal("detection key pool unavailable"))
     }
 
+    /// Read `start..=end` as one continuous chain and map each block.
+    ///
+    /// Returns the mapped blocks and the hash of block `end`. Aborts when a
+    /// height is missing, the chain does not link, or block `end` changes
+    /// while the window is read.
     #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
-    pub(super) fn cached_flattened_clues_from(
+    pub(super) fn read_clue_window<T>(
         cache: &Cache,
-        clue_windows: &Arc<Mutex<ClueWindowCache>>,
-        detector: &crate::unifomr::UnifOmrDetector,
-        fhe_pool: &rayon::ThreadPool,
         start: u32,
         end: u32,
-    ) -> Result<Arc<FlattenedClueWindow>, Status> {
+        mut map: impl FnMut(&CompactBlock) -> T,
+    ) -> Result<ClueWindowRead<T>, Status> {
         let end_hash = cache
             .get_block_hash(end)
             .map_err(cache_status)?
-            .unwrap_or([0u8; 32]);
-        if end_hash != [0u8; 32]
-            && let Ok(guard) = clue_windows.lock()
-            && let Some(hit) = guard.get(start, end, end_hash)
-        {
-            return Ok(hit);
-        }
-        let mut prev: Option<CompactBlock> = None;
+            .ok_or_else(|| Status::aborted("chain discontinuity during OMR clue read"))?;
         let expected = (end.saturating_sub(start)).saturating_add(1) as usize;
-        let mut notes = Vec::with_capacity(expected.min(1024));
+        let mut blocks = Vec::with_capacity(expected.min(1024));
+        let mut prev: Option<CompactBlock> = None;
         for height in start..=end {
             let block = cache
                 .get_compact_block(height)
@@ -789,60 +792,88 @@ impl LightWalletService {
             if let Some(ref p) = prev {
                 check_successor(p, &block)?;
             }
-            let block_notes: Vec<(crate::unifomr::ClueNote, Vec<u8>)> = block
+            blocks.push((height, map(&block)));
+            prev = Some(block);
+        }
+        let last_hash = prev.map(|b| b.hash);
+        let end_hash_after = cache.get_block_hash(end).map_err(cache_status)?;
+        if last_hash != Some(end_hash) || end_hash_after != Some(end_hash) {
+            return Err(Status::aborted("chain tip shifted during OMR clue read"));
+        }
+        Ok((blocks, end_hash))
+    }
+
+    /// Round-2 PIR entry for output `index` of `tx`. An oversized entry is
+    /// stored empty and reported to a client that selects it.
+    #[cfg(feature = "unifomr")]
+    fn pir_entry(
+        block: &CompactBlock,
+        tx: &crate::compact_block::CompactTx,
+        index: usize,
+        output: &crate::compact_block::CompactOutput,
+    ) -> Vec<u8> {
+        crate::unifomr::PirMessage {
+            height: block.height,
+            block_hash: block.hash,
+            prev_hash: block.prev_hash,
+            tx_hash: tx.tx_hash,
+            output_index: index as u32,
+            func_code: output.func_code,
+            coin: output.coin,
+            encrypted_note: output.encrypted_note.clone(),
+            omr_metadata_enc: output.omr_metadata_enc.clone(),
+        }
+        .encode()
+        .unwrap_or_default()
+    }
+
+    /// Round 1: the prepared BFV-NTT clue window for `start..=end` and the
+    /// hash of block `end`, from `clue_windows` or built and cached there.
+    #[cfg(feature = "unifomr")]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn prepared_clue_window(
+        cache: &Cache,
+        clue_windows: &Mutex<ClueWindowCache>,
+        detector: &crate::unifomr::UnifOmrDetector,
+        fhe_pool: &rayon::ThreadPool,
+        start: u32,
+        end: u32,
+    ) -> Result<(Arc<FlattenedClueWindow>, [u8; 32]), Status> {
+        if let Some(end_hash) = cache.get_block_hash(end).map_err(cache_status)?
+            && let Ok(guard) = clue_windows.lock()
+            && let Some(hit) = guard.get(start, end, end_hash)
+        {
+            return Ok((hit, end_hash));
+        }
+        let (notes, end_hash) = Self::read_clue_window(cache, start, end, |block| {
+            block
                 .txs
                 .iter()
                 .flat_map(|tx| {
-                    let block = &block;
                     tx.outputs.iter().enumerate().map(move |(idx, o)| {
-                        // Round-2 PIR entry for this output; an oversized one is
-                        // stored empty and reported to a client that selects it.
-                        let entry = crate::unifomr::PirMessage {
-                            height: block.height,
-                            block_hash: block.hash,
-                            prev_hash: block.prev_hash,
-                            tx_hash: tx.tx_hash,
-                            output_index: idx as u32,
-                            func_code: o.func_code,
-                            coin: o.coin,
-                            encrypted_note: o.encrypted_note.clone(),
-                            omr_metadata_enc: o.omr_metadata_enc.clone(),
-                        }
-                        .encode()
-                        .unwrap_or_default();
                         (
                             crate::unifomr::ClueNote {
                                 omr_clue: o.omr_clue.clone(),
                             },
-                            entry,
+                            Self::pir_entry(block, tx, idx, o),
                         )
                     })
                 })
-                .collect();
-            notes.push((height, block_notes));
-            prev = Some(block);
-        }
-        drop(prev);
-        let end_hash_after = cache
-            .get_block_hash(end)
-            .map_err(cache_status)?
-            .unwrap_or([0u8; 32]);
-        if end_hash != [0u8; 32] && end_hash != end_hash_after {
-            return Err(Status::aborted("chain tip shifted during OMR clue read"));
-        }
+                .collect::<Vec<_>>()
+        })?;
         let (mut messages, mut slot_heights, mut pir_payloads) =
             crate::unifomr::flatten_messages_with(&notes);
         drop(notes);
-        let truncated =
-            crate::unifomr::cap_messages_to_whole_heights(&mut messages, &mut slot_heights)
-                .map_err(|e| {
-                    tracing::warn!(
-                        target: "lightwalletd::server",
-                        "OMR window message cap exceeded ({start}..={end}): {e}"
-                    );
-                    Status::resource_exhausted("OMR window message cap exceeded")
-                })?;
-        pir_payloads.truncate(messages.len());
+        let (kept, truncated) = whole_height_cut(&slot_heights).map_err(|e| {
+            tracing::warn!(
+                target: "lightwalletd::server",
+                "OMR window message cap exceeded ({start}..={end}): {e}"
+            );
+            Status::resource_exhausted("OMR window message cap exceeded")
+        })?;
+        messages.truncate(kept);
+        slot_heights.truncate(kept);
+        pir_payloads.truncate(kept);
         let slot_heights_wire = crate::unifomr::pack_slot_heights(&slot_heights);
         drop(slot_heights);
         let prepared = fhe_pool
@@ -860,15 +891,81 @@ impl LightWalletService {
             truncated,
             pir_payloads: Arc::new(pir_payloads),
         });
-        if end_hash_after != [0u8; 32]
-            && let Ok(mut guard) = clue_windows.lock()
-        {
-            guard.insert(start, end, end_hash_after, Arc::clone(&window));
+        if let Ok(mut guard) = clue_windows.lock() {
+            let bytes = ClueWindowCache::window_bytes(&window);
+            guard.insert(start, end, end_hash, Arc::clone(&window), bytes);
         }
-        Ok(window)
+        Ok((window, end_hash))
     }
 
-    /// Evaluate pre-parsed BFV detection keys using cached `PreparedClueWindow`.
+    /// Round 2: the PIR entries of `start..=end` on the chain whose block
+    /// `end` has `end_hash`, in Round 1's slot order.
+    ///
+    /// Reads a prepared Round-1 window when one is cached, without changing
+    /// that cache. Otherwise reads only the entries (clues are checked, never
+    /// BFV-prepared) and caches them in `pir_windows`.
+    #[cfg(feature = "unifomr")]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn pir_window_payloads(
+        cache: &Cache,
+        clue_windows: &Mutex<ClueWindowCache>,
+        pir_windows: &Mutex<PirPayloadCache>,
+        start: u32,
+        end: u32,
+        end_hash: [u8; 32],
+    ) -> Result<Arc<Vec<Vec<u8>>>, Status> {
+        if let Ok(guard) = clue_windows.lock()
+            && let Some(hit) = guard.get(start, end, end_hash)
+        {
+            return Ok(Arc::clone(&hit.pir_payloads));
+        }
+        if let Ok(guard) = pir_windows.lock()
+            && let Some(hit) = guard.get(start, end, end_hash)
+        {
+            return Ok(hit);
+        }
+        // The same slot rule as flatten_messages_with: one slot per output
+        // whose clue parses and validates.
+        let (entries, read_hash) = Self::read_clue_window(cache, start, end, |block| {
+            block
+                .txs
+                .iter()
+                .flat_map(|tx| {
+                    tx.outputs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| {
+                            !o.omr_clue.is_empty()
+                                && crate::unifomr::validate_unifomr_clue(&o.omr_clue).is_ok()
+                        })
+                        .map(move |(idx, o)| Self::pir_entry(block, tx, idx, o))
+                })
+                .collect::<Vec<_>>()
+        })?;
+        if read_hash != end_hash {
+            return Err(Status::aborted("chain changed during PIR window read"));
+        }
+        let mut slot_heights = Vec::new();
+        let mut payloads = Vec::new();
+        for (height, block_entries) in entries {
+            for entry in block_entries {
+                slot_heights.push(height);
+                payloads.push(entry);
+            }
+        }
+        let (kept, _) = whole_height_cut(&slot_heights)
+            .map_err(|_| Status::resource_exhausted("OMR window message cap exceeded"))?;
+        payloads.truncate(kept);
+        let payloads = Arc::new(payloads);
+        if let Ok(mut guard) = pir_windows.lock() {
+            let bytes = pir_payload_bytes(&payloads);
+            guard.insert(start, end, end_hash, Arc::clone(&payloads), bytes);
+        }
+        Ok(payloads)
+    }
+
+    /// Evaluate pre-parsed BFV detection keys over a padded window, using the
+    /// cached `PreparedClueWindow`.
     #[cfg(feature = "unifomr")]
     #[allow(clippy::result_large_err)]
     pub(super) async fn evaluate_parsed_keys(
@@ -878,7 +975,7 @@ impl LightWalletService {
         end: u32,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<proto::OmrDigestResponse, Status> {
-        reject_oversized_window(start, end)?;
+        let (start, end) = require_padded_block_range(&self.cache, start, end)?;
         let (eval_end, range_complete) = digest_evaluable_end(&self.cache, start, end)?;
         let cache = Arc::clone(&self.cache);
         let clue_windows = Arc::clone(&self.clue_windows);
@@ -886,22 +983,25 @@ impl LightWalletService {
         let network_byte = self.network_byte;
         let started = Instant::now();
         #[allow(clippy::result_large_err)]
-        let (encrypted_digest, truncated, slot_heights_wire) =
+        let (encrypted_digest, truncated, slot_heights_wire, window_end_hash) =
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let detector = crate::unifomr::UnifOmrDetector::new(network_byte).map_err(|e| {
                     tracing::error!(target: "lightwalletd::server", "UnifOMR init error: {e}");
                     Status::internal("UnifOMR detector initialization failed")
                 })?;
-                let window = match eval_end {
-                    Some(eval_end) => Self::cached_flattened_clues_from(
-                        &cache,
-                        &clue_windows,
-                        &detector,
-                        &fhe_pool,
-                        start,
-                        eval_end,
-                    )?,
+                let (window, window_end_hash) = match eval_end {
+                    Some(eval_end) => {
+                        let (window, hash) = Self::prepared_clue_window(
+                            &cache,
+                            &clue_windows,
+                            &detector,
+                            &fhe_pool,
+                            start,
+                            eval_end,
+                        )?;
+                        (window, hash.to_vec())
+                    }
                     None => {
                         let empty_prepared = detector.prepare_window(&[]).map_err(|e| {
                             tracing::error!(
@@ -910,12 +1010,13 @@ impl LightWalletService {
                             );
                             Status::internal("failed to prepare empty UnifOMR window")
                         })?;
-                        Arc::new(FlattenedClueWindow {
+                        let window = Arc::new(FlattenedClueWindow {
                             prepared: Arc::new(empty_prepared),
                             slot_heights_wire: Vec::new(),
                             truncated: false,
                             pir_payloads: Arc::new(Vec::new()),
-                        })
+                        });
+                        (window, Vec::new())
                     }
                 };
                 let digest = fhe_pool
@@ -937,7 +1038,12 @@ impl LightWalletService {
                     .map_err(|e| {
                         Status::invalid_argument(format!("UnifOMR detection error: {e}"))
                     })?;
-                Ok::<_, Status>((digest, window.truncated, window.slot_heights_wire.clone()))
+                Ok::<_, Status>((
+                    digest,
+                    window.truncated,
+                    window.slot_heights_wire.clone(),
+                    window_end_hash,
+                ))
             })
             .await
             .map_err(|e| {
@@ -956,6 +1062,9 @@ impl LightWalletService {
             encrypted_digest,
             complete: range_complete && !truncated,
             slot_heights: slot_heights_wire,
+            // Hash of the last block the digest covered (the request's
+            // end_height unless the cache has a hole). Round 2 echoes it.
+            window_end_hash,
         })
     }
 
@@ -1107,6 +1216,10 @@ impl LightWalletService {
         Ok(DetectionKeyUpload { keys, reservation })
     }
 }
+
+/// Mapped blocks of one window, by height, and the hash of its last block.
+#[cfg(feature = "unifomr")]
+pub(super) type ClueWindowRead<T> = (Vec<(u32, T)>, [u8; 32]);
 
 #[cfg(feature = "unifomr")]
 pub(super) struct DetectionKeyUpload {

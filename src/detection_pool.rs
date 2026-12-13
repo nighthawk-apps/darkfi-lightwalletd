@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 /// Concurrent pooled handles. Expired rows are removed on insert and on lookup.
 pub const MAX_DETECTION_KEY_HANDLES: usize = 4096;
 
-/// Retained parsed key bytes across all handles. One UnifOMR v2 parsed key is
+/// Retained parsed key bytes across all handles. One UnifOMR parsed key is
 /// ~64 MiB (~30 MiB on the wire), so the handle cap alone would allow hundreds
 /// of GiB. A full pool evicts LRU entries or falls back to per-request digests.
 pub const MAX_DETECTION_POOL_BYTES: u64 = 8 << 30;
@@ -38,7 +38,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
 pub const MAX_DETECTION_HANDLES_PER_PEER: usize = 2;
 
-/// Approximate parsed RAM size of one UnifOMR v2 detection key (~64 MiB).
+/// Approximate parsed RAM size of one UnifOMR detection key (~64 MiB).
 #[cfg(feature = "unifomr")]
 pub const ESTIMATED_PARSED_KEY_BYTES: u64 = 64 * 1024 * 1024;
 

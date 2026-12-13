@@ -2,11 +2,11 @@
 
 **Current product (Android 3.3.00, iOS 3.3.00, desktop 3.3.0, Moonshine 3.2.10, lightwalletd 0.3.21, `blackhawk` 0.4.5):** wallet sync is padded trial decryption. This document describes the experimental `unifomr` server build and the opt-in client flag (`unifomr-v2`, proto `3.0.0`). The default lightwalletd binary does not advertise UnifOMR. Android and iOS network privacy defaults to Nym (its free quota suits small mobile transactions). Moonshine and desktop default to Tor. DarkFi pin `679d20f54`, Arti 0.49.
 
-**Active crypto profile:** paper Table-1 **Param2** (ePrint 2026/910) UnifOMR v2:
+**Active crypto profile:** paper Table-1 **Param2** (ePrint 2026/910) UnifOMR:
 discrete Gaussian σ=0.5 errors, single 60-bit `Q_0` seeded raw-NTT det-keys (`~30.03 MiB`), `40 KiB` mod-switched digests, all ℓ=2 plaintext bits
 evaluated, `r′ = 149`, and fixed-shape message PIR (`FetchPirMessages`).
 
-**Transport profile:** `RegisterDetectionKey` uses client-side streaming (chunked) to avoid gRPC single-message limits on ~30 MiB v2 keys.
+**Transport profile:** `RegisterDetectionKey` uses client-side streaming (chunked) to avoid gRPC single-message limits on ~30 MiB keys.
 
 **Archived MVP profile:** see [`unifomr_mvp_archive.md`](./unifomr_mvp_archive.md) (fork reference; constants are not kept in source).
 
@@ -73,7 +73,7 @@ discrete Gaussian σ=0.5, `‖u‖₀ = h/2 = 40`, `‖s‖₀ = h = 80` ⇒ σ_
 
 These are independent of Table-1 parameters:
 
-- UnifOMR v2 only (single scheme `unifomr-v2`; no legacy fallback)
+- UnifOMR only (single scheme `unifomr-v2`; no legacy fallback)
 - Detection-key count cap (**16**)
 - Per-peer OMR / clue rate limits
 - Hard gRPC / detection-key **size ceilings** (raised for Param2 keys; still enforced)
@@ -110,7 +110,7 @@ per-height OR). The remaining deviations from the paper are:
 | BFV moduli sizes | single 60-bit `Q_0` for OMR (`[32, 28]` for Batch PIR) |
 | `R_PRIME` (`r′`) | **149** (paper value, active) |
 
-Detection keys under UnifOMR v2 (`D=4096`, single 60-bit `Q_0`, seeded raw-NTT, `n=1024`) measure
+Detection keys under UnifOMR (`D=4096`, single 60-bit `Q_0`, seeded raw-NTT, `n=1024`) measure
 **~30.03 MiB** on the wire (`~64 MiB` parsed NTT RAM). `RegisterDetectionKey` uses
 client-side streaming to split this into ~1 MiB chunks. The per-key cap (`MAX_DETECTION_KEY_BYTES`) is **40 MiB** and the total multi-key cap (`MAX_DETECTION_KEYS_TOTAL_BYTES`) is **80 MiB**.
 
@@ -137,7 +137,7 @@ and response sizes depend only on the window's message count. A pertinent
 output larger than the PIR entry bound is reported as an error (sync fails
 closed and suggests `--force-trial`); no fallback request reveals the match.
 
-**Wire compatibility note:** the UnifOMR v2 wire format (`crates/blackhawk-unifomr/WIRE.md`),
+**Wire compatibility note:** the UnifOMR wire format (`crates/blackhawk-unifomr/WIRE.md`),
 `OmrDigestResponse.slot_heights`, `omit_omr_clues`, `FetchPirMessages`, and `GetClueKeyBucket` are lockstep
 changes — server and clients must be deployed from the same revision. Wallets ship this layout
 with proto `3.0.0` (`unifomr-v2`).

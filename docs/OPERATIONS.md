@@ -140,7 +140,7 @@ du -sh ~/Library/Logs/darkfi ~/.local/share/darkfi/* ~/GitHub/*/target 2>/dev/nu
 Safe cleanup targets when reclaiming space:
 - Stale Rust debug build directories (`~/GitHub/*/target/debug`) and old Xcode `DerivedData`.
 - Rotated / stale log files under `~/Library/Logs/darkfi/`.
-- **Never** delete live `darkfid` data or `~/.local/share/darkfi/lightwalletd_cache/testnet` while the service is running. If `lightwalletd_cache` must be rebuilt from scratch, stop `org.darkfi.lightwalletd` first, remove the cache directory, and restart (compact blocks rebuild automatically from `darkfid`; clue public keys and the directory attestation key will reset).
+- **Never** delete live `darkfid` data or `~/.local/share/darkfi/lightwalletd_cache/testnet` while the service is running. If `lightwalletd_cache` must be rebuilt from scratch, stop `org.darkfi.lightwalletd` first, remove the cache directory, and restart (compact blocks rebuild automatically from `darkfid`; registered clue public keys are lost, and wallets register them again on their next session).
 
 ---
 

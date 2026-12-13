@@ -613,9 +613,9 @@ fn test_clue_public_key_roundtrip_strips_u64_version() {
     let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
 
     let payment_pk = [0x11u8; 32];
-    // Realistic UnifOMR wire length (n=1024 → 4 + 16*1024); pattern must
-    // not accidentally equal a 4-byte-strip mis-read of version||key.
-    let clue_pk: Vec<u8> = (0..16_388u32).map(|i| (i % 251) as u8).collect();
+    // UnifOMR clue public key wire length; the pattern must not equal a
+    // mis-read of the row header.
+    let clue_pk: Vec<u8> = (0..2_596u32).map(|i| (i % 251) as u8).collect();
     let key_version = 1_785_630_000u64; // LE: low 4 nonzero, high 4 zero
     let proof = vec![0xABu8; 64];
 
@@ -1131,4 +1131,326 @@ fn reconcile_rebuilds_unreadable_tip_merkle_tree() {
         reopened.get_tip_tree_state().unwrap().unwrap(),
         expected_tip
     );
+}
+
+/// `count` distinct payment keys in directory bucket `bucket`.
+fn payment_keys_in_bucket(bucket: u32, count: usize, tag: u8) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(count);
+    let mut i = 0u64;
+    while out.len() < count {
+        i += 1;
+        let mut h = blake3::Hasher::new();
+        h.update(&[tag]);
+        h.update(&i.to_le_bytes());
+        let key = *h.finalize().as_bytes();
+        if crate::clue_ownership::clue_key_bucket(&key) == bucket {
+            out.push(key);
+        }
+    }
+    out
+}
+
+const T0: u64 = 1_800_000_000;
+
+/// Store `keys` from `start` on, at most the per-bucket rate per window.
+fn fill_bucket(cache: &Cache, keys: &[[u8; 32]], start: u64) -> u64 {
+    let per_window = CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize;
+    let mut at = start;
+    for (i, key) in keys.iter().enumerate() {
+        at = start + (i / per_window) as u64 * CLUE_BUCKET_RATE_WINDOW_SECS;
+        cache
+            .store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], at)
+            .unwrap();
+    }
+    at
+}
+
+#[test]
+fn clue_bucket_admits_a_bounded_number_of_new_keys_per_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let limit = CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize;
+    let keys = payment_keys_in_bucket(3, limit + 2, 0x01);
+    for key in &keys[..limit] {
+        cache
+            .store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], T0)
+            .unwrap();
+    }
+    let err = cache
+        .store_clue_public_key_at(&keys[limit], &[1; 8], 1, &[2; 4], T0 + 10)
+        .unwrap_err();
+    assert!(
+        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("too fast")),
+        "{err:?}"
+    );
+    // Refreshes and rotations of registered keys are not new keys.
+    cache
+        .store_clue_public_key_at(&keys[0], &[1; 8], 1, &[3; 4], T0 + 11)
+        .unwrap();
+    cache
+        .store_clue_public_key_at(&keys[1], &[9; 8], 2, &[3; 4], T0 + 12)
+        .unwrap();
+    // Another bucket has its own budget.
+    let elsewhere = payment_keys_in_bucket(4, 1, 0x02);
+    cache
+        .store_clue_public_key_at(&elsewhere[0], &[1; 8], 1, &[2; 4], T0 + 13)
+        .unwrap();
+    // The next window admits new keys again.
+    cache
+        .store_clue_public_key_at(
+            &keys[limit],
+            &[1; 8],
+            1,
+            &[2; 4],
+            T0 + CLUE_BUCKET_RATE_WINDOW_SECS,
+        )
+        .unwrap();
+    assert_eq!(cache.list_clue_bucket(3).unwrap().len(), limit + 1);
+}
+
+#[test]
+fn clue_bucket_full_of_fresh_keys_refuses_then_evicts_the_stalest() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let max = crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES;
+    let keys = payment_keys_in_bucket(9, max + 2, 0x03);
+    let last = fill_bucket(&cache, &keys[..max], T0);
+    let now = last + CLUE_BUCKET_RATE_WINDOW_SECS;
+    let err = cache
+        .store_clue_public_key_at(&keys[max], &[1; 8], 1, &[2; 4], now)
+        .unwrap_err();
+    assert!(
+        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("bucket is full")),
+        "{err:?}"
+    );
+    assert_eq!(cache.list_clue_bucket(9).unwrap().len(), max);
+
+    // The first window's keys are refreshed, so they are not the stalest.
+    for key in &keys[..CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize] {
+        cache
+            .store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], now)
+            .unwrap();
+    }
+    // One second before the second window's keys turn stale, nothing fits.
+    let per_window = CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize;
+    let stale_at = T0 + CLUE_BUCKET_RATE_WINDOW_SECS + CLUE_KEY_STALE_SECS;
+    assert!(matches!(
+        cache.store_clue_public_key_at(&keys[max], &[1; 8], 1, &[2; 4], stale_at - 1),
+        Err(ClueStoreError::Exhausted(_))
+    ));
+    // Then one of them makes room.
+    cache
+        .store_clue_public_key_at(&keys[max], &[1; 8], 1, &[2; 4], stale_at)
+        .unwrap();
+    let rows = cache.list_clue_bucket(9).unwrap();
+    assert_eq!(rows.len(), max);
+    assert!(rows.iter().any(|r| r.0 == keys[max]));
+    let gone: Vec<_> = keys[..max]
+        .iter()
+        .filter(|k| cache.get_clue_public_key_entry(k).unwrap().is_none())
+        .collect();
+    assert_eq!(gone.len(), 1);
+    assert!(
+        keys[per_window..2 * per_window].contains(gone[0]),
+        "the least recently refreshed stale row is evicted"
+    );
+    assert_eq!(cache.clue_pubkey_count(), max);
+}
+
+#[test]
+fn clue_registry_full_evicts_only_stale_keys_from_the_same_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    cache.set_max_clue_pubkey_entries(2);
+    let a = payment_keys_in_bucket(10, 2, 0x04);
+    let b = payment_keys_in_bucket(11, 1, 0x05);
+    let c = payment_keys_in_bucket(12, 1, 0x06);
+    cache
+        .store_clue_public_key_at(&a[0], &[1; 8], 1, &[2; 4], T0)
+        .unwrap();
+    cache
+        .store_clue_public_key_at(&b[0], &[1; 8], 1, &[2; 4], T0)
+        .unwrap();
+    let err = cache
+        .store_clue_public_key_at(&a[1], &[1; 8], 1, &[2; 4], T0 + 60)
+        .unwrap_err();
+    assert!(
+        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("registry is full")),
+        "{err:?}"
+    );
+    let later = T0 + CLUE_KEY_STALE_SECS;
+    // Bucket 12 holds nothing to evict.
+    assert!(matches!(
+        cache.store_clue_public_key_at(&c[0], &[1; 8], 1, &[2; 4], later),
+        Err(ClueStoreError::Exhausted(_))
+    ));
+    // Bucket 10 evicts its own stale key, never bucket 11's.
+    cache
+        .store_clue_public_key_at(&a[1], &[1; 8], 1, &[2; 4], later)
+        .unwrap();
+    assert!(cache.get_clue_public_key_entry(&a[0]).unwrap().is_none());
+    assert!(cache.get_clue_public_key_entry(&a[1]).unwrap().is_some());
+    assert!(cache.get_clue_public_key_entry(&b[0]).unwrap().is_some());
+    assert_eq!(cache.clue_pubkey_count(), 2);
+}
+
+#[test]
+fn concurrent_clue_registrations_never_overfill_a_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let max = crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES;
+    let free = 24usize;
+    let racers = 48usize;
+    let keys = payment_keys_in_bucket(77, max - free + racers, 0x07);
+    let last = fill_bucket(&cache, &keys[..max - free], T0);
+    let now = last + CLUE_BUCKET_RATE_WINDOW_SECS;
+    let barrier = std::sync::Barrier::new(racers);
+    let granted = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for key in &keys[max - free..] {
+            let (cache, barrier, granted) = (&cache, &barrier, &granted);
+            scope.spawn(move || {
+                barrier.wait();
+                match cache.store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], now) {
+                    Ok(()) => {
+                        granted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(ClueStoreError::Exhausted(_)) => {}
+                    Err(e) => panic!("unexpected error: {e}"),
+                }
+            });
+        }
+    });
+    assert_eq!(granted.load(Ordering::Relaxed), free);
+    assert_eq!(cache.list_clue_bucket(77).unwrap().len(), max);
+    assert_eq!(
+        cache
+            .omr_clue_pubkeys
+            .scan_prefix(77u16.to_be_bytes())
+            .count(),
+        max
+    );
+    assert_eq!(cache.clue_pubkey_count(), max);
+}
+
+#[test]
+fn malformed_clue_rows_are_replaced_and_evicted_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let keys = payment_keys_in_bucket(5, 2, 0x08);
+    let mut row_key = 5u16.to_be_bytes().to_vec();
+    row_key.extend_from_slice(&keys[0]);
+    cache.omr_clue_pubkeys.insert(&row_key, &[0xFF; 7]).unwrap();
+    cache.clue_pubkey_count.store(1, Ordering::Relaxed);
+    assert!(cache.list_clue_bucket(5).unwrap().is_empty());
+    assert!(cache.get_clue_public_key_entry(&keys[0]).unwrap().is_none());
+
+    // With the directory full, a new key in the bucket evicts the malformed row.
+    cache.set_max_clue_pubkey_entries(1);
+    cache
+        .store_clue_public_key_at(&keys[1], &[1; 8], 1, &[2; 4], T0)
+        .unwrap();
+    assert!(cache.omr_clue_pubkeys.get(&row_key).unwrap().is_none());
+    assert_eq!(cache.list_clue_bucket(5).unwrap().len(), 1);
+
+    // The registered key's own malformed row is replaced in place.
+    let mut own = 5u16.to_be_bytes().to_vec();
+    own.extend_from_slice(&keys[1]);
+    cache.omr_clue_pubkeys.insert(&own, &[0xFF; 7]).unwrap();
+    cache
+        .store_clue_public_key_at(&keys[1], &[4; 8], 1, &[5; 4], T0 + 1)
+        .unwrap();
+    let (version, proof, clue) = cache.get_clue_public_key_entry(&keys[1]).unwrap().unwrap();
+    assert_eq!((version, proof, clue), (1, vec![5; 4], vec![4; 8]));
+}
+
+/// A v0.3.21 directory row: `key_version u64 LE || proof_len u32 LE ||
+/// ownership_proof || clue_pk`, with no magic and no refresh time.
+fn legacy_clue_row(key_version: u64, proof: &[u8], clue_pk: &[u8]) -> Vec<u8> {
+    let mut row = key_version.to_le_bytes().to_vec();
+    row.extend_from_slice(&(proof.len() as u32).to_le_bytes());
+    row.extend_from_slice(proof);
+    row.extend_from_slice(clue_pk);
+    row
+}
+
+#[test]
+fn legacy_clue_directory_tree_is_dropped_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let keys = payment_keys_in_bucket(21, 3, 0x09);
+    {
+        let db = reopen_sled(path);
+        let legacy = db.open_tree(LEGACY_OMR_CLUE_PUBKEYS_TREE).unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            let mut row_key = 21u16.to_be_bytes().to_vec();
+            row_key.extend_from_slice(key);
+            legacy
+                .insert(
+                    row_key,
+                    legacy_clue_row(i as u64 + 1, &[2; 64], &[1; 2_596]),
+                )
+                .unwrap();
+        }
+        assert_eq!(legacy.len(), keys.len());
+        db.flush().unwrap();
+    }
+
+    let cache = reopen_cache(path);
+    let legacy_name: &[u8] = LEGACY_OMR_CLUE_PUBKEYS_TREE.as_bytes();
+    assert!(
+        !cache
+            .db
+            .tree_names()
+            .iter()
+            .any(|name| name.as_ref() == legacy_name),
+        "the legacy tree is dropped"
+    );
+    assert_eq!(cache.clue_pubkey_count(), 0);
+    assert!(cache.omr_clue_pubkeys.is_empty());
+    assert!(cache.list_clue_bucket(21).unwrap().is_empty());
+    for key in &keys {
+        assert!(cache.get_clue_public_key_entry(key).unwrap().is_none());
+    }
+
+    // The v2 tree is kept across a restart.
+    cache
+        .store_clue_public_key_at(&keys[0], &[1; 8], 1, &[2; 4], T0)
+        .unwrap();
+    assert_eq!(cache.clue_pubkey_count(), 1);
+    drop(cache);
+    let cache = reopen_cache(path);
+    assert_eq!(cache.clue_pubkey_count(), 1);
+    assert_eq!(cache.list_clue_bucket(21).unwrap().len(), 1);
+}
+
+#[test]
+fn clue_rows_need_magic_and_a_nonzero_version() {
+    let row = encode_clue_row(7, T0, &[2; 4], &[1; 8]);
+    assert_eq!(&row[..4], CLUE_ROW_MAGIC);
+    let parsed = parse_clue_row(&row).unwrap();
+    assert_eq!(
+        (
+            parsed.key_version,
+            parsed.refreshed_unix,
+            parsed.ownership_proof,
+            parsed.clue_pk
+        ),
+        (7, T0, &[2u8; 4][..], &[1u8; 8][..])
+    );
+
+    // The v0.3.21 layout: 12-byte header, no magic.
+    assert!(parse_clue_row(&legacy_clue_row(7, &[2; 64], &[1; 2_596])).is_none());
+    // The v2 layout without its magic.
+    assert!(parse_clue_row(&row[4..]).is_none());
+    // Another magic.
+    let mut other = row.clone();
+    other[..4].copy_from_slice(b"CLD1");
+    assert!(parse_clue_row(&other).is_none());
+    // Truncated rows.
+    assert!(parse_clue_row(&[]).is_none());
+    assert!(parse_clue_row(CLUE_ROW_MAGIC).is_none());
+    assert!(parse_clue_row(&row[..4 + 20]).is_none());
+    // key_version 0.
+    assert!(parse_clue_row(&encode_clue_row(0, T0, &[2; 4], &[1; 8])).is_none());
 }

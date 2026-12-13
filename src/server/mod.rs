@@ -34,6 +34,8 @@ use tonic::{Request, Response, Status};
 #[cfg_attr(not(feature = "unifomr"), allow(unused_imports))]
 use crate::detection_pool::{self, DetectionKeyPool, PoolReject, PooledDetectionKey};
 
+#[cfg(feature = "unifomr")]
+use crate::cache::ClueStoreError;
 use crate::{
     cache::Cache,
     compact_block::CompactBlock,

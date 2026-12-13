@@ -33,8 +33,10 @@ required-features = ["unifomr"]
 # calls. Experimental UnifOMR is opt-in:
 #   cargo build --features unifomr
 default = []
-# Enable UnifOMR (GetUnifOmrDigest + FetchPirBatch). Not part of the default binary.
-unifomr = ["dep:blackhawk-unifomr", "dep:fhe", "dep:fhe-traits", "dep:rayon", "dep:async-stream"]
+# Enable UnifOMR: RegisterDetectionKey + GetUnifOmrDigestFromPool (Round 1),
+# FetchPirMessages (Round 2), and the RegisterCluePublicKey / GetClueKeyBucket
+# clue-key directory. Not part of the default binary.
+unifomr = ["dep:blackhawk-unifomr", "dep:fhe", "dep:fhe-traits", "dep:rayon"]
 # Enable live testnet 0.3 integration tests (requires running darkfid + lightwalletd).
 #   cargo test --features testnet-e2e
 testnet-e2e = []
@@ -85,7 +87,6 @@ rayon = { version = "1.12", optional = true }
 rand = "0.9.4"
 tokio-stream = "0.1.18"
 bincode = "1.3"
-async-stream = { version = "0.3.6", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

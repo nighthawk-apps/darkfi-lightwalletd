@@ -3,8 +3,8 @@
 #
 # Cases (checklist):
 #   both / recv_only — receiver clue PK registered → UnifOMR clue
-#   send_only / neither — receiver NOT registered → decoy PK (no registration leak)
-#   GetUnifOmrDigest decrypt round-trip
+#   send_only / neither — receiver NOT registered → absent from its bucket (no clue)
+#   GetUnifOmrDigestFromPool decrypt round-trip + FetchPirMessages
 #
 # Also runs mobile FFI UnifOMR unit parity (iOS + Android trees).
 #

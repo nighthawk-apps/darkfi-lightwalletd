@@ -219,7 +219,7 @@ fn default_max_tx_bytes() -> usize {
 }
 
 fn default_request_timeout_s() -> u64 {
-    // 5 minutes leaves plenty of headroom for UnifOMR v2 / streaming PIR over Tor.
+    // 5 minutes leaves plenty of headroom for UnifOMR key uploads and message PIR over Tor.
     300
 }
 

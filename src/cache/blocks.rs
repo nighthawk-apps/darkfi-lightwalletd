@@ -17,6 +17,19 @@ impl Cache {
         let merkle_snapshots = db.open_tree(MERKLE_SNAPSHOTS_TREE)?;
         let omr_clue_hints = db.open_tree(OMR_CLUE_HINTS_TREE)?;
         let omr_clue_hint_meta = db.open_tree(OMR_CLUE_HINT_META_TREE)?;
+        // Pre-v2 directory rows have another layout. Drop them before the v2
+        // tree is opened and counted. Wallets must register their keys again.
+        match db.drop_tree(LEGACY_OMR_CLUE_PUBKEYS_TREE) {
+            Ok(true) => info!(
+                target: "lightwalletd::cache",
+                "Dropped legacy clue-key directory tree {LEGACY_OMR_CLUE_PUBKEYS_TREE}"
+            ),
+            Ok(false) => {}
+            Err(e) => warn!(
+                target: "lightwalletd::cache",
+                "Failed to drop legacy clue-key directory tree {LEGACY_OMR_CLUE_PUBKEYS_TREE}: {e}"
+            ),
+        }
         let omr_clue_pubkeys = db.open_tree(OMR_CLUE_PUBKEYS_TREE)?;
         let omr_metadata_enc = db.open_tree(OMR_METADATA_ENC_TREE)?;
         let omr_metadata_enc_meta = db.open_tree(OMR_METADATA_ENC_META_TREE)?;
@@ -43,6 +56,9 @@ impl Cache {
             }),
             omr_hint_sweep_unix: AtomicU64::new(0),
             clue_pubkey_count: AtomicUsize::new(0),
+            clue_buckets: (0..crate::clue_ownership::CLUE_BUCKET_COUNT)
+                .map(|_| Mutex::new(ClueBucketState::default()))
+                .collect(),
             max_clue_pubkey_entries: AtomicUsize::new(MAX_CLUE_PUBKEY_ENTRIES),
             omr_metadata_enc_count: AtomicUsize::new(0),
             max_omr_metadata_enc_entries: AtomicUsize::new(MAX_OMR_METADATA_ENC_ENTRIES),
@@ -71,8 +87,7 @@ impl Cache {
 
     /// Drop compact blocks and the indexes rebuilt from them.
     ///
-    /// Clue registrations and the directory attestation key stay. The poller
-    /// refills blocks from darkfid.
+    /// Clue-key registrations stay. The poller refills blocks from darkfid.
     pub fn clear_derived_block_cache(&self) -> Result<()> {
         fn io(e: sled::Error) -> LightWalletError {
             LightWalletError::CacheError(format!("clear derived cache: {e}"))
@@ -581,8 +596,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Reserve one `omr_metadata_enc` slot. Same compare-exchange admission as
-    /// [`Self::store_clue_public_key`].
+    /// Reserve one `omr_metadata_enc` slot (compare-exchange against the cap).
     pub(super) fn reserve_omr_metadata_enc_slot(&self) -> Result<()> {
         let cap = self.max_omr_metadata_enc_entries.load(Ordering::Relaxed);
         let mut cur = self.omr_metadata_enc_count.load(Ordering::Acquire);

@@ -68,7 +68,10 @@ pub(super) const OMR_CLUE_HINTS_TREE: &str = "lightwalletd_omr_clue_hints";
 pub(super) const OMR_CLUE_HINT_META_TREE: &str = "lightwalletd_omr_clue_hint_meta";
 /// `bucket (u16 BE) || payment_pubkey` → registration. The bucket prefix lets
 /// GetClueKeyBucket list one bucket with a prefix scan.
-pub(super) const OMR_CLUE_PUBKEYS_TREE: &str = "lightwalletd_omr_clue_key_buckets";
+pub(super) const OMR_CLUE_PUBKEYS_TREE: &str = "lightwalletd_omr_clue_key_buckets_v2";
+/// Clue-key directory rows from v0.3.21 and earlier, with a 12-byte header and
+/// no magic prefix. [`Cache::new`] drops this tree on open.
+pub(super) const LEGACY_OMR_CLUE_PUBKEYS_TREE: &str = "lightwalletd_omr_clue_key_buckets";
 pub(super) const OMR_METADATA_ENC_TREE: &str = "lightwalletd_omr_metadata_enc";
 pub(super) const OMR_METADATA_ENC_META_TREE: &str = "lightwalletd_omr_metadata_enc_meta";
 
@@ -80,6 +83,55 @@ pub type ClueBucketEntry = ([u8; 32], u64, Vec<u8>, Vec<u8>);
 
 /// Hard cap on registered entries in `omr_clue_pubkeys` to bound sled disk growth.
 pub const MAX_CLUE_PUBKEY_ENTRIES: usize = 100_000;
+
+/// A clue-key registration not refreshed for this long is stale.
+///
+/// When a new payment key finds its bucket (or the whole directory) full, the
+/// least recently refreshed entry of that bucket is evicted if it is stale.
+/// Fresher entries are never evicted: the registration fails as full instead.
+/// Payment keys are free to generate, so without eviction a bucket filled once
+/// would refuse every later recipient in it for good.
+pub const CLUE_KEY_STALE_SECS: u64 = 7 * 86_400;
+
+/// New payment keys one directory bucket admits per
+/// [`CLUE_BUCKET_RATE_WINDOW_SECS`]. Refreshes and key rotations of an
+/// already registered payment key are not counted. Filling an empty bucket
+/// takes at least 1024 / 64 windows (16 hours).
+pub const CLUE_BUCKET_NEW_KEYS_PER_WINDOW: u32 = 64;
+
+/// Length of the per-bucket new-key window.
+pub const CLUE_BUCKET_RATE_WINDOW_SECS: u64 = 3_600;
+
+/// Why [`Cache::store_clue_public_key`] did not store a registration.
+#[derive(Debug, thiserror::Error)]
+pub enum ClueStoreError {
+    /// Malformed, stale, or conflicting registration.
+    #[error("{0}")]
+    Rejected(String),
+    /// No room: the bucket or the directory is full of fresh entries, or the
+    /// bucket's new-key budget for this window is spent.
+    #[error("{0}")]
+    Exhausted(&'static str),
+    /// Storage failure.
+    #[error(transparent)]
+    Cache(#[from] LightWalletError),
+}
+
+impl From<sled::Error> for ClueStoreError {
+    fn from(e: sled::Error) -> Self {
+        Self::Cache(e.into())
+    }
+}
+
+/// New-key admission for one clue-directory bucket. Its mutex also
+/// serializes every write to the bucket.
+#[derive(Default)]
+pub(super) struct ClueBucketState {
+    /// Unix seconds the current new-key window started.
+    pub(super) window_start: u64,
+    /// New payment keys admitted in the current window.
+    pub(super) new_keys: u32,
+}
 
 /// Hard cap on pending `omr_metadata_enc` rows. Same order as
 /// [`MAX_CLUE_PUBKEY_ENTRIES`]. A new tx hash is refused when the registry is
@@ -154,7 +206,9 @@ pub struct Cache {
     pub(super) omr_clue_hints: sled::Tree,
     /// Parallel tree: tx_hash → u64 LE unix timestamp when the hint was stored (S21).
     pub(super) omr_clue_hint_meta: sled::Tree,
-    /// UnifOMR clue public keys: payment_pubkey (32) → serialized pk_clue
+    /// UnifOMR clue-key directory: `bucket (u16 BE) || payment_pubkey` →
+    /// `"CLD2" || key_version u64 LE || refreshed_unix u64 LE ||
+    /// proof_len u32 LE || ownership_proof || clue_pk`.
     pub(super) omr_clue_pubkeys: sled::Tree,
     /// Pending recipient-encrypted OMR metadata: tx_hash (32) → [output_index:u32 LE] || enc_bytes
     pub(super) omr_metadata_enc: sled::Tree,
@@ -167,8 +221,11 @@ pub struct Cache {
     pub(super) tip_tree: Mutex<LiveTipTree>,
     /// Unix seconds of the last full OMR clue-hint meta scan.
     pub(super) omr_hint_sweep_unix: AtomicU64,
-    /// Approximate live entry count in `omr_clue_pubkeys` (avoids O(N) sled scans on insert).
+    /// Live entry count in `omr_clue_pubkeys` (avoids O(N) sled scans on insert).
     pub(super) clue_pubkey_count: AtomicUsize,
+    /// One lock per clue-directory bucket, indexed by bucket number. Held for
+    /// the whole check, eviction, and insert of a registration.
+    pub(super) clue_buckets: Box<[Mutex<ClueBucketState>]>,
     /// Maximum number of distinct payment pubkeys permitted in `omr_clue_pubkeys`.
     pub(super) max_clue_pubkey_entries: AtomicUsize,
     /// Approximate live entry count in `omr_metadata_enc`.

@@ -27,8 +27,8 @@ pub const CLUE_BUCKET_COUNT: u32 = 1 << CLUE_BUCKET_BITS;
 pub const MAX_CLUE_BUCKET_ENTRIES: usize = 1024;
 
 /// Directory bucket of a payment public key; matches
-/// `blackhawk_unifomr::clue_key_bucket` (kept here because registration also
-/// runs in builds without the `unifomr` feature).
+/// `blackhawk_unifomr::clue_key_bucket` (kept here because the clue cache and
+/// `GetClueKeyBucket` also build without the `unifomr` feature).
 pub fn clue_key_bucket(payment_pubkey: &[u8; 32]) -> u32 {
     let mut h = blake3::Hasher::new();
     h.update(b"DarkFi-UnifOMR-ClueBucket-v1");

@@ -6,8 +6,10 @@ UnifOMR-only (`scheme=0x05`).
 
 - UnifOMR detection keys are fresh BFV ciphertexts each request; ciphertext
   bytes differ even for the same wallet.
-- Clue-directory lookups always return `found=true` with fixed-length decoys
-  and a timing pad so registration status does not leak.
+- Clue-key lookups (`GetClueKeyBucket`) return a whole 8-bit bucket of
+  recipient-signed entries, so the server learns the bucket, not the
+  recipient. There are no decoys: an unregistered recipient is absent and
+  the sender sends without a clue.
 
 ## Timing / size padding
 
@@ -20,7 +22,8 @@ UnifOMR-only (`scheme=0x05`).
 
 1. Attempt UnifOMR via `GetUnifOmrDigestFromPool` + `FetchPirMessages`.
 2. On OMR miss / failure threshold → trial decrypt compact blocks from
-   lightwalletd (not darkfid). This covers decoy-directory recipients.
+   lightwalletd (not darkfid). This covers recipients with no registered
+   clue key.
 3. Direct `darkfid.scan_blocks` is disabled on the mobile production path.
 
 ## At-rest notes

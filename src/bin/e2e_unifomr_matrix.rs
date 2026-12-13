@@ -39,7 +39,7 @@ fn fail(name: &str, detail: &str) {
 }
 
 async fn connect(url: &str) -> Result<Client, String> {
-    // UnifOMR v2 detection keys are ~30 MiB on the wire; raise tonic defaults (4 MiB).
+    // UnifOMR detection keys are ~30 MiB on the wire; raise tonic defaults (4 MiB).
     const MAX_MSG: usize = 160 * 1024 * 1024;
     let mut endpoint = tonic::transport::Endpoint::from_shared(url.to_string())
         .map_err(|e| format!("endpoint: {e}"))?
@@ -199,6 +199,12 @@ async fn digest_and_pir(client: &mut Client, wallet: &[u8; 32], network: u8) {
         pass("PIR skipped: window has no clue-carrying outputs");
         return;
     }
+    if digest.window_end_hash.len() != 32 {
+        return fail(
+            "digest window_end_hash",
+            &format!("{} bytes, expected 32", digest.window_end_hash.len()),
+        );
+    }
     let pir = match BatchPirClient::from_wallet(wallet, network) {
         Ok(p) => p,
         Err(e) => return fail("BatchPirClient", &e),
@@ -215,6 +221,7 @@ async fn digest_and_pir(client: &mut Client, wallet: &[u8; 32], network: u8) {
                 start_height: start,
                 end_height: tip,
                 query_ciphertexts: queries,
+                expected_end_hash: digest.window_end_hash.clone(),
             })
             .await
         {

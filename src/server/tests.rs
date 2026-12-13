@@ -357,14 +357,28 @@ async fn checkpoint_snapshot_at_or_below_birthday_and_tree_state_miss() {
 async fn pool_digest_missing_and_expired_handles_are_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    cache.insert_compact_block(&test_block(1023, 0)).unwrap();
     let (svc, _) = test_service(cache);
+
+    // An unpadded range is refused before the handle is looked up.
+    let unpadded = DarkFiLightWallet::get_unif_omr_digest_from_pool(
+        &svc,
+        Request::new(proto::PoolDigestRequest {
+            handle: vec![9u8; 32],
+            start_height: 0,
+            end_height: 10,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unpadded.code(), tonic::Code::InvalidArgument);
 
     let missing = DarkFiLightWallet::get_unif_omr_digest_from_pool(
         &svc,
         Request::new(proto::PoolDigestRequest {
             handle: vec![9u8; 32],
             start_height: 0,
-            end_height: 10,
+            end_height: 1023,
         }),
     )
     .await
@@ -404,7 +418,7 @@ async fn pool_digest_missing_and_expired_handles_are_not_found() {
         Request::new(proto::PoolDigestRequest {
             handle: handle.to_vec(),
             start_height: 0,
-            end_height: 10,
+            end_height: 1023,
         }),
     )
     .await
@@ -614,7 +628,8 @@ fn clue_window_cache_keeps_notes_not_digest_bytes() {
         pir_payloads: Arc::new(vec![vec![1, 2, 3]]),
     });
     let hash = [7u8; 32];
-    cache.insert(0, 1023, hash, Arc::clone(&window));
+    let bytes = ClueWindowCache::window_bytes(&window);
+    cache.insert(0, 1023, hash, Arc::clone(&window), bytes);
     let hit = cache.get(0, 1023, hash).unwrap();
     assert!(Arc::ptr_eq(&hit, &window));
     assert_eq!(hit.prepared.message_count(), 1);
@@ -1027,6 +1042,38 @@ fn confirm_connection_error_keeps_pre_broadcast_rows() {
 }
 
 /// Reads `tx.broadcast`, then closes without a reply (darkfid may have taken the tx).
+/// A primary clue (output 0) and one extra clue (output 1) for
+/// SendTransaction. Valid UnifOMR clues in `unifomr` builds; elsewhere the
+/// server cannot validate clues and must store none.
+fn send_clues() -> (Vec<u8>, Vec<proto::OutputOmrClue>) {
+    #[cfg(feature = "unifomr")]
+    let (primary, extra) = {
+        let (_, pk) = crate::unifomr::clue_keypair_from_wallet(&[0x42u8; 32], 0x01).unwrap();
+        let mut rng = rand::rng();
+        (
+            crate::unifomr::serialize_clue(&pk.encrypt_zeros(&mut rng)),
+            crate::unifomr::serialize_clue(&pk.encrypt_zeros(&mut rng)),
+        )
+    };
+    #[cfg(not(feature = "unifomr"))]
+    let (primary, extra) = (vec![0xC1u8; 64], vec![0xC2u8; 64]);
+    (
+        primary,
+        vec![proto::OutputOmrClue {
+            output_index: 1,
+            omr_clue: extra,
+        }],
+    )
+}
+
+/// Whether both `send_clues` hints are stored for `tx_hash`.
+fn send_clue_hints_stored(cache: &Cache, tx_hash: &[u8; 32]) -> bool {
+    let primary = cache.omr_clue_index_taken(tx_hash, 0).unwrap();
+    let extra = cache.omr_clue_index_taken(tx_hash, 1).unwrap();
+    assert_eq!(primary, extra, "primary and extra clue hints diverged");
+    primary
+}
+
 async fn spawn_mock_darkfid_broadcast_no_reply() -> String {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1070,14 +1117,15 @@ async fn send_transaction_keeps_pre_broadcast_metadata_when_broadcast_reply_is_l
         Vec::new(),
     );
 
+    let (primary_clue, extra_clues) = send_clues();
     let resp = DarkFiLightWallet::send_transaction(
         &svc,
         Request::new(proto::RawTransaction {
             data: raw_tx,
-            omr_clue: vec![],
+            omr_clue: primary_clue,
             omr_clue_output_index: 0,
             omr_metadata_enc: b"memo-for-lost-broadcast-reply".to_vec(),
-            extra_omr_clues: vec![],
+            extra_omr_clues: extra_clues,
         }),
     )
     .await
@@ -1087,6 +1135,11 @@ async fn send_transaction_keeps_pre_broadcast_metadata_when_broadcast_reply_is_l
     assert!(
         cache.has_omr_metadata_enc(&tx_hash).unwrap(),
         "a lost broadcast reply must keep pre-broadcast metadata until the TTL"
+    );
+    assert_eq!(
+        send_clue_hints_stored(&cache, &tx_hash),
+        cfg!(feature = "unifomr"),
+        "a lost broadcast reply must keep pre-broadcast clue hints until the TTL"
     );
 }
 
@@ -1130,14 +1183,15 @@ async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejectio
         Vec::new(),
     );
 
+    let (primary_clue, extra_clues) = send_clues();
     let resp = DarkFiLightWallet::send_transaction(
         &svc,
         Request::new(proto::RawTransaction {
             data: darkfi_serial::serialize(&tx),
-            omr_clue: vec![],
+            omr_clue: primary_clue,
             omr_clue_output_index: 0,
             omr_metadata_enc: b"memo-for-rejected-broadcast".to_vec(),
-            extra_omr_clues: vec![],
+            extra_omr_clues: extra_clues,
         }),
     )
     .await
@@ -1147,6 +1201,10 @@ async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejectio
     assert!(
         !cache.has_omr_metadata_enc(&tx_hash).unwrap(),
         "a JSON-RPC broadcast rejection must drop pre-broadcast metadata"
+    );
+    assert!(
+        !send_clue_hints_stored(&cache, &tx_hash),
+        "a JSON-RPC broadcast rejection must drop pre-broadcast clue hints"
     );
 }
 
@@ -1178,14 +1236,15 @@ async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_connection_err
         Vec::new(),
     );
 
+    let (primary_clue, extra_clues) = send_clues();
     let err = DarkFiLightWallet::send_transaction(
         &svc,
         Request::new(proto::RawTransaction {
             data: raw_tx,
-            omr_clue: vec![],
+            omr_clue: primary_clue,
             omr_clue_output_index: 0,
             omr_metadata_enc: b"memo-for-unconfirmed-transport".to_vec(),
-            extra_omr_clues: vec![],
+            extra_omr_clues: extra_clues,
         }),
     )
     .await
@@ -1194,6 +1253,11 @@ async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_connection_err
     assert!(
         cache.has_omr_metadata_enc(&tx_hash).unwrap(),
         "confirm connection error must keep pre-broadcast metadata until the TTL"
+    );
+    assert_eq!(
+        send_clue_hints_stored(&cache, &tx_hash),
+        cfg!(feature = "unifomr"),
+        "a confirm connection error must keep pre-broadcast clue hints until the TTL"
     );
 }
 
@@ -1227,14 +1291,15 @@ async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_rpc_error() {
         Vec::new(),
     );
 
+    let (primary_clue, extra_clues) = send_clues();
     let err = DarkFiLightWallet::send_transaction(
         &svc,
         Request::new(proto::RawTransaction {
             data: raw_tx,
-            omr_clue: vec![],
+            omr_clue: primary_clue,
             omr_clue_output_index: 0,
             omr_metadata_enc: b"memo-for-indeterminate-confirm".to_vec(),
-            extra_omr_clues: vec![],
+            extra_omr_clues: extra_clues,
         }),
     )
     .await
@@ -1244,161 +1309,374 @@ async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_rpc_error() {
         cache.has_omr_metadata_enc(&tx_hash).unwrap(),
         "indeterminate confirm RPC error must keep pre-broadcast metadata until the TTL"
     );
+    assert_eq!(
+        send_clue_hints_stored(&cache, &tx_hash),
+        cfg!(feature = "unifomr"),
+        "indeterminate confirm RPC error must keep pre-broadcast clue hints until the TTL"
+    );
 }
 
+/// A default build keeps no clue directory: registration is UNIMPLEMENTED
+/// and stores nothing, whatever the payload.
+#[cfg(not(feature = "unifomr"))]
 #[tokio::test]
-async fn register_clue_public_key_enforces_payload_and_entry_caps() {
+async fn register_clue_public_key_is_unimplemented_without_unifomr() {
     use darkfi::util::pcg::Pcg32;
     use darkfi_sdk::crypto::Keypair;
 
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    cache.set_max_clue_pubkey_entries(1);
     let (svc, _) = test_service(Arc::clone(&cache));
-
-    let kp1 = Keypair::random(&mut Pcg32::new(1));
-    let pk1 = kp1.public.to_bytes();
-
-    // Oversized clue_public_key rejected before ownership verification.
-    let err_pk = DarkFiLightWallet::register_clue_public_key(
+    let kp = Keypair::random(&mut Pcg32::new(1));
+    let pk = kp.public.to_bytes();
+    let blob = vec![0xCCu8; MAX_CLUE_PUBLIC_KEY_BYTES];
+    let proof = crate::clue_ownership::sign_clue_pk_ownership(&kp.secret, 0x01, 1, &pk, &blob);
+    let err = DarkFiLightWallet::register_clue_public_key(
         &svc,
         Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk1.to_vec(),
-            clue_public_key: vec![0xAA; MAX_CLUE_PUBLIC_KEY_BYTES + 1],
-            ownership_proof: vec![0xBB; 64],
+            payment_pubkey: pk.to_vec(),
+            clue_public_key: blob,
+            ownership_proof: proof,
             key_version: 1,
         }),
     )
     .await
     .unwrap_err();
-    assert_eq!(err_pk.code(), tonic::Code::InvalidArgument);
-
-    // Oversized ownership_proof rejected before ownership verification.
-    let err_proof = DarkFiLightWallet::register_clue_public_key(
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert!(cache.get_clue_public_key_entry(&pk).unwrap().is_none());
+    assert_eq!(cache.clue_pubkey_count(), 0);
+    let bucket = crate::clue_ownership::clue_key_bucket(&pk);
+    let listed = DarkFiLightWallet::get_clue_key_bucket(
         &svc,
-        Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk1.to_vec(),
-            clue_public_key: vec![0xAA; 32],
-            ownership_proof: vec![0xBB; MAX_OWNERSHIP_PROOF_BYTES + 1],
-            key_version: 1,
-        }),
+        Request::new(proto::ClueKeyBucketRequest { bucket }),
     )
     .await
-    .unwrap_err();
-    assert_eq!(err_proof.code(), tonic::Code::InvalidArgument);
+    .unwrap()
+    .into_inner();
+    assert!(listed.entries.is_empty());
+}
 
-    // Entry cap enforced (using valid key bytes when unifomr is enabled).
-    #[cfg(feature = "unifomr")]
-    let clue_bytes = {
-        let (_, cpk) = crate::unifomr::clue_keypair_from_wallet(&[0x11u8; 32], 0x01).unwrap();
-        crate::unifomr::serialize_public_key(&cpk)
+#[cfg(feature = "unifomr")]
+fn unifomr_clue_pk(seed: u8) -> Vec<u8> {
+    let (_, cpk) = crate::unifomr::clue_keypair_from_wallet(&[seed; 32], 0x01).unwrap();
+    crate::unifomr::serialize_public_key(&cpk)
+}
+
+#[cfg(feature = "unifomr")]
+fn clue_registration(
+    kp: &darkfi_sdk::crypto::Keypair,
+    network: u8,
+    key_version: u64,
+    clue_pk: &[u8],
+) -> proto::CluePublicKeyRegistration {
+    let pk = kp.public.to_bytes();
+    proto::CluePublicKeyRegistration {
+        payment_pubkey: pk.to_vec(),
+        clue_public_key: clue_pk.to_vec(),
+        ownership_proof: crate::clue_ownership::sign_clue_pk_ownership(
+            &kp.secret,
+            network,
+            key_version,
+            &pk,
+            clue_pk,
+        ),
+        key_version,
+    }
+}
+
+/// A keypair whose payment key falls in directory bucket `bucket`.
+#[cfg(feature = "unifomr")]
+fn keypair_in_bucket(bucket: u32, seed: &mut u64) -> darkfi_sdk::crypto::Keypair {
+    use darkfi::util::pcg::Pcg32;
+    loop {
+        *seed += 1;
+        let kp = darkfi_sdk::crypto::Keypair::random(&mut Pcg32::new(*seed));
+        if crate::clue_ownership::clue_key_bucket(&kp.public.to_bytes()) == bucket {
+            return kp;
+        }
+    }
+}
+
+/// `count` distinct 32-byte payment keys in `bucket`, for filling the
+/// directory below the RPC layer.
+#[cfg(feature = "unifomr")]
+fn payment_keys_in_bucket(bucket: u32, count: usize, tag: u8) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(count);
+    let mut i = 0u64;
+    while out.len() < count {
+        i += 1;
+        let mut h = blake3::Hasher::new();
+        h.update(&[tag]);
+        h.update(&i.to_le_bytes());
+        let key = *h.finalize().as_bytes();
+        if crate::clue_ownership::clue_key_bucket(&key) == bucket {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// Fill `bucket` with `count` rows refreshed at or after `oldest`, keeping
+/// under the per-bucket new-key rate.
+#[cfg(feature = "unifomr")]
+fn fill_clue_bucket(cache: &Cache, bucket: u32, count: usize, oldest: u64) -> Vec<[u8; 32]> {
+    let keys = payment_keys_in_bucket(bucket, count, 0xF1);
+    let per_window = crate::cache::CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize;
+    for (i, key) in keys.iter().enumerate() {
+        let at = oldest + (i / per_window) as u64 * crate::cache::CLUE_BUCKET_RATE_WINDOW_SECS;
+        cache
+            .store_clue_public_key_at(key, &[0x5A; 16], 1, &[0xA5; 8], at)
+            .unwrap();
+    }
+    keys
+}
+
+#[cfg(feature = "unifomr")]
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// RegisterCluePublicKey refuses every forged, replayed, or malformed
+/// registration with INVALID_ARGUMENT and stores none of them.
+#[cfg(feature = "unifomr")]
+#[tokio::test]
+async fn register_clue_public_key_rejects_adversarial_registrations() {
+    use darkfi::util::pcg::Pcg32;
+    use darkfi_sdk::crypto::Keypair;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let kp = Keypair::random(&mut Pcg32::new(1));
+    let other = Keypair::random(&mut Pcg32::new(2));
+    let pk = kp.public.to_bytes();
+    let clue = unifomr_clue_pk(0x11);
+    assert_eq!(clue.len(), crate::unifomr::CLUE_PK_WIRE_LEN);
+
+    let register = |req: proto::CluePublicKeyRegistration| {
+        DarkFiLightWallet::register_clue_public_key(&svc, Request::new(req))
     };
-    #[cfg(not(feature = "unifomr"))]
-    let clue_bytes = vec![0xCCu8; 32];
 
-    let proof1 =
-        crate::clue_ownership::sign_clue_pk_ownership(&kp1.secret, 0x01, 1, &pk1, &clue_bytes);
+    let mut cases: Vec<(&str, proto::CluePublicKeyRegistration)> = Vec::new();
+    // Signed by another key.
+    let mut forged = clue_registration(&other, 0x01, 1, &clue);
+    forged.payment_pubkey = pk.to_vec();
+    cases.push(("forged signature", forged));
+    // Signed for mainnet, sent to a testnet server.
+    cases.push(("wrong network", clue_registration(&kp, 0x00, 1, &clue)));
+    // Valid proof for kp, presented for another payment key.
+    let mut wrong_payment = clue_registration(&kp, 0x01, 1, &clue);
+    wrong_payment.payment_pubkey = other.public.to_bytes().to_vec();
+    cases.push(("wrong payment pubkey", wrong_payment));
+    // Clue bytes changed after signing.
+    let mut tampered = clue_registration(&kp, 0x01, 1, &clue);
+    tampered.clue_public_key[100] ^= 0x01;
+    cases.push(("tampered clue", tampered));
+    // Signed for one version, claims another.
+    let mut replayed = clue_registration(&kp, 0x01, 1, &clue);
+    replayed.key_version = 2;
+    cases.push(("version replay", replayed));
+    cases.push(("key_version 0", clue_registration(&kp, 0x01, 0, &clue)));
+    // Exact length and correctly signed, but not an RLWE public key.
+    let mut bad_header = clue.clone();
+    bad_header[0] ^= 0xFF;
+    cases.push((
+        "bad RLWE header",
+        clue_registration(&kp, 0x01, 1, &bad_header),
+    ));
+    let mut bad_degree = clue.clone();
+    bad_degree[2] ^= 0x01;
+    cases.push((
+        "bad RLWE degree",
+        clue_registration(&kp, 0x01, 1, &bad_degree),
+    ));
+    // Wrong lengths, signed over exactly those bytes.
+    cases.push((
+        "short key",
+        clue_registration(&kp, 0x01, 1, &clue[..clue.len() - 1]),
+    ));
+    let mut long = clue.clone();
+    long.push(0);
+    cases.push(("long key", clue_registration(&kp, 0x01, 1, &long)));
+    cases.push((
+        "arbitrary blob",
+        clue_registration(&kp, 0x01, 1, &vec![0xCC; MAX_CLUE_PUBLIC_KEY_BYTES]),
+    ));
+    let mut short_payment = clue_registration(&kp, 0x01, 1, &clue);
+    short_payment.payment_pubkey.pop();
+    cases.push(("31-byte payment key", short_payment));
+    let mut off_curve = clue_registration(&kp, 0x01, 1, &clue);
+    off_curve.payment_pubkey = vec![0xFF; 32];
+    cases.push(("payment key off the curve", off_curve));
+    let mut no_proof = clue_registration(&kp, 0x01, 1, &clue);
+    no_proof.ownership_proof.clear();
+    cases.push(("empty proof", no_proof));
+    let mut garbage_proof = clue_registration(&kp, 0x01, 1, &clue);
+    garbage_proof.ownership_proof = vec![0x42; 64];
+    cases.push(("garbage proof", garbage_proof));
+    let mut huge_proof = clue_registration(&kp, 0x01, 1, &clue);
+    huge_proof.ownership_proof = vec![0x42; MAX_OWNERSHIP_PROOF_BYTES + 1];
+    cases.push(("oversized proof", huge_proof));
+
+    for (name, req) in cases {
+        let err = register(req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{name}: {err:?}");
+    }
+    assert!(cache.get_clue_public_key_entry(&pk).unwrap().is_none());
+    assert!(
+        cache
+            .get_clue_public_key_entry(&other.public.to_bytes())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cache.clue_pubkey_count(), 0);
+
+    // The honest registration still goes through, and versions stay monotonic.
+    register(clue_registration(&kp, 0x01, 1, &clue))
+        .await
+        .unwrap();
+    let rotated = unifomr_clue_pk(0x22);
+    let conflict = register(clue_registration(&kp, 0x01, 1, &rotated))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code(), tonic::Code::InvalidArgument);
+    assert!(
+        conflict
+            .message()
+            .contains("already registered at this key_version")
+    );
+    register(clue_registration(&kp, 0x01, 2, &rotated))
+        .await
+        .unwrap();
+    let stale = register(clue_registration(&kp, 0x01, 1, &clue))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::InvalidArgument);
+    assert!(stale.message().contains("stale clue registration"));
+    let (version, _, stored) = cache.get_clue_public_key_entry(&pk).unwrap().unwrap();
+    assert_eq!((version, stored), (2, rotated));
+    assert_eq!(cache.clue_pubkey_count(), 1);
+}
+
+/// A bucket full of fresh registrations answers RESOURCE_EXHAUSTED; once its
+/// oldest entry is stale, a new key evicts it instead.
+#[cfg(feature = "unifomr")]
+#[tokio::test]
+async fn register_clue_public_key_full_bucket_is_resource_exhausted_until_stale() {
+    let max = crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES;
+    let clue = unifomr_clue_pk(0x33);
+    let mut seed = 0x5EED;
+    let bucket = 17;
+    let windows = (max / crate::cache::CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize) as u64;
+    let fill_span = windows * crate::cache::CLUE_BUCKET_RATE_WINDOW_SECS;
+
+    // Fresh: every row is younger than CLUE_KEY_STALE_SECS.
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    fill_clue_bucket(&cache, bucket, max, unix_now() - fill_span - 60);
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let kp = keypair_in_bucket(bucket, &mut seed);
+    let err = DarkFiLightWallet::register_clue_public_key(
+        &svc,
+        Request::new(clue_registration(&kp, 0x01, 1, &clue)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
+    assert!(err.message().contains("bucket is full"), "{err:?}");
+    assert!(
+        cache
+            .get_clue_public_key_entry(&kp.public.to_bytes())
+            .unwrap()
+            .is_none()
+    );
+    let listed = DarkFiLightWallet::get_clue_key_bucket(
+        &svc,
+        Request::new(proto::ClueKeyBucketRequest { bucket }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(listed.entries.len(), max, "full bucket is listed whole");
+
+    // Stale: the oldest rows passed CLUE_KEY_STALE_SECS, so the new key fits.
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let oldest = unix_now() - crate::cache::CLUE_KEY_STALE_SECS - fill_span - 60;
+    let filled = fill_clue_bucket(&cache, bucket, max, oldest);
+    let (svc, _) = test_service(Arc::clone(&cache));
     DarkFiLightWallet::register_clue_public_key(
         &svc,
-        Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk1.to_vec(),
-            clue_public_key: clue_bytes.clone(),
-            ownership_proof: proof1,
-            key_version: 1,
-        }),
+        Request::new(clue_registration(&kp, 0x01, 1, &clue)),
     )
     .await
     .unwrap();
+    assert!(
+        cache
+            .get_clue_public_key_entry(&kp.public.to_bytes())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(cache.list_clue_bucket(bucket).unwrap().len(), max);
+    let evicted = filled
+        .iter()
+        .filter(|k| cache.get_clue_public_key_entry(k).unwrap().is_none())
+        .count();
+    assert_eq!(evicted, 1, "exactly one stale row makes room");
+}
 
-    let kp2 = Keypair::random(&mut Pcg32::new(2));
-    let pk2 = kp2.public.to_bytes();
-    let proof2 =
-        crate::clue_ownership::sign_clue_pk_ownership(&kp2.secret, 0x01, 1, &pk2, &clue_bytes);
-    let full = DarkFiLightWallet::register_clue_public_key(
-        &svc,
-        Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk2.to_vec(),
-            clue_public_key: clue_bytes.clone(),
-            ownership_proof: proof2,
-            key_version: 1,
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(full.code(), tonic::Code::ResourceExhausted);
+/// Concurrent registrations into one nearly full bucket cannot race past
+/// MAX_CLUE_BUCKET_ENTRIES: exactly the free slots are granted.
+#[cfg(feature = "unifomr")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_register_clue_public_key_never_overfills_a_bucket() {
+    let max = crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES;
+    let free = 6usize;
+    let racers = 16usize;
+    let bucket = 200;
+    let windows = (max / crate::cache::CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize) as u64;
+    let fill_span = windows * crate::cache::CLUE_BUCKET_RATE_WINDOW_SECS;
 
-    // Even while the directory is at capacity, an existing key can still
-    // refresh at the same key_version (idempotent) or rotate to a higher
-    // key_version, while key_version=0 and downgrades are rejected.
-    let proof1_refresh =
-        crate::clue_ownership::sign_clue_pk_ownership(&kp1.secret, 0x01, 1, &pk1, &clue_bytes);
-    DarkFiLightWallet::register_clue_public_key(
-        &svc,
-        Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk1.to_vec(),
-            clue_public_key: clue_bytes.clone(),
-            ownership_proof: proof1_refresh,
-            key_version: 1,
-        }),
-    )
-    .await
-    .expect("idempotent refresh of existing entry must succeed when full");
-
-    #[cfg(feature = "unifomr")]
-    let rotated_clue = {
-        let (_, cpk) = crate::unifomr::clue_keypair_from_wallet(&[0x22u8; 32], 0x01).unwrap();
-        crate::unifomr::serialize_public_key(&cpk)
-    };
-    #[cfg(not(feature = "unifomr"))]
-    let rotated_clue = vec![0xDDu8; 32];
-
-    let proof1_v2 =
-        crate::clue_ownership::sign_clue_pk_ownership(&kp1.secret, 0x01, 2, &pk1, &rotated_clue);
-    DarkFiLightWallet::register_clue_public_key(
-        &svc,
-        Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk1.to_vec(),
-            clue_public_key: rotated_clue.clone(),
-            ownership_proof: proof1_v2,
-            key_version: 2,
-        }),
-    )
-    .await
-    .expect("higher key_version rotation of existing entry must succeed when full");
-
-    let proof1_downgrade =
-        crate::clue_ownership::sign_clue_pk_ownership(&kp1.secret, 0x01, 1, &pk1, &clue_bytes);
-    let err_down = DarkFiLightWallet::register_clue_public_key(
-        &svc,
-        Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk1.to_vec(),
-            clue_public_key: clue_bytes,
-            ownership_proof: proof1_downgrade,
-            key_version: 1,
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err_down.code(), tonic::Code::InvalidArgument);
-
-    let proof1_v0 =
-        crate::clue_ownership::sign_clue_pk_ownership(&kp1.secret, 0x01, 0, &pk1, &rotated_clue);
-    let err_v0 = DarkFiLightWallet::register_clue_public_key(
-        &svc,
-        Request::new(proto::CluePublicKeyRegistration {
-            payment_pubkey: pk1.to_vec(),
-            clue_public_key: rotated_clue,
-            ownership_proof: proof1_v0,
-            key_version: 0,
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err_v0.code(), tonic::Code::InvalidArgument);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    fill_clue_bucket(&cache, bucket, max - free, unix_now() - fill_span - 60);
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let svc = Arc::new(svc);
+    let clue = Arc::new(unifomr_clue_pk(0x44));
+    let mut seed = 0xACE;
+    let keys: Vec<_> = (0..racers)
+        .map(|_| keypair_in_bucket(bucket, &mut seed))
+        .collect();
+    let barrier = Arc::new(tokio::sync::Barrier::new(racers));
+    let mut tasks = Vec::new();
+    for kp in keys {
+        let svc = Arc::clone(&svc);
+        let clue = Arc::clone(&clue);
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            let req = clue_registration(&kp, 0x01, 1, &clue);
+            barrier.wait().await;
+            DarkFiLightWallet::register_clue_public_key(&*svc, Request::new(req)).await
+        }));
+    }
+    let mut granted = 0usize;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(_) => granted += 1,
+            Err(e) => assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}"),
+        }
+    }
+    assert_eq!(granted, free);
+    assert_eq!(cache.list_clue_bucket(bucket).unwrap().len(), max);
+    assert_eq!(cache.clue_pubkey_count(), max);
 }
 
 /// A bucket lookup returns the recipient's own registration proof, which the
 /// sender verifies against the payment key; unregistered keys are absent.
+#[cfg(feature = "unifomr")]
 #[tokio::test]
 async fn clue_key_bucket_returns_recipient_signed_entries() {
     use darkfi::util::pcg::Pcg32;
@@ -1407,13 +1685,7 @@ async fn clue_key_bucket_returns_recipient_signed_entries() {
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
     let (svc, _) = test_service(Arc::clone(&cache));
 
-    #[cfg(feature = "unifomr")]
-    let clue_bytes = {
-        let (_, cpk) = crate::unifomr::clue_keypair_from_wallet(&[0x11u8; 32], 0x01).unwrap();
-        crate::unifomr::serialize_public_key(&cpk)
-    };
-    #[cfg(not(feature = "unifomr"))]
-    let clue_bytes = vec![0xCCu8; 32];
+    let clue_bytes = unifomr_clue_pk(0x11);
     let kp = Keypair::random(&mut Pcg32::new(7));
     let pk = kp.public.to_bytes();
     let proof =
@@ -1687,7 +1959,7 @@ async fn service_metrics_counts_requests_rate_limits_and_active_streams() {
 
 #[cfg(feature = "unifomr")]
 #[tokio::test]
-async fn unifomr_v2_pooled_digest_and_fixed_shape_pir_e2e() {
+async fn unifomr_pooled_digest_and_fixed_shape_pir_e2e() {
     use tokio_stream::StreamExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1770,7 +2042,7 @@ async fn unifomr_v2_pooled_digest_and_fixed_shape_pir_e2e() {
     .await
     .unwrap();
 
-    // Verify capabilities report unifomr-v2 and LightInfo reports 3.0.0.
+    // Capabilities advertise the UnifOMR scheme and LightInfo reports 3.0.0.
     let info = client
         .get_light_info(proto::Empty {})
         .await
@@ -1783,9 +2055,9 @@ async fn unifomr_v2_pooled_digest_and_fixed_shape_pir_e2e() {
         .unwrap()
         .into_inner();
     assert!(caps.enabled);
-    assert_eq!(caps.scheme, "unifomr-v2");
+    assert_eq!(caps.scheme, crate::unifomr::UNIFOMR_SCHEME_NAME);
 
-    // 1. Upload v3 detection key once via RegisterDetectionKey.
+    // 1. Upload the detection key once via RegisterDetectionKey.
     let det_key = alice_client.build_detection_key(0x01).unwrap();
     let chunks: Vec<proto::DetectionKeyChunk> = det_key
         .chunks(1024 * 1024)
@@ -1817,6 +2089,11 @@ async fn unifomr_v2_pooled_digest_and_fixed_shape_pir_e2e() {
         .unwrap()
         .into_inner();
     assert!(digest_resp.complete);
+    assert_eq!(
+        digest_resp.window_end_hash,
+        cache.get_block_hash(tip_height).unwrap().unwrap().to_vec(),
+        "window_end_hash is the hash of the digest's last block"
+    );
     let slot_heights = crate::unifomr::unpack_slot_heights(&digest_resp.slot_heights).unwrap();
     let matched = alice_client
         .decrypt_matching_heights(&digest_resp.encrypted_digest, &slot_heights)
@@ -1842,6 +2119,7 @@ async fn unifomr_v2_pooled_digest_and_fixed_shape_pir_e2e() {
                 start_height: 0,
                 end_height: tip_height,
                 query_ciphertexts: queries,
+                expected_end_hash: digest_resp.window_end_hash.clone(),
             })
             .await
             .unwrap()
@@ -2231,4 +2509,381 @@ async fn sendtx_byte_budget_bounds_concurrent_in_flight_sends() {
     let res3 = svc.send_transaction(make_req(450)).await;
     assert!(res3.is_ok());
     assert_eq!(svc.sendtx_budget.in_flight_bytes(), 0);
+}
+
+/// Blocks `0..=tip`, each linked to the one before. Every height in
+/// `clue_heights` carries one output with a valid UnifOMR clue to `pk`, whose
+/// coin starts with the height (LE).
+#[cfg(feature = "unifomr")]
+fn insert_clue_chain(cache: &Cache, tip: u32, clue_heights: &[u32]) {
+    let (_, pk) = crate::unifomr::clue_keypair_from_wallet(&[0x42u8; 32], 0x01).unwrap();
+    let mut rng = rand::rng();
+    let mut prev_hash = [0u8; 32];
+    for height in 0..=tip {
+        let mut hash = [0u8; 32];
+        hash[..4].copy_from_slice(&height.to_be_bytes());
+        let txs = if clue_heights.contains(&height) {
+            let mut coin = [0u8; 32];
+            coin[..4].copy_from_slice(&height.to_le_bytes());
+            vec![crate::compact_block::CompactTx {
+                tx_hash: [height as u8; 32],
+                outputs: vec![crate::compact_block::CompactOutput {
+                    coin,
+                    encrypted_note: vec![0x01; 320],
+                    value_commit: vec![0x33; 33],
+                    token_commit: [0x44; 32],
+                    omr_clue: crate::unifomr::serialize_clue(&pk.encrypt_zeros(&mut rng)),
+                    omr_metadata_enc: vec![0x55; 64],
+                    func_code: 0,
+                }],
+                nullifiers: Vec::new(),
+                fee: 100,
+            }]
+        } else {
+            Vec::new()
+        };
+        cache
+            .insert_compact_block(&crate::compact_block::CompactBlock {
+                height,
+                hash,
+                prev_hash,
+                timestamp: 1_780_000_000 + height as u64,
+                txs,
+                dao_calls: Vec::new(),
+                func_events: Vec::new(),
+            })
+            .unwrap();
+        prev_hash = hash;
+    }
+}
+
+/// A prepared Round-1 window of one dummy clue, carrying `pir_payloads`.
+#[cfg(feature = "unifomr")]
+fn sentinel_clue_window(pir_payloads: Vec<Vec<u8>>) -> Arc<FlattenedClueWindow> {
+    let detector = crate::unifomr::UnifOmrDetector::new(0x01).unwrap();
+    let ct = crate::unifomr::RlweCiphertext {
+        a: vec![1u64; crate::unifomr::CLUE_N],
+        b: vec![3u64; crate::unifomr::CLUE_ELL],
+    };
+    Arc::new(FlattenedClueWindow {
+        prepared: Arc::new(detector.prepare_window(&[ct]).unwrap()),
+        slot_heights_wire: crate::unifomr::pack_slot_heights(&[4]),
+        truncated: false,
+        pir_payloads: Arc::new(pir_payloads),
+    })
+}
+
+#[cfg(feature = "unifomr")]
+fn pir_request(
+    start_height: u32,
+    end_height: u32,
+    query_ciphertexts: Vec<Vec<u8>>,
+    expected_end_hash: Vec<u8>,
+) -> Request<proto::PirMessagesRequest> {
+    Request::new(proto::PirMessagesRequest {
+        start_height,
+        end_height,
+        query_ciphertexts,
+        expected_end_hash,
+    })
+}
+
+#[cfg(feature = "unifomr")]
+async fn pir_error(svc: &LightWalletService, req: Request<proto::PirMessagesRequest>) -> Status {
+    match DarkFiLightWallet::fetch_pir_messages(svc, req).await {
+        Ok(_) => panic!("FetchPirMessages unexpectedly accepted the request"),
+        Err(status) => status,
+    }
+}
+
+/// Every limb of a successful FetchPirMessages stream, in order.
+#[cfg(feature = "unifomr")]
+async fn pir_limbs(
+    svc: &LightWalletService,
+    req: Request<proto::PirMessagesRequest>,
+) -> Vec<Vec<Vec<u8>>> {
+    use tokio_stream::StreamExt;
+    let mut stream = DarkFiLightWallet::fetch_pir_messages(svc, req)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut limbs = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.unwrap();
+        assert_eq!(chunk.limb_index as usize, limbs.len());
+        limbs.push(chunk.payload_ciphertexts);
+    }
+    assert_eq!(limbs.len(), crate::unifomr::PIR_MESSAGE_LIMBS);
+    limbs
+}
+
+#[cfg(feature = "unifomr")]
+fn clue_window_keys(svc: &LightWalletService) -> Vec<(u32, u32)> {
+    let mut keys: Vec<_> = svc
+        .clue_windows
+        .lock()
+        .unwrap()
+        .order
+        .iter()
+        .copied()
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Malformed Round-2 requests are refused before any block is read: the
+/// Round-1 clue-window cache keeps every entry and nothing is cached.
+#[cfg(feature = "unifomr")]
+#[tokio::test]
+async fn fetch_pir_messages_rejects_bad_requests_before_reading_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    insert_clue_chain(&cache, 1023, &[100, 512, 900]);
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let sentinel = sentinel_clue_window(vec![vec![1, 2, 3]]);
+    {
+        let mut windows = svc.clue_windows.lock().unwrap();
+        for i in 0..8u32 {
+            windows.insert(i * 2048, i * 2048 + 1023, [9; 32], Arc::clone(&sentinel), 1);
+        }
+    }
+    let before = clue_window_keys(&svc);
+    assert_eq!(before.len(), 8);
+
+    let pir_client = crate::pir_server::BatchPirClient::from_seed([1u8; 32]).unwrap();
+    let query = pir_client.message_queries(&[], 3).unwrap();
+    assert_eq!(query.len(), 1);
+    let end_hash = cache.get_block_hash(1023).unwrap().unwrap().to_vec();
+    let cases = [
+        ("unpadded range", pir_request(0, 100, query.clone(), vec![])),
+        (
+            "unaligned range",
+            pir_request(5, 1023, query.clone(), end_hash.clone()),
+        ),
+        (
+            "range past tip",
+            pir_request(0, 2047, query.clone(), vec![]),
+        ),
+        ("start after end", pir_request(10, 5, query.clone(), vec![])),
+        ("no queries", pir_request(0, 1023, Vec::new(), vec![])),
+        (
+            "too many stripes",
+            pir_request(0, 1023, vec![query[0].clone(); MAX_PIR_STRIPES + 1], vec![]),
+        ),
+        (
+            "oversized query",
+            pir_request(0, 1023, vec![vec![0; MAX_PIR_QUERY_CT_BYTES + 1]], vec![]),
+        ),
+        (
+            "malformed query",
+            pir_request(0, 1023, vec![vec![0xAB; 1000]], end_hash.clone()),
+        ),
+        (
+            "empty query bytes",
+            pir_request(0, 1023, vec![Vec::new()], end_hash.clone()),
+        ),
+        (
+            "short end hash",
+            pir_request(0, 1023, query.clone(), vec![0x11; 31]),
+        ),
+        (
+            "long end hash",
+            pir_request(0, 1023, query.clone(), vec![0x11; 33]),
+        ),
+    ];
+    for (name, req) in cases {
+        let err = pir_error(&svc, req).await;
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{name}: {err:?}");
+        assert_eq!(
+            clue_window_keys(&svc),
+            before,
+            "{name} touched clue_windows"
+        );
+        assert_eq!(svc.pir_windows.lock().unwrap().len(), 0, "{name} cached");
+    }
+}
+
+/// Round 2 serves only the chain Round 1 saw: a mismatched end hash is
+/// ABORTED before the window is read, the matching one is served, and after a
+/// reorg the old hash is refused. Round 2 never prepares a Round-1 window.
+#[cfg(feature = "unifomr")]
+#[tokio::test]
+async fn fetch_pir_messages_binds_the_round1_end_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    insert_clue_chain(&cache, 1023, &[100, 512, 900]);
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let end_hash = cache.get_block_hash(1023).unwrap().unwrap();
+    let pir_client = crate::pir_server::BatchPirClient::from_seed([2u8; 32]).unwrap();
+    let selected = [1usize];
+    let queries = pir_client.message_queries(&selected, 3).unwrap();
+
+    let err = pir_error(&svc, pir_request(0, 1023, queries.clone(), vec![0xEE; 32])).await;
+    assert_eq!(err.code(), tonic::Code::Aborted, "{err:?}");
+    assert_eq!(svc.pir_windows.lock().unwrap().len(), 0);
+
+    let limbs = pir_limbs(
+        &svc,
+        pir_request(0, 1023, queries.clone(), end_hash.to_vec()),
+    )
+    .await;
+    let messages = pir_client.decode_messages(&limbs, &selected, 3).unwrap();
+    assert_eq!(messages[0].height, 512);
+    assert_eq!(messages[0].block_hash, block_hash_at(&cache, 512));
+    assert_eq!(
+        svc.clue_windows.lock().unwrap().len(),
+        0,
+        "Round 2 prepared"
+    );
+    assert_eq!(svc.pir_windows.lock().unwrap().len(), 1);
+
+    // An empty expected_end_hash skips the check.
+    pir_limbs(&svc, pir_request(0, 1023, queries.clone(), Vec::new())).await;
+
+    // Reorg: block 1023 is replaced by another block.
+    cache.rewind_to_height(1022).unwrap();
+    let mut replacement = test_block(1023, 0);
+    replacement.hash = [0xAA; 32];
+    replacement.prev_hash = block_hash_at(&cache, 1022);
+    cache.insert_compact_block(&replacement).unwrap();
+    let err = pir_error(
+        &svc,
+        pir_request(0, 1023, queries.clone(), end_hash.to_vec()),
+    )
+    .await;
+    assert_eq!(err.code(), tonic::Code::Aborted, "{err:?}");
+    let limbs = pir_limbs(&svc, pir_request(0, 1023, queries, vec![0xAA; 32])).await;
+    let messages = pir_client.decode_messages(&limbs, &selected, 3).unwrap();
+    assert_eq!(messages[0].height, 512);
+}
+
+#[cfg(feature = "unifomr")]
+fn block_hash_at(cache: &Cache, height: u32) -> [u8; 32] {
+    cache.get_block_hash(height).unwrap().unwrap()
+}
+
+/// Valid queries for the wrong number of stripes are refused, and the window
+/// read for that check is never BFV-prepared.
+#[cfg(feature = "unifomr")]
+#[tokio::test]
+async fn fetch_pir_messages_rejects_the_wrong_stripe_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    insert_clue_chain(&cache, 1023, &[100, 512, 900]);
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let pir_client = crate::pir_server::BatchPirClient::from_seed([3u8; 32]).unwrap();
+    let two_stripes = pir_client
+        .message_queries(&[], crate::unifomr::BFV_DEGREE + 1)
+        .unwrap();
+    assert_eq!(two_stripes.len(), 2);
+    let err = pir_error(
+        &svc,
+        pir_request(0, 1023, two_stripes, block_hash_at(&cache, 1023).to_vec()),
+    )
+    .await;
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("expected 1 stripe"), "{err:?}");
+    assert_eq!(svc.clue_windows.lock().unwrap().len(), 0);
+}
+
+/// Round 2 neither evicts nor fills a full Round-1 cache, and reads a
+/// prepared Round-1 window's entries without caching them again.
+#[cfg(feature = "unifomr")]
+#[tokio::test]
+async fn fetch_pir_messages_keeps_and_reuses_round1_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    insert_clue_chain(&cache, 1023, &[100, 512, 900]);
+    let end_hash = block_hash_at(&cache, 1023);
+    let pir_client = crate::pir_server::BatchPirClient::from_seed([4u8; 32]).unwrap();
+    let selected = [2usize];
+    let queries = pir_client.message_queries(&selected, 3).unwrap();
+
+    // A full Round-1 cache of other windows survives a Round-2 fetch.
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let sentinel = sentinel_clue_window(vec![vec![1, 2, 3]]);
+    {
+        let mut windows = svc.clue_windows.lock().unwrap();
+        for i in 1..=8u32 {
+            windows.insert(i * 2048, i * 2048 + 1023, [9; 32], Arc::clone(&sentinel), 1);
+        }
+    }
+    let before = clue_window_keys(&svc);
+    let limbs = pir_limbs(
+        &svc,
+        pir_request(0, 1023, queries.clone(), end_hash.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        pir_client.decode_messages(&limbs, &selected, 3).unwrap()[0].height,
+        900
+    );
+    assert_eq!(clue_window_keys(&svc), before);
+    assert_eq!(svc.pir_windows.lock().unwrap().len(), 1);
+
+    // A prepared Round-1 window for the same chain is read, not copied.
+    let payloads = {
+        let scratch = Mutex::new(PirPayloadCache::new());
+        LightWalletService::pir_window_payloads(
+            &cache,
+            &Mutex::new(ClueWindowCache::new()),
+            &scratch,
+            0,
+            1023,
+            end_hash,
+        )
+        .unwrap()
+    };
+    assert_eq!(payloads.len(), 3);
+    let (svc, _) = test_service(Arc::clone(&cache));
+    svc.clue_windows.lock().unwrap().insert(
+        0,
+        1023,
+        end_hash,
+        sentinel_clue_window(payloads.to_vec()),
+        1,
+    );
+    let limbs = pir_limbs(&svc, pir_request(0, 1023, queries, end_hash.to_vec())).await;
+    assert_eq!(
+        pir_client.decode_messages(&limbs, &selected, 3).unwrap()[0].height,
+        900
+    );
+    assert_eq!(svc.pir_windows.lock().unwrap().len(), 0);
+    assert_eq!(svc.clue_windows.lock().unwrap().len(), 1);
+}
+
+/// Round 1 and Round 2 share `whole_height_cut`; it keeps the slots that
+/// blackhawk-unifomr's `cap_messages_to_whole_heights` keeps.
+#[cfg(feature = "unifomr")]
+#[test]
+fn whole_height_cut_matches_blackhawk_cap() {
+    let max = crate::unifomr::MAX_OMR_MESSAGES;
+    let empty = || crate::unifomr::RlweCiphertext {
+        a: Vec::new(),
+        b: Vec::new(),
+    };
+    let cases: Vec<Vec<u32>> = vec![
+        Vec::new(),
+        (0..max as u32).collect(),
+        (0..=max as u32).collect(),
+        // A height straddling the cap is dropped whole.
+        (0..max as u32 - 3)
+            .chain(std::iter::repeat_n(u32::MAX - 1, 8))
+            .collect(),
+        // One height larger than the cap cannot be cut.
+        vec![7; max + 1],
+    ];
+    for heights in cases {
+        let mut messages: Vec<_> = heights.iter().map(|_| empty()).collect();
+        let mut capped = heights.clone();
+        let theirs = crate::unifomr::cap_messages_to_whole_heights(&mut messages, &mut capped);
+        match (whole_height_cut(&heights), theirs) {
+            (Ok((kept, truncated)), Ok(their_truncated)) => {
+                assert_eq!(kept, capped.len());
+                assert_eq!(truncated, their_truncated);
+            }
+            (Err(_), Err(_)) => {}
+            (ours, theirs) => panic!("{ours:?} vs {theirs:?}"),
+        }
+    }
 }

@@ -30,8 +30,8 @@ max_concurrent_stream_rpcs = 400
 max_tx_bytes = 2000000
 # Aggregate memory cap (in MiB) across all concurrent SendTransaction calls (0 = disabled).
 max_concurrent_sendtx_mib = 16
-# UnifOMR v2 detection keys are ~30.03 MiB; request timeout leaves headroom
-# for large Tor streams and streaming Batch PIR. Must match nginx/HAProxy timeouts.
+# UnifOMR detection keys are ~30.03 MiB; request timeout leaves headroom
+# for large Tor streams and message PIR. Must match nginx/HAProxy timeouts.
 request_timeout_s = 300
 darkfid_rpc_timeout_s = 15
 pin_darkfid_dns = true

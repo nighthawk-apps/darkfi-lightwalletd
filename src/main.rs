@@ -341,7 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "unifomr")]
     info!(
         target: "lightwalletd",
-        "UnifOMR v2 enabled (RegisterDetectionKey + GetUnifOmrDigestFromPool + FetchPirMessages + GetClueKeyBucket)"
+        "UnifOMR enabled (RegisterDetectionKey + GetUnifOmrDigestFromPool + FetchPirMessages + GetClueKeyBucket)"
     );
     #[cfg(not(feature = "unifomr"))]
     info!(
