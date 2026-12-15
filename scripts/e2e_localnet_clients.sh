@@ -25,6 +25,11 @@ IOS_FFI="$IOS_DIR/rust/darkfi-mobile-ffi"
 IOS_BUILD_SCRIPT="$IOS_DIR/scripts/build-darkfi-mobile-ffi-ios.sh"
 WORK="${WORK:-$HOME/.local/nighthawk-e2e/localnet}"
 COUNT="${COUNT:-100}"
+# Moonshine caches "clue key registered" per server URL in the wallet DB, and
+# lightwalletd keeps its clue directory in $WORK/lwd/cache. Name the wallet
+# after $WORK so a new work directory (empty directory) gets a new wallet
+# instead of trusting a stale mark. Override with MOON_WALLET.
+MOON_WALLET="${MOON_WALLET:-e2e_moon_$(printf '%s' "$WORK" | cksum | cut -d' ' -f1)}"
 AMOUNT="${AMOUNT:-0.01}"
 FEE="${FEE:-1000000}"
 LWD_URL="${LWD_URL:-http://127.0.0.1:9067}"
@@ -160,6 +165,22 @@ if [[ "${SKIP_IOS:-0}" != 1 && ! -x "$WORK/ios-tx" ]]; then
   fi
 fi
 
+# lightwalletd rate-limits bursts. Retry a command while it reports that.
+retry_rate_limited() {
+  local out attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if out="$("$@" 2>&1)"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    grep -qi 'rate limit' <<<"$out" || { printf '%s\n' "$out"; return 1; }
+    echo "rate limited (attempt $attempt), retrying" >&2
+    sleep 6
+  done
+  printf '%s\n' "$out"
+  return 1
+}
+
 listening() {
   local port="$1"
   if command -v ss >/dev/null 2>&1; then
@@ -264,6 +285,10 @@ cache_path = "$WORK/lwd/cache"
 poll_interval = 2
 chain_name = "darkfi-testnet"
 network = "localnet"
+# Every e2e client shares 127.0.0.1, so the per-IP defaults (120 RPC and
+# 30 UnifOMR requests per minute) throttle the matrix. 0 disables them.
+rpc_rate_limit_per_min = 0
+omr_rate_limit_per_min = 0
 EOF
   RUST_LOG=info "$LWD" --config "$WORK/lightwalletd.toml" >"$WORK/lightwalletd.log" 2>&1 &
   echo $! >"$WORK/lwd.pid"
@@ -283,19 +308,25 @@ init_ffi() {
   local name="$1" bin="$2"
   local dir="$WORK/wallets/$name"
   mkdir -p "$dir"
-  E2E_WALLET_DIR="$dir" "$bin" init >"$dir/init.out"
+  E2E_WALLET_DIR="$dir" retry_rate_limited "$bin" init >"$dir/init.out"
+  # E2E_FORCE_TRIAL skips UnifOMR, and only a strict sync registers the clue
+  # key that UnifOMR senders look up. Register now, before any funds arrive.
+  E2E_FORCE_TRIAL=0 E2E_STRICT=1 E2E_WALLET_DIR="$dir" retry_rate_limited "$bin" sync >"$dir/register.out" 2>&1 \
+    || { echo "$name clue key registration failed" >&2; tail -5 "$dir/register.out" >&2; exit 1; }
   awk -F= '/^ADDRESS=/{print $2}' "$dir/init.out"
 }
 
 echo "init moonshine"
-# wallet create prints the seed and refuses a non-TTY stderr
-if ! "$MOON" -w e2e_moon address default >/dev/null 2>&1; then
+# wallet create prints the seed and refuses a non-TTY stderr. Without
+# --birthday it would ask the configured (live) server for its tip, and a
+# localnet chain never reaches that height.
+if ! "$MOON" -w "$MOON_WALLET" address default >/dev/null 2>&1; then
   # script copies the typescript, including the seed, to stdout. The log
   # redirect at the top of this file would otherwise archive it.
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    script -q "$WORK/moon-create.log" "$MOON" wallet create e2e_moon >/dev/null 2>&1 || create_status=$?
+    script -q "$WORK/moon-create.log" "$MOON" wallet create "$MOON_WALLET" --birthday 0 >/dev/null 2>&1 || create_status=$?
   else
-    script -qefc "$MOON wallet create e2e_moon" "$WORK/moon-create.log" >/dev/null 2>&1 || create_status=$?
+    script -qefc "$MOON wallet create $MOON_WALLET --birthday 0" "$WORK/moon-create.log" >/dev/null 2>&1 || create_status=$?
   fi
   # wallet create prints the seed into this typescript. Drop it even when create fails.
   rm -f "$WORK/moon-create.log"
@@ -304,7 +335,7 @@ if ! "$MOON" -w e2e_moon address default >/dev/null 2>&1; then
     exit "$create_status"
   fi
 fi
-MOON_ADDR="$("$MOON" -w e2e_moon address default | awk '/Default address:/ {print $NF; exit} /^f/{print; exit}')"
+MOON_ADDR="$("$MOON" -w "$MOON_WALLET" address default | awk '/Default address:/ {print $NF; exit} /^f/{print; exit}')"
 echo "moonshine=$MOON_ADDR"
 AND_ADDR="$(init_ffi android "$WORK/android-desktop-tx")"
 DESK_ADDR="$(init_ffi desktop "$WORK/android-desktop-tx")"
@@ -337,15 +368,20 @@ fi
 
 echo "moonshine trial-decrypt faucet funds and register UnifOMR"
 for _ in $(seq 1 40); do
-  "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial | tee "$WORK/moon-sync.log" | tail -5
-  if "$MOON" -w e2e_moon balance | awk '/Raw:/{ if ($2+0 > 1000000000) ok=1 } END { exit ok ? 0 : 1 }'; then
+  "$MOON" -w "$MOON_WALLET" -s "$LWD_URL" sync --force-trial | tee "$WORK/moon-sync.log" | tail -5
+  if "$MOON" -w "$MOON_WALLET" balance | awk '/Raw:/{ if ($2+0 > 1000000000) ok=1 } END { exit ok ? 0 : 1 }'; then
     break
   fi
   sleep 5
 done
-"$MOON" -w e2e_moon balance | tee "$WORK/moon-balance.txt"
+"$MOON" -w "$MOON_WALLET" balance | tee "$WORK/moon-balance.txt"
+# --force-trial syncs never register. One strict sync publishes the clue key
+# that UnifOMR senders (Android, desktop, iOS with E2E_UNIFOMR=1) look up.
+"$MOON" -w "$MOON_WALLET" config --experimental-unifomr true >/dev/null
+retry_rate_limited "$MOON" -w "$MOON_WALLET" -s "$LWD_URL" sync >"$WORK/moon-register.log" 2>&1 \
+  || { echo "moonshine clue key registration failed"; tail -5 "$WORK/moon-register.log"; exit 1; }
 
-echo "register android and desktop clue keys"
+echo "sync android and desktop wallets (clue keys were registered in init_ffi)"
 E2E_WALLET_DIR="$WORK/wallets/android" "$WORK/android-desktop-tx" sync | tee "$WORK/wallets/android/sync.out"
 E2E_WALLET_DIR="$WORK/wallets/desktop" "$WORK/android-desktop-tx" sync | tee "$WORK/wallets/desktop/sync.out"
 if [[ "${SKIP_IOS:-0}" != 1 ]]; then
@@ -357,9 +393,9 @@ fund_light() {
   echo "moonshine -> $name stake"
   local i
   for i in $(seq 1 20); do
-    "$MOON" -w e2e_moon config --experimental-unifomr true >/dev/null
-    "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
-    "$MOON" -w e2e_moon -s "$LWD_URL" tx send --to "$addr" --amount 8 --fee "$FEE" --memo "stake-$name" \
+    "$MOON" -w "$MOON_WALLET" config --experimental-unifomr true >/dev/null
+    "$MOON" -w "$MOON_WALLET" -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
+    "$MOON" -w "$MOON_WALLET" -s "$LWD_URL" tx send --to "$addr" --amount 8 --fee "$FEE" --memo "stake-$name" \
       >"$WORK/stake-$name.log" 2>&1 || true
     cat "$WORK/stake-$name.log"
     if grep -q "TX hash:" "$WORK/stake-$name.log"; then
@@ -385,7 +421,30 @@ E2E_WALLET_DIR="$WORK/wallets/desktop" "$WORK/android-desktop-tx" sync | tee -a 
 if [[ "${SKIP_IOS:-0}" != 1 ]]; then
   E2E_WALLET_DIR="$WORK/wallets/ios" "$WORK/ios-tx" sync | tee -a "$WORK/wallets/ios/sync.out"
 fi
-"$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial | tee -a "$WORK/moon-sync.log" | tail -8
+"$MOON" -w "$MOON_WALLET" -s "$LWD_URL" sync --force-trial | tee -a "$WORK/moon-sync.log" | tail -8
+
+# One Moonshine send. The previous send's change stays unspendable until it
+# is mined, so keep syncing for up to 90 s, like the FFI senders do.
+# Prints the send output; returns non-zero if it never went through.
+moon_send() {
+  local out="" start=$SECONDS
+  "$MOON" -w "$MOON_WALLET" config --experimental-unifomr true >/dev/null
+  while (( SECONDS - start < 90 )); do
+    "$MOON" -w "$MOON_WALLET" -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
+    if out="$("$MOON" -w "$MOON_WALLET" -s "$LWD_URL" tx send "$@" 2>&1)"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if grep -qi 'rate limit\|ResourceExhausted' <<<"$out"; then
+      sleep 6
+      continue
+    fi
+    grep -q 'Insufficient funds' <<<"$out" || break
+    sleep 3
+  done
+  printf '%s\n' "$out"
+  return 1
+}
 
 send_pair() {
   local src="$1" dst="$2" dst_addr="$3"
@@ -396,9 +455,11 @@ send_pair() {
       for ((i=0; i<COUNT; i++)); do
         # Own change notes are not addressed by the recipient clue, so strict
         # UnifOMR sync never credits them. Trial-decrypt keeps the next input.
-        "$MOON" -w e2e_moon config --experimental-unifomr true >/dev/null
-    "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
-        if out="$("$MOON" -w e2e_moon -s "$LWD_URL" tx send --to "$dst_addr" --amount "$AMOUNT" --fee "$FEE" --memo "e2e-$src-$dst-$i" 2>&1)"; then
+        local sent=0 out=""
+        if out="$(moon_send --to "$dst_addr" --amount "$AMOUNT" --fee "$FEE" --memo "e2e-$src-$dst-$i")"; then
+          sent=1
+        fi
+        if (( sent )); then
           echo "$out" | awk '/TX hash:/{print}'
           ok=$((ok+1))
         else
@@ -441,9 +502,7 @@ no_omr_send() {
   local dst="$1" dst_addr="$2"
   local ok=0 fail=0 i out
   for ((i=0; i<FALLBACK_COUNT; i++)); do
-    "$MOON" -w e2e_moon config --experimental-unifomr true >/dev/null
-    "$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial >/dev/null 2>&1 || true
-    if out="$("$MOON" -w e2e_moon -s "$LWD_URL" tx send --no-omr --to "$dst_addr" --amount "$AMOUNT" --fee "$FEE" --memo "nomr-$dst-$i" 2>&1)"; then
+    if out="$(moon_send --no-omr --to "$dst_addr" --amount "$AMOUNT" --fee "$FEE" --memo "nomr-$dst-$i")"; then
       echo "$out" | awk '/TX hash:/{print}'
       ok=$((ok+1))
     else
@@ -460,10 +519,10 @@ no_omr_send android "$AND_ADDR" || echo "NOOMR_FAIL android"
 no_omr_send desktop "$DESK_ADDR" || echo "NOOMR_FAIL desktop"
 
 echo "=== final sync and history $(iso_now) ==="
-E2E_WALLET_DIR="$WORK/wallets/android" "$WORK/android-desktop-tx" sync | tee "$WORK/wallets/android/final-sync.out"
-E2E_WALLET_DIR="$WORK/wallets/desktop" "$WORK/android-desktop-tx" sync | tee "$WORK/wallets/desktop/final-sync.out"
-"$MOON" -w e2e_moon -s "$LWD_URL" sync --force-trial | tee "$WORK/moon-final-sync.log" | tail -8
-"$MOON" -w e2e_moon balance | tee "$WORK/moon-final-balance.txt"
-"$MOON" -w e2e_moon tx list | tee "$WORK/moon-tx-list.txt" | tail -20
+E2E_WALLET_DIR="$WORK/wallets/android" retry_rate_limited "$WORK/android-desktop-tx" sync | tee "$WORK/wallets/android/final-sync.out"
+E2E_WALLET_DIR="$WORK/wallets/desktop" retry_rate_limited "$WORK/android-desktop-tx" sync | tee "$WORK/wallets/desktop/final-sync.out"
+retry_rate_limited "$MOON" -w "$MOON_WALLET" -s "$LWD_URL" sync --force-trial | tee "$WORK/moon-final-sync.log" | tail -8
+"$MOON" -w "$MOON_WALLET" balance | tee "$WORK/moon-final-balance.txt"
+"$MOON" -w "$MOON_WALLET" tx list | tee "$WORK/moon-tx-list.txt" | tail -20
 
 echo "=== done $(iso_now) log=$LOG ==="
