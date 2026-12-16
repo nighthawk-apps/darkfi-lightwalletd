@@ -6,6 +6,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Unreleased changes are added as fragments under [`changelog.d/`](changelog.d/README.md).
 
+## [0.3.22] - 2026-12-16
+
+### Security
+
+- `FetchPirMessages` checks the padded range, query count and query ciphertexts before it reads any block, and loads payloads through its own small cache instead of preparing a Round-1 clue window. A flood of Round-2 requests no longer burns FHE preparation CPU or evicts the windows `GetUnifOmrDigestFromPool` reuses. `GetUnifOmrDigestFromPool` rejects unpadded ranges before the pool lookup.
+- Round 2 is bound to the Round-1 chain: `OmrDigestResponse.window_end_hash` carries the hash of the window's last covered block, and `PirMessagesRequest.expected_end_hash`, when set, must be 32 bytes and match it. Otherwise the server answers `ABORTED` rather than serving another chain's messages after a reorg. Proto `3.0.0`, in lockstep with blackhawk.
+- Clue-key directory buckets: inserts into a bucket are serialized, so the 1024-entry cap cannot be raced past, and `GetClueKeyBucket` no longer truncates. A full bucket answers `RESOURCE_EXHAUSTED`. Each entry records when it was last registered. A full bucket evicts its stalest entry only if that entry has not been refreshed for 7 days. Each bucket admits at most 64 new keys per hour. `RegisterCluePublicKey` requires an exact 2,596-byte UnifOMR clue key that parses, and answers `UNIMPLEMENTED` without the `unifomr` feature. The directory moves to a new sled tree, `lightwalletd_omr_clue_key_buckets_v2`. On startup the server drops the old `lightwalletd_omr_clue_key_buckets` tree, so wallets must register their clue keys again after the upgrade.
+
+### Fixed
+
+- `scripts/e2e_localnet_clients.sh`: every wallet now registers its UnifOMR clue key (FFI wallets with one strict sync right after init, Moonshine with one strict sync after funding), so UnifOMR senders find recipients. Moonshine wallets are created with `--birthday 0` (create used the configured live server's tip, beyond any localnet height) and default to a name derived from `$WORK` (override with `MOON_WALLET`). Moonshine sends wait up to 90 s for unconfirmed change and retry on rate limits, the localnet lightwalletd disables its per-IP rate limits, and syncs retry when rate limited.
+
+### Dependencies
+
+- DarkFi pin `4567ceb9b`: `nighthawk24/darkfi` `nighthawk-testnet` with upstream `master` `0cd5c5d66` merged in, plus `zstd-safe` 7.4.2 so `drk` builds next to Arti 0.49, and `serde` 1.0.230 in DarkFi's lockfile (1.0.229 is yanked).
+- Lockfile refreshed to the newest semver-compatible crates, including `tokio` 1.54.2, `tonic` 0.14.11, `hyper` 1.13.1 and `rustls` 0.23.49. CI builds `blackhawk-unifomr` from blackhawk 0.4.6 (`7ff2d3a88a`).
+
+## [0.3.21] - 2026-12-11
+
+### Security
+
+- UnifOMR clue-key directory: `GetClueKeyBucket` (replacing `GetCluePublicKey`) returns every registration in the requested 8-bit bucket with the recipient's own ownership proof, which senders verify against the payment key. The server learns only the bucket and can no longer substitute a key. Decoy keys (which the server could open), the directory attestation key, its pepper and `LightInfo.directory_attest_pubkey` are removed; an unregistered recipient is simply absent. Proto `3.0.0`.
+- UnifOMR Round 2 is `FetchPirMessages` (replacing `FetchPirBatch`, `FetchPirBatchStream` and the unpooled `GetUnifOmrDigest`): PIR over the digest window's clue-carrying outputs in slot order, one bounded entry per output, always streaming 568 limbs, so the request and response do not reveal whether or how much a wallet matched. `MAX_OMR_MESSAGES` is now 32768 (8 PIR stripes) and stored `omr_metadata_enc` is capped at 448 bytes.
+
+### Changed
+
+- Rust edition 2024 with MSRV 1.97. Clue-hint and metadata slot counters use `Atomic*::try_update` instead of the deprecated `fetch_update`, and config tests no longer mutate `HOME` (tilde expansion takes the home folder as a parameter).
+
+### Removed
+
+- Startup cache migrations for pre-release formats: renamed `_v1`/`_v2` trees and meta keys, `v3`-prefixed clue public key rows, and tip snapshots stored only in META. A node whose cache predates 0.3.17 must run 0.3.17 once first, or clear its cache directory and resync.
+- The `tip_merkle_schema` meta key and the startup rebuild of pre-sentinel tip Merkle snapshots, unused dead helpers, and legacy `func_code` notes. An unreadable tip tree is still rebuilt from cached coins on startup.
+
+### Dependencies
+
+- DarkFi pin `8d2a24c48` (Arti 0.49). Arti's transitive `rusqlite` moves to 0.42, which bundles SQLite 3.54.1 and clears RUSTSEC-2026-0459.
+
+## [0.3.20] - 2026-12-07
+
+### Security
+
+- UnifOMR server paths: tighter PIR stream limits and rate accounting, detection-key pool admission, clue window caching, and `output_index` validation on broadcast.
+
+### Fixed
+
+- Pre-broadcast OMR clue rows are kept when the darkfid reply is lost, because the transaction may still have gone out. They are dropped only on an explicit RPC rejection.
+- gRPC through Cloudflare Tunnel: `cloudflared` is forced onto HTTP/2 (QUIC strips trailers), origin SNI and Host headers are set, and the docs cover the dashboard's gRPC switch and Caddy `h2c` `reverse_proxy` settings.
+
 ## [0.3.19] - 2026-12-05
 
 ### Security

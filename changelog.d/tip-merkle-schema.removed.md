@@ -1,1 +1,0 @@
-- The `tip_merkle_schema` meta key and the startup rebuild of pre-sentinel tip Merkle snapshots, unused dead helpers, and legacy `func_code` notes. An unreadable tip tree is still rebuilt from cached coins on startup.

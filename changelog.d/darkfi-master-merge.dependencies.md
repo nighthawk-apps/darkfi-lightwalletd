@@ -1,1 +1,0 @@
-- DarkFi pin `679d20f54`: `nighthawk24/darkfi` `nighthawk-testnet` with upstream `master` `0cd5c5d66` merged in, plus `zstd-safe` 7.4.2 so `drk` builds next to Arti 0.49.

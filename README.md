@@ -2,7 +2,7 @@
 
 Privacy-preserving gRPC light-wallet server for the **DarkFi** network. Indexes blocks from `darkfid` into compact blocks in sled and serves light clients over gRPC.
 
-**0.3.21** · gRPC proto `3.0.0` · DarkFi pin `679d20f54` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · Aligns with Nighthawk Android `3.3.00`, iOS `3.3.00`, Desktop `3.3.0`, and Moonshine `3.2.10`. Public testnet clients use `https://testnet.lightwalletd.com`.
+**0.3.22** · gRPC proto `3.0.0` · DarkFi pin `4567ceb9b` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.6` · Aligns with Nighthawk Android `3.3.01`, iOS `3.3.01`, Desktop `3.3.1`, and Moonshine `3.3.1`. Public testnet clients use `https://testnet.lightwalletd.com`.
 
 ## Overview
 
@@ -12,7 +12,7 @@ Privacy-preserving gRPC light-wallet server for the **DarkFi** network. Indexes 
 
 ## Prerequisites & build
 
-Requires **Rust 1.97+** (edition 2024), **`protoc`** (`brew install protobuf`), a running **`darkfid`** JSON-RPC node, and sibling checkouts of `../darkfi-nighthawk-testnet` (`679d20f54`) and `../blackhawk`.
+Requires **Rust 1.97+** (edition 2024), **`protoc`** (`brew install protobuf`), a running **`darkfid`** JSON-RPC node, and sibling checkouts of `../darkfi-nighthawk-testnet` (`4567ceb9b`) and `../blackhawk`.
 
 ```bash
 # Clones/updates sibling darkfi-nighthawk-testnet and builds the default binary
