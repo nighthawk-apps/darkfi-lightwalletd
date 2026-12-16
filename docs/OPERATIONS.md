@@ -65,14 +65,18 @@ grpcurl -insecure -import-path proto -proto lightwallet.proto \
 
 ### Build & Deploy `darkfi-lightwalletd` on Mac Studio
 
-Use the **stable** Rust toolchain on macOS (nightly breaks `branches 0.4.6`):
+Use the **stable** Rust toolchain on macOS (nightly breaks `branches 0.4.6`). The public testnet server runs with UnifOMR, so build with `--features unifomr`; clients keep UnifOMR opt-in. A default build turns UnifOMR off for every client.
 
 ```bash
 cd ~/GitHub/darkfi-lightwalletd
-RUSTUP_TOOLCHAIN=stable cargo build --release
+RUSTUP_TOOLCHAIN=stable cargo build --release --locked --features unifomr
 ./scripts/deploy-studio-lwd.sh
 ~/bin/darkfi-lightwalletd --version
+grpcurl -import-path proto -proto lightwallet.proto -d '{}' \
+  testnet.lightwalletd.com:443 darkfi.lightwallet.DarkFiLightWallet/GetOmrCapabilities
 ```
+
+`GetOmrCapabilities` must answer `"enabled": true` and `"scheme": "unifomr-v2"`. The build needs `../blackhawk` at the commit in `.github/workflows/ci.yml` `BLACKHAWK_PIN` and `../darkfi-nighthawk-testnet` at `scripts/darkfi.rev`.
 
 > **CPU headroom note (`org.darkfi.xmrig`):** Keep `xmrig` thread count conservative (e.g. `-t 4` to `-t 6`, rather than saturating all cores) so `darkfid`, `darkfi-lightwalletd`, and Xcode test runs retain headroom during multi-tester bursts.
 
