@@ -93,6 +93,9 @@ pub const MAX_CLUE_PUBKEY_ENTRIES: usize = 100_000;
 /// would refuse every later recipient in it for good.
 pub const CLUE_KEY_STALE_SECS: u64 = 7 * 86_400;
 
+/// Minimum interval between full cross-bucket stale clue-pubkey sweeps.
+pub const CLUE_PUBKEY_SWEEP_SECS: u64 = 60;
+
 /// New payment keys one directory bucket admits per
 /// [`CLUE_BUCKET_RATE_WINDOW_SECS`]. Refreshes and key rotations of an
 /// already registered payment key are not counted. Filling an empty bucket
@@ -221,6 +224,8 @@ pub struct Cache {
     pub(super) tip_tree: Mutex<LiveTipTree>,
     /// Unix seconds of the last full OMR clue-hint meta scan.
     pub(super) omr_hint_sweep_unix: AtomicU64,
+    /// Unix seconds of the last full cross-bucket stale clue-pubkey sweep.
+    pub(super) clue_pubkey_sweep_unix: AtomicU64,
     /// Live entry count in `omr_clue_pubkeys` (avoids O(N) sled scans on insert).
     pub(super) clue_pubkey_count: AtomicUsize,
     /// One lock per clue-directory bucket, indexed by bucket number. Held for

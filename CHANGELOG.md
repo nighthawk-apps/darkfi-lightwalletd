@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Unreleased changes are added as fragments under [`changelog.d/`](changelog.d/README.md).
 
+## [0.3.23] - 2026-12-21
+
+### Changed
+
+- OMR block cache keeps round-window metadata needed for strict UnifOMR reorg checks; additional RPC and unit tests cover the paths.
+- Studio deploy script builds with the `unifomr` feature and verifies `GetOmrCapabilities` after restart.
+
+### Dependencies
+
+- CI and lockfile pin blackhawk `0.4.8` (`1a7cee6eb1`); refresh for compatible crate updates.
+
 ## [0.3.22] - 2026-12-16
 
 ### Security

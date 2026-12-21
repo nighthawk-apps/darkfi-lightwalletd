@@ -140,7 +140,22 @@ impl Cache {
         let bucket = crate::clue_ownership::clue_key_bucket(payment_pubkey);
         let key = clue_registry_key(bucket, payment_pubkey);
         let value = encode_clue_row(key_version, now, ownership_proof, clue_pk);
+        self.store_clue_row(bucket, key, value, key_version, clue_pk, now, true)
+    }
 
+    /// Insert or refresh one validated row. With `may_sweep`, a full directory
+    /// is swept once for stale keys in every bucket before giving up.
+    #[allow(clippy::too_many_arguments)]
+    fn store_clue_row(
+        &self,
+        bucket: u32,
+        key: [u8; 34],
+        value: Vec<u8>,
+        key_version: u64,
+        clue_pk: &[u8],
+        now: u64,
+        may_sweep: bool,
+    ) -> std::result::Result<(), ClueStoreError> {
         // Every write to the bucket holds this lock, so the room check, the
         // eviction, and the insert cannot interleave with another
         // registration and push the bucket past its cap.
@@ -199,6 +214,25 @@ impl Cache {
                     );
                     batch.remove(old);
                 }
+                _ if may_sweep && rows < crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES => {
+                    // The directory is full but this bucket has room. Stale
+                    // keys in other buckets must not hold it full forever.
+                    // Release this bucket first: the sweep takes each bucket
+                    // lock in turn, and two are never held at once.
+                    drop(state);
+                    if self.prune_stale_clue_pubkeys_at(now)? == 0 {
+                        return Err(ClueStoreError::Exhausted(CLUE_REGISTRY_FULL));
+                    }
+                    return self.store_clue_row(
+                        bucket,
+                        key,
+                        value,
+                        key_version,
+                        clue_pk,
+                        now,
+                        false,
+                    );
+                }
                 _ => return Err(ClueStoreError::Exhausted(full)),
             }
         }
@@ -211,6 +245,72 @@ impl Cache {
         }
         state.new_keys += 1;
         Ok(())
+    }
+
+    /// Sweep stale (or malformed) clue-pubkey rows across all buckets so empty
+    /// buckets cannot stay permanently locked once global capacity is reached.
+    /// Locks at most one bucket mutex at a time to avoid deadlock.
+    pub(crate) fn sweep_stale_clue_pubkeys_at(&self, now: u64) -> Result<usize> {
+        let mut removed = 0usize;
+        for (bucket, lock) in self.clue_buckets.iter().enumerate() {
+            let Ok(prefix) = u16::try_from(bucket).map(u16::to_be_bytes) else {
+                break;
+            };
+            let _state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut batch = sled::Batch::default();
+            let mut bucket_removed = 0usize;
+            for item in self.omr_clue_pubkeys.scan_prefix(prefix) {
+                let (k, v) = item?;
+                let stale = parse_clue_row(&v).is_none_or(|row| {
+                    now.saturating_sub(row.refreshed_unix) >= CLUE_KEY_STALE_SECS
+                });
+                if stale {
+                    batch.remove(k);
+                    bucket_removed += 1;
+                }
+            }
+            if bucket_removed > 0 {
+                self.omr_clue_pubkeys.apply_batch(batch)?;
+                saturating_sub_count(&self.clue_pubkey_count, bucket_removed);
+                removed += bucket_removed;
+            }
+        }
+        if removed > 0 {
+            debug!(
+                target: "lightwalletd::cache",
+                "Swept {removed} stale clue-pubkey entries across directory buckets"
+            );
+        }
+        Ok(removed)
+    }
+
+    /// Throttled wrapper around [`Self::sweep_stale_clue_pubkeys_at`].
+    pub fn prune_stale_clue_pubkeys_at(&self, now: u64) -> Result<usize> {
+        let prev = self.clue_pubkey_sweep_unix.load(Ordering::Relaxed);
+        if prev != 0 && now >= prev && now.saturating_sub(prev) < CLUE_PUBKEY_SWEEP_SECS {
+            return Ok(0);
+        }
+        if self
+            .clue_pubkey_sweep_unix
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(0);
+        }
+        match self.sweep_stale_clue_pubkeys_at(now) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                let _ = self.clue_pubkey_sweep_unix.compare_exchange(
+                    now,
+                    prev,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Take one directory slot unless the directory is at its cap.
@@ -293,6 +393,13 @@ impl Cache {
     /// hash still drops that entry when it is expired.
     pub fn prune_expired_omr_clue_hints(&self) -> Result<()> {
         let now = omr_hint_unix_now();
+        // M16: periodic stale clue-pubkey sweep alongside hint expiry.
+        if let Err(e) = self.prune_stale_clue_pubkeys_at(now) {
+            debug!(
+                target: "lightwalletd::cache",
+                "stale clue-pubkey sweep failed: {e}"
+            );
+        }
         let prev = self.omr_hint_sweep_unix.load(Ordering::Relaxed);
         if prev != 0 && now.saturating_sub(prev) < OMR_CLUE_HINT_SWEEP_SECS {
             return Ok(());
@@ -560,5 +667,22 @@ pub(super) fn parse_stored_omr_clue_hint(stored: &[u8]) -> (Option<u32>, Vec<u8>
         (None, clue)
     } else {
         (Some(idx), clue)
+    }
+}
+
+/// Lowers a row counter by `n` without wrapping below zero. A plain compare-exchange
+/// loop: `fetch_update` is deprecated on current Rust, and this builds on the 1.97 MSRV.
+fn saturating_sub_count(counter: &AtomicUsize, n: usize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        match counter.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(n),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
     }
 }

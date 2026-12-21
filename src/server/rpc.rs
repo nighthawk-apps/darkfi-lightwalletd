@@ -1222,6 +1222,8 @@ impl DarkFiLightWallet for LightWalletService {
         #[cfg(feature = "unifomr")]
         {
             let peer = self.peer_rate_ip(&request);
+            // Rate-limit before handle validation or sled reads (tip/range check).
+            self.check_omr_rate_limit(peer, 1)?;
             let req = request.into_inner();
             if req.handle.len() != 32 {
                 return Err(Status::invalid_argument(
@@ -1233,9 +1235,6 @@ impl DarkFiLightWallet for LightWalletService {
             // An unpadded range would publish the scan cursor. Refuse it
             // before any pool lookup or FHE work.
             require_padded_block_range(&self.cache, req.start_height, req.end_height)?;
-            // Same OMR limiter as RegisterDetectionKey. A miss still costs one credit
-            // so handle scanning cannot skip the limiter. Do not log the handle.
-            self.check_omr_rate_limit(peer, 1)?;
             let pooled = {
                 let mut pool = self.pool_lock()?;
                 pool.lookup(&handle, detection_pool::unix_now())

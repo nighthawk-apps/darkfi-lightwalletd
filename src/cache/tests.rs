@@ -1279,18 +1279,30 @@ fn clue_registry_full_evicts_only_stale_keys_from_the_same_bucket() {
         "{err:?}"
     );
     let later = T0 + CLUE_KEY_STALE_SECS;
-    // Bucket 12 holds nothing to evict.
-    assert!(matches!(
-        cache.store_clue_public_key_at(&c[0], &[1; 8], 1, &[2; 4], later),
-        Err(ClueStoreError::Exhausted(_))
-    ));
-    // Bucket 10 evicts its own stale key, never bucket 11's.
+    // M16: Once entries in buckets 10 and 11 go stale, an empty bucket (12) can
+    // register after the cross-bucket stale sweep frees global capacity.
     cache
-        .store_clue_public_key_at(&a[1], &[1; 8], 1, &[2; 4], later)
+        .store_clue_public_key_at(&c[0], &[1; 8], 1, &[2; 4], later)
         .unwrap();
     assert!(cache.get_clue_public_key_entry(&a[0]).unwrap().is_none());
-    assert!(cache.get_clue_public_key_entry(&a[1]).unwrap().is_some());
+    assert!(cache.get_clue_public_key_entry(&b[0]).unwrap().is_none());
+    assert!(cache.get_clue_public_key_entry(&c[0]).unwrap().is_some());
+    assert_eq!(cache.clue_pubkey_count(), 1);
+
+    // Fresh entries in another bucket are never evicted.
+    cache
+        .store_clue_public_key_at(&b[0], &[1; 8], 1, &[2; 4], later + 10)
+        .unwrap();
+    assert_eq!(cache.clue_pubkey_count(), 2);
+    let err = cache
+        .store_clue_public_key_at(&a[1], &[1; 8], 1, &[2; 4], later + 20)
+        .unwrap_err();
+    assert!(
+        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("registry is full")),
+        "{err:?}"
+    );
     assert!(cache.get_clue_public_key_entry(&b[0]).unwrap().is_some());
+    assert!(cache.get_clue_public_key_entry(&c[0]).unwrap().is_some());
     assert_eq!(cache.clue_pubkey_count(), 2);
 }
 

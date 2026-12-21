@@ -31,25 +31,43 @@ for arg in "$@"; do
 done
 
 STUDIO_SSH_TARGET="${STUDIO_SSH_TARGET:-}"
-STUDIO_REPO_DIR="${STUDIO_REPO_DIR:-${REPO:-$HOME/darkfi-lightwalletd}}"
+EXPLICIT_REPO_DIR="${STUDIO_REPO_DIR:-${REPO:-}}"
 LWD_PUBLIC_HOST="${LWD_PUBLIC_HOST:-testnet.lightwalletd.com}"
 LWD_PORT="${LWD_PORT:-9067}"
 LISTEN_WAIT_S="${LISTEN_WAIT_S:-60}"
 
 if [[ "$REMOTE" == 1 ]]; then
   [[ -n "$STUDIO_SSH_TARGET" ]] || { echo "set STUDIO_SSH_TARGET" >&2; exit 1; }
-  REMOTE_ENV=$(printf 'STUDIO_REPO_DIR=%q LWD_PUBLIC_HOST=%q LWD_PORT=%q LISTEN_WAIT_S=%q' \
-    "$STUDIO_REPO_DIR" "$LWD_PUBLIC_HOST" "$LWD_PORT" "$LISTEN_WAIT_S")
+  REMOTE_ENV=$(printf 'LWD_PUBLIC_HOST=%q LWD_PORT=%q LISTEN_WAIT_S=%q' \
+    "$LWD_PUBLIC_HOST" "$LWD_PORT" "$LISTEN_WAIT_S")
+  # Do not expand the caller's $HOME into the remote STUDIO_REPO_DIR.
+  if [[ -n "$EXPLICIT_REPO_DIR" ]]; then
+    REMOTE_ENV+=" $(printf 'STUDIO_REPO_DIR=%q' "$EXPLICIT_REPO_DIR")"
+  fi
   exec ssh "$STUDIO_SSH_TARGET" "env $REMOTE_ENV bash -s" < "${BASH_SOURCE[0]}"
 fi
 
-REPO="$STUDIO_REPO_DIR"
+if [[ -n "$EXPLICIT_REPO_DIR" ]]; then
+  REPO="$EXPLICIT_REPO_DIR"
+elif [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+else
+  REPO="$HOME/GitHub/darkfi-lightwalletd"
+fi
 INSTALL_BIN="${INSTALL_BIN:-$HOME/bin/darkfi-lightwalletd}"
 PLIST_ID="${PLIST_ID:-org.darkfi.lightwalletd}"
 PLIST="$HOME/Library/LaunchAgents/${PLIST_ID}.plist"
 CONFIG="${CONFIG:-$HOME/.config/darkfi/lightwalletd.toml}"
 LOG_DIR="${LOG_DIR:-$HOME/Library/Logs/darkfi}"
 LWD_BIN_SRC="${LWD_BIN_SRC:-}"
+
+# `--remote` runs in a non-interactive shell, which does not have Homebrew on PATH.
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+command -v grpcurl >/dev/null 2>&1 || {
+  echo "grpcurl is needed to check the new service (brew install grpcurl)" >&2
+  exit 1
+}
+[[ -f "$REPO/proto/lightwallet.proto" ]] || { echo "missing $REPO/proto/lightwallet.proto" >&2; exit 1; }
 
 mkdir -p "$(dirname "$INSTALL_BIN")" "$LOG_DIR" "$(dirname "$CONFIG")"
 
@@ -89,7 +107,48 @@ if [[ "$(uname -s)" == Darwin ]]; then
   fi
 fi
 # Keep the running service if the new binary cannot start.
-"$tmp_bin" --version || { echo "new binary failed to run" >&2; exit 1; }
+new_version=$("$tmp_bin" --version) || { echo "new binary failed to run" >&2; exit 1; }
+echo "$new_version"
+# Strict UnifOMR wallets cannot sync from a build without the feature. Refuse
+# it here, while the running service is untouched.
+if [[ "$new_version" != *" +unifomr" ]]; then
+  echo "new binary was built without --features unifomr; not deploying it" >&2
+  exit 1
+fi
+prev_bin="${INSTALL_BIN}.prev"
+prev_plist="${PLIST}.prev"
+rm -f "$prev_bin" "$prev_plist"
+had_prev_bin=0
+had_prev_plist=0
+if [[ -f "$INSTALL_BIN" ]]; then
+  cp -p "$INSTALL_BIN" "$prev_bin"
+  had_prev_bin=1
+fi
+if [[ -f "$PLIST" ]]; then
+  cp -p "$PLIST" "$prev_plist"
+  had_prev_plist=1
+fi
+service="gui/$(id -u)/${PLIST_ID}"
+
+rollback() {
+  local reason="$1"
+  echo "deploy failed (${reason}); rolling back" >&2
+  if [[ "$had_prev_bin" == 1 && -f "$prev_bin" ]]; then
+    mv -f "$prev_bin" "$INSTALL_BIN"
+    if [[ "$had_prev_plist" == 1 && -f "$prev_plist" ]]; then
+      mv -f "$prev_plist" "$PLIST"
+    fi
+    launchctl bootout "$service" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+    launchctl kickstart -k "$service" 2>/dev/null || true
+    echo "restored the previous binary" >&2
+  else
+    launchctl bootout "$service" 2>/dev/null || true
+    rm -f "$PLIST" "$INSTALL_BIN" "$prev_bin" "$prev_plist"
+    echo "stopped service and removed new install (no previous binary to restore)" >&2
+  fi
+}
+
 mv -f "$tmp_bin" "$INSTALL_BIN"
 tmp_bin=""
 
@@ -135,11 +194,17 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 if [[ "$unloaded" != 1 ]]; then
-  echo "old ${PLIST_ID} did not unload within 30s; not starting the new one" >&2
+  rollback "old ${PLIST_ID} did not unload within 30s"
   exit 1
 fi
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-launchctl kickstart -k "$service"
+if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+  rollback "launchctl bootstrap failed"
+  exit 1
+fi
+if ! launchctl kickstart -k "$service"; then
+  rollback "launchctl kickstart failed"
+  exit 1
+fi
 
 # The new process, not a leftover one, must own the loopback listener.
 listening_pid=""
@@ -153,12 +218,28 @@ for _ in $(seq 1 "$LISTEN_WAIT_S"); do
   sleep 1
 done
 if [[ -z "$listening_pid" ]]; then
-  echo "${PLIST_ID} is not listening on 127.0.0.1:${LWD_PORT} after ${LISTEN_WAIT_S}s" >&2
   tail -50 "$LOG_DIR/lightwalletd.err.log" 2>/dev/null || true
+  rollback "${PLIST_ID} is not listening on 127.0.0.1:${LWD_PORT} after ${LISTEN_WAIT_S}s"
   exit 1
 fi
 
 echo "lightwalletd (pid ${listening_pid}) listening on 127.0.0.1:$LWD_PORT"
+
+# A binary built without `--features unifomr` starts and listens, but no strict
+# UnifOMR wallet can sync from it. Put the previous binary back then, or stop the
+# service on a first install.
+omr_ok=1
+omr=$(grpcurl -plaintext -max-time 20 -import-path "$REPO/proto" -proto lightwallet.proto -d '{}' \
+  "127.0.0.1:${LWD_PORT}" darkfi.lightwallet.DarkFiLightWallet/GetOmrCapabilities 2>&1) || omr_ok=0
+if [[ "$omr_ok" != 1 ]] ||
+  ! grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' <<<"$omr" ||
+  ! grep -Eq '"scheme"[[:space:]]*:[[:space:]]*"unifomr-v2"' <<<"$omr"; then
+  echo "GetOmrCapabilities answered:" >&2
+  echo "$omr" >&2
+  rollback "${PLIST_ID} failed UnifOMR capability check"
+  exit 1
+fi
+rm -f "$prev_bin" "$prev_plist"
 echo "public URL (via Cloudflare Tunnel): https://${LWD_PUBLIC_HOST}"
 if ! grep -q com.cloudflare.lightwalletd <<<"$(launchctl list 2>/dev/null || true)"; then
   echo "hint: run ./scripts/setup-cloudflare-tunnel.sh if the tunnel is not installed" >&2

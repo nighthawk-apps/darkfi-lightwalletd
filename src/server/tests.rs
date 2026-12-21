@@ -431,6 +431,39 @@ async fn pool_digest_missing_and_expired_handles_are_not_found() {
     );
 }
 
+#[cfg(feature = "unifomr")]
+#[tokio::test]
+async fn pool_digest_rate_limits_before_range_or_handle_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (mut svc, _) = test_service(cache);
+    svc.omr_rate_limiter = Arc::new(PeerRateLimiter::new(1, Duration::from_secs(60)));
+
+    let first = DarkFiLightWallet::get_unif_omr_digest_from_pool(
+        &svc,
+        Request::new(proto::PoolDigestRequest {
+            handle: vec![1, 2],
+            start_height: 0,
+            end_height: 10,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(first.code(), tonic::Code::InvalidArgument);
+
+    let second = DarkFiLightWallet::get_unif_omr_digest_from_pool(
+        &svc,
+        Request::new(proto::PoolDigestRequest {
+            handle: vec![1, 2],
+            start_height: 0,
+            end_height: 10,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(second.code(), tonic::Code::ResourceExhausted);
+}
+
 #[tokio::test]
 async fn subscribe_blocks_skips_unsent_tip_instead_of_dropping() {
     let dir = tempfile::tempdir().unwrap();

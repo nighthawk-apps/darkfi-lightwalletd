@@ -53,11 +53,19 @@ enum CliAction {
     Version,
 }
 
+/// `+unifomr` marks a build with the `unifomr` feature, so a deploy can refuse
+/// a binary that strict UnifOMR wallets cannot sync from before it stops the
+/// running service.
 fn version_string() -> String {
     format!(
-        "darkfi-lightwalletd {} ({})",
+        "darkfi-lightwalletd {} ({}){}",
         env!("CARGO_PKG_VERSION"),
-        option_env!("GIT_HASH").unwrap_or("unknown")
+        option_env!("GIT_HASH").unwrap_or("unknown"),
+        if cfg!(feature = "unifomr") {
+            " +unifomr"
+        } else {
+            ""
+        }
     )
 }
 
@@ -696,7 +704,7 @@ mod header_tests {
 
     #[test]
     fn cli_args_parse_flags_and_reject_unknown() {
-        use super::{CliAction, parse_cli_args};
+        use super::{CliAction, parse_cli_args, version_string};
 
         assert_eq!(
             parse_cli_args(["lwd"]).unwrap(),
@@ -726,6 +734,10 @@ mod header_tests {
             CliAction::Version
         );
         assert_eq!(parse_cli_args(["lwd", "-V"]).unwrap(), CliAction::Version);
+        assert_eq!(
+            version_string().ends_with(" +unifomr"),
+            cfg!(feature = "unifomr")
+        );
         assert!(parse_cli_args(["lwd", "--config"]).is_err());
         assert!(parse_cli_args(["lwd", "--unknown-flag"]).is_err());
         assert!(parse_cli_args(["lwd", "extra-positional"]).is_err());

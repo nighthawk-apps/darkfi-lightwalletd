@@ -55,6 +55,7 @@ impl Cache {
                 load_failed: false,
             }),
             omr_hint_sweep_unix: AtomicU64::new(0),
+            clue_pubkey_sweep_unix: AtomicU64::new(0),
             clue_pubkey_count: AtomicUsize::new(0),
             clue_buckets: (0..crate::clue_ownership::CLUE_BUCKET_COUNT)
                 .map(|_| Mutex::new(ClueBucketState::default()))
