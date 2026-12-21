@@ -43,6 +43,7 @@ Generate self-signed or Let's Encrypt certs and leaf SHA-256 TLS pin for non-loo
 ## Documentation
 
 - [Extended README](docs/readme-extended.md) — architecture, full config & client wiring, gRPC API & wire constants, feature/privacy matrices, infrastructure sizing, and UnifOMR benchmarks
+- [MCP & AI Agent Connector Guide](docs/mcp-agents.md) — why `darkfi-lightwalletd` stays gRPC-only and how AI agents connect via `blackhawk-mcp`
 - [Operations guide](docs/OPERATIONS.md) · [TLS pinning](docs/TLS_PINNING.md) · [Deploy hardening](docs/deploy-hardening.md) · [Connectivity triage](docs/connectivity-triage.md)
 - [UnifOMR limits](docs/unifomr_mvp_limits.md) · [Sync speed plan](docs/wallet-sync-speed-plan.md) · [Verification checklist](docs/verification-checklist.md)
 - [Changelog](CHANGELOG.md) · [Contributing & Releasing](CONTRIBUTING.md)
