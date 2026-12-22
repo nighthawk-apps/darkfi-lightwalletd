@@ -130,6 +130,17 @@ if [[ -f "$PLIST" ]]; then
 fi
 service="gui/$(id -u)/${PLIST_ID}"
 
+# Stops the service and waits until it is unloaded: `launchctl bootstrap` fails with an
+# I/O error while the old one is still going away.
+stop_service() {
+  launchctl bootout "$service" 2>/dev/null || true
+  for _ in $(seq 1 60); do
+    launchctl print "$service" >/dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 rollback() {
   local reason="$1"
   echo "deploy failed (${reason}); rolling back" >&2
@@ -138,10 +149,13 @@ rollback() {
     if [[ "$had_prev_plist" == 1 && -f "$prev_plist" ]]; then
       mv -f "$prev_plist" "$PLIST"
     fi
-    launchctl bootout "$service" 2>/dev/null || true
+    stop_service || true
     launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
-    launchctl kickstart -k "$service" 2>/dev/null || true
-    echo "restored the previous binary" >&2
+    if launchctl kickstart -k "$service"; then
+      echo "restored the previous binary" >&2
+    else
+      echo "restored the previous binary, but ${PLIST_ID} is NOT running: start it by hand" >&2
+    fi
   else
     launchctl bootout "$service" 2>/dev/null || true
     rm -f "$PLIST" "$INSTALL_BIN" "$prev_bin" "$prev_plist"
@@ -182,18 +196,7 @@ cat >"$PLIST" <<EOF
 </plist>
 EOF
 
-service="gui/$(id -u)/${PLIST_ID}"
-launchctl bootout "$service" 2>/dev/null || true
-# bootstrap fails with an I/O error while the old service is still unloading.
-unloaded=0
-for _ in $(seq 1 60); do
-  if ! launchctl print "$service" >/dev/null 2>&1; then
-    unloaded=1
-    break
-  fi
-  sleep 0.5
-done
-if [[ "$unloaded" != 1 ]]; then
+if ! stop_service; then
   rollback "old ${PLIST_ID} did not unload within 30s"
   exit 1
 fi
