@@ -96,6 +96,10 @@ pub const CLUE_KEY_STALE_SECS: u64 = 7 * 86_400;
 /// Minimum interval between full cross-bucket stale clue-pubkey sweeps.
 pub const CLUE_PUBKEY_SWEEP_SECS: u64 = 60;
 
+/// Sharded per-`tx_hash` mutex count for serializing OMR clue-hint and
+/// encrypted-metadata mutations together with their TTL meta trees.
+pub(super) const OMR_TX_LOCK_SHARDS: usize = 64;
+
 /// New payment keys one directory bucket admits per
 /// [`CLUE_BUCKET_RATE_WINDOW_SECS`]. Refreshes and key rotations of an
 /// already registered payment key are not counted. Filling an empty bucket
@@ -231,6 +235,10 @@ pub struct Cache {
     /// One lock per clue-directory bucket, indexed by bucket number. Held for
     /// the whole check, eviction, and insert of a registration.
     pub(super) clue_buckets: Box<[Mutex<ClueBucketState>]>,
+    /// Sharded per-`tx_hash` locks serializing `omr_clue_hints` /
+    /// `omr_clue_hint_meta` and `omr_metadata_enc` / `omr_metadata_enc_meta`
+    /// mutations, reads-with-expiry, and sweeps so data and TTL rows never race.
+    pub(super) omr_tx_locks: Box<[Mutex<()>]>,
     /// Maximum number of distinct payment pubkeys permitted in `omr_clue_pubkeys`.
     pub(super) max_clue_pubkey_entries: AtomicUsize,
     /// Approximate live entry count in `omr_metadata_enc`.

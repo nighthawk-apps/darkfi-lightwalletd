@@ -2920,3 +2920,282 @@ fn whole_height_cut_matches_blackhawk_cap() {
         }
     }
 }
+
+#[tokio::test]
+async fn send_transaction_ipv6_peer_bind_uses_exact_ip_not_slash64() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let tx = darkfi::tx::Transaction {
+        calls: vec![],
+        proofs: vec![],
+        signatures: vec![],
+    };
+    let tx_hash = *tx.hash().inner();
+    let raw_tx = darkfi_serial::serialize(&tx);
+    let url_str = spawn_mock_darkfid(true, hex::encode(tx_hash)).await;
+    let (_tx, rx) = tokio::sync::watch::channel(0u32);
+    let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
+        url::Url::parse(&url_str).unwrap(),
+    ));
+    // Trust `0.0.0.0` (tonic Request's default unset remote_addr) so XFF sets
+    // the resolved client IPv6 address through `peer_ip` and `peer_rate_ip`.
+    let svc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        rpc,
+        "test".into(),
+        0x01,
+        10_000,
+        10_000,
+        DEFAULT_MAX_TX_BYTES,
+        rx,
+        vec!["0.0.0.0".to_string()],
+    );
+
+    let mut send_req = Request::new(proto::RawTransaction {
+        data: raw_tx,
+        omr_clue: vec![],
+        omr_clue_output_index: 0,
+        omr_metadata_enc: vec![],
+        extra_omr_clues: vec![],
+    });
+    send_req
+        .metadata_mut()
+        .insert("x-forwarded-for", "2001:db8::1234".parse().unwrap());
+    let send_resp = DarkFiLightWallet::send_transaction(&svc, send_req)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(send_resp.error.is_empty(), "{send_resp:?}");
+    assert_eq!(send_resp.tx_hash, tx_hash);
+
+    // Another host in the same IPv6 /64 must be rejected.
+    let mut other_req = Request::new(proto::OmrClueRegistration {
+        tx_hash: tx_hash.to_vec(),
+        omr_clue: vec![],
+        omr_clue_output_index: 0,
+        omr_metadata_enc: b"hijack-attempt".to_vec(),
+    });
+    other_req
+        .metadata_mut()
+        .insert("x-forwarded-for", "2001:db8::5678".parse().unwrap());
+    let err = DarkFiLightWallet::register_omr_clue(&svc, other_req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    // The masked /64 prefix itself must also not match `2001:db8::1234`.
+    let mut prefix_req = Request::new(proto::OmrClueRegistration {
+        tx_hash: tx_hash.to_vec(),
+        omr_clue: vec![],
+        omr_clue_output_index: 0,
+        omr_metadata_enc: b"prefix-attempt".to_vec(),
+    });
+    prefix_req
+        .metadata_mut()
+        .insert("x-forwarded-for", "2001:db8::".parse().unwrap());
+    let err = DarkFiLightWallet::register_omr_clue(&svc, prefix_req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    // The exact submitting IPv6 address must succeed.
+    let mut sender_req = Request::new(proto::OmrClueRegistration {
+        tx_hash: tx_hash.to_vec(),
+        omr_clue: vec![],
+        omr_clue_output_index: 0,
+        omr_metadata_enc: b"legit-memo".to_vec(),
+    });
+    sender_req
+        .metadata_mut()
+        .insert("x-forwarded-for", "2001:db8::1234".parse().unwrap());
+    DarkFiLightWallet::register_omr_clue(&svc, sender_req)
+        .await
+        .unwrap();
+    assert!(cache.has_omr_metadata_enc(&tx_hash).unwrap());
+}
+
+/// Verify `GetClueKeyBucket` enforces its own fixed 60/min per-peer read cap
+/// independently of both `clue_rate_limiter` writes (32/min) and configurable
+/// `rpc_rate_limit_per_min` (whether `0`, `600`, or `1`).
+#[tokio::test]
+async fn get_clue_key_bucket_uses_fixed_read_limiter_isolated_from_writes_and_rpc_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let endpoint = url::Url::parse("http://127.0.0.1:9").unwrap();
+    let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(endpoint));
+
+    let peer_str = "203.0.113.42";
+    let peer_ip: IpAddr = peer_str.parse().unwrap();
+
+    // Even when `rpc_rate_limit_per_min = 0` (unlimited general RPCs),
+    // GetClueKeyBucket must stay capped at CLUE_READ_RATE_LIMIT_PER_MIN (60/min)
+    // and never starve write registrations in `clue_rate_limiter`.
+    let (_tx0, rx0) = tokio::sync::watch::channel(0u32);
+    let svc_unlimited_rpc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        Arc::clone(&rpc),
+        "test".into(),
+        0x01,
+        30,
+        0,
+        DEFAULT_MAX_TX_BYTES,
+        rx0,
+        vec!["0.0.0.0".to_string()],
+    );
+
+    for i in 0..CLUE_READ_RATE_LIMIT_PER_MIN {
+        let mut req = Request::new(proto::ClueKeyBucketRequest {
+            bucket: i % crate::clue_ownership::CLUE_BUCKET_COUNT,
+        });
+        req.metadata_mut()
+            .insert("x-forwarded-for", peer_str.parse().unwrap());
+        DarkFiLightWallet::get_clue_key_bucket(&svc_unlimited_rpc, req)
+            .await
+            .unwrap_or_else(|e| panic!("GetClueKeyBucket call {i} failed unexpectedly: {e}"));
+    }
+
+    let mut over_req = Request::new(proto::ClueKeyBucketRequest { bucket: 0 });
+    over_req
+        .metadata_mut()
+        .insert("x-forwarded-for", peer_str.parse().unwrap());
+    let err = DarkFiLightWallet::get_clue_key_bucket(&svc_unlimited_rpc, over_req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+    // Exhausting GetClueKeyBucket must not block RegisterOmrClue writes.
+    let tx_hash = [0x91u8; 32];
+    svc_unlimited_rpc.remember_send_peer(tx_hash, peer_ip);
+    let mut reg_clue_req = Request::new(proto::OmrClueRegistration {
+        tx_hash: tx_hash.to_vec(),
+        omr_clue: vec![],
+        omr_clue_output_index: 0,
+        omr_metadata_enc: b"memo-after-bucket-reads".to_vec(),
+    });
+    reg_clue_req
+        .metadata_mut()
+        .insert("x-forwarded-for", peer_str.parse().unwrap());
+    DarkFiLightWallet::register_omr_clue(&svc_unlimited_rpc, reg_clue_req)
+        .await
+        .expect("RegisterOmrClue must not share rate limit with GetClueKeyBucket");
+
+    // Exhausting GetClueKeyBucket must also not block RegisterCluePublicKey writes.
+    #[cfg(feature = "unifomr")]
+    {
+        use darkfi::util::pcg::Pcg32;
+        use darkfi_sdk::crypto::Keypair;
+
+        let clue_bytes = unifomr_clue_pk(0x77);
+        let kp = Keypair::random(&mut Pcg32::new(77));
+        let pk = kp.public.to_bytes();
+        let proof =
+            crate::clue_ownership::sign_clue_pk_ownership(&kp.secret, 0x01, 1, &pk, &clue_bytes);
+        let mut reg_pk_req = Request::new(proto::CluePublicKeyRegistration {
+            payment_pubkey: pk.to_vec(),
+            clue_public_key: clue_bytes,
+            ownership_proof: proof,
+            key_version: 1,
+        });
+        reg_pk_req
+            .metadata_mut()
+            .insert("x-forwarded-for", peer_str.parse().unwrap());
+        DarkFiLightWallet::register_clue_public_key(&svc_unlimited_rpc, reg_pk_req)
+            .await
+            .expect("RegisterCluePublicKey must not share rate limit with GetClueKeyBucket");
+    }
+
+    // Raising `rpc_rate_limit_per_min` (e.g., 600/min) must likewise not raise
+    // the GetClueKeyBucket ceiling above 60/min.
+    let (_tx_high, rx_high) = tokio::sync::watch::channel(0u32);
+    let svc_high_rpc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        Arc::clone(&rpc),
+        "test".into(),
+        0x01,
+        30,
+        600,
+        DEFAULT_MAX_TX_BYTES,
+        rx_high,
+        vec!["0.0.0.0".to_string()],
+    );
+    for i in 0..CLUE_READ_RATE_LIMIT_PER_MIN {
+        let mut req = Request::new(proto::ClueKeyBucketRequest {
+            bucket: i % crate::clue_ownership::CLUE_BUCKET_COUNT,
+        });
+        req.metadata_mut()
+            .insert("x-forwarded-for", peer_str.parse().unwrap());
+        DarkFiLightWallet::get_clue_key_bucket(&svc_high_rpc, req)
+            .await
+            .unwrap_or_else(|e| panic!("high-rpc GetClueKeyBucket call {i} failed: {e}"));
+    }
+    let mut high_over_req = Request::new(proto::ClueKeyBucketRequest { bucket: 0 });
+    high_over_req
+        .metadata_mut()
+        .insert("x-forwarded-for", peer_str.parse().unwrap());
+    let err = DarkFiLightWallet::get_clue_key_bucket(&svc_high_rpc, high_over_req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+    // Conversely, exhausting GetClueKeyBucket must not consume general RPC
+    // credits (`rpc_rate_limiter`), nor be throttled by a tighter RPC limit.
+    let (_tx_tight, rx_tight) = tokio::sync::watch::channel(0u32);
+    let svc_tight_rpc = LightWalletService::with_limits(
+        Arc::clone(&cache),
+        rpc,
+        "test".into(),
+        0x01,
+        30,
+        1,
+        DEFAULT_MAX_TX_BYTES,
+        rx_tight,
+        vec!["0.0.0.0".to_string()],
+    );
+    for i in 0..CLUE_READ_RATE_LIMIT_PER_MIN {
+        let mut req = Request::new(proto::ClueKeyBucketRequest {
+            bucket: i % crate::clue_ownership::CLUE_BUCKET_COUNT,
+        });
+        req.metadata_mut()
+            .insert("x-forwarded-for", peer_str.parse().unwrap());
+        DarkFiLightWallet::get_clue_key_bucket(&svc_tight_rpc, req)
+            .await
+            .unwrap_or_else(|e| panic!("tight-rpc GetClueKeyBucket call {i} failed: {e}"));
+    }
+    let mut caps_req = Request::new(proto::Empty {});
+    caps_req
+        .metadata_mut()
+        .insert("x-forwarded-for", peer_str.parse().unwrap());
+    DarkFiLightWallet::get_omr_capabilities(&svc_tight_rpc, caps_req)
+        .await
+        .expect("GetClueKeyBucket must not consume general rpc_rate_limiter budget");
+}
+
+#[cfg(feature = "unifomr")]
+#[test]
+fn pir_payload_bytes_counts_vec_headers_and_capacity() {
+    let hdr = std::mem::size_of::<Vec<u8>>();
+    assert_eq!(pir_payload_bytes(&[]), 0);
+
+    // Empty vectors still occupy their `Vec<u8>` header slot in the spine.
+    let empties = vec![Vec::new(); 4];
+    assert_eq!(pir_payload_bytes(&empties), 4 * hdr);
+
+    // Spare capacity is accounted for, not just `len()`.
+    let mut spare = Vec::with_capacity(128);
+    spare.extend_from_slice(&[1, 2, 3]);
+    assert!(spare.capacity() >= 128);
+    assert_eq!(
+        pir_payload_bytes(std::slice::from_ref(&spare)),
+        hdr + spare.capacity()
+    );
+    assert!(pir_payload_bytes(std::slice::from_ref(&spare)) > hdr + spare.len());
+
+    let spare_cap = spare.capacity();
+    let exact = vec![0xAAu8; 16];
+    let exact_cap = exact.capacity();
+    let mixed = vec![Vec::new(), spare, exact];
+    assert_eq!(
+        pir_payload_bytes(&mixed),
+        hdr + (hdr + spare_cap) + (hdr + exact_cap)
+    );
+}

@@ -935,12 +935,20 @@ fn omr_metadata_enc_rejects_a_new_tx_when_entry_cap_is_full() {
     assert!(cache.has_omr_metadata_enc(&first).unwrap());
     assert!(!cache.has_omr_metadata_enc(&second).unwrap());
 
-    // Replacing the live hash does not need a free slot.
-    cache
-        .store_omr_metadata_enc(&first, b"memo-1b".to_vec(), Some(1))
-        .unwrap();
+    // First writer wins: a repeat store for the live hash neither consumes a
+    // free slot nor overwrites the original metadata.
+    assert!(
+        !cache
+            .store_omr_metadata_enc_if_absent(&first, b"memo-1b".to_vec(), Some(1))
+            .unwrap()
+    );
     assert!(cache.has_omr_metadata_enc(&first).unwrap());
     assert!(!cache.has_omr_metadata_enc(&second).unwrap());
+    let mut block = make_multi_output_block(1, 2);
+    block.txs[0].tx_hash = first;
+    cache.apply_omr_clue_hints(&mut block).unwrap();
+    assert_eq!(block.txs[0].outputs[0].omr_metadata_enc, b"memo-1");
+    assert!(block.txs[0].outputs[1].omr_metadata_enc.is_empty());
 }
 
 #[test]
@@ -1465,4 +1473,206 @@ fn clue_rows_need_magic_and_a_nonzero_version() {
     assert!(parse_clue_row(&row[..4 + 20]).is_none());
     // key_version 0.
     assert!(parse_clue_row(&encode_clue_row(0, T0, &[2; 4], &[1; 8])).is_none());
+}
+
+#[test]
+fn concurrent_clue_hint_store_and_remove_retains_meta_across_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let clue0 = vec![0xA0u8; 16];
+    let clue1 = vec![0xB1u8; 16];
+
+    for round in 0..200u32 {
+        let mut tx_hash = [0u8; 32];
+        tx_hash[..4].copy_from_slice(&round.to_le_bytes());
+        tx_hash[4] = 0x5A;
+
+        cache
+            .store_omr_clue_hint(&tx_hash, clue0.clone(), Some(0))
+            .unwrap();
+
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let (cache, barrier, clue1) = (&cache, &barrier, &clue1);
+            scope.spawn(move || {
+                barrier.wait();
+                cache.remove_omr_clue_hint_indices(&tx_hash, &[0]).unwrap();
+            });
+            scope.spawn(move || {
+                barrier.wait();
+                cache
+                    .store_omr_clue_hint(&tx_hash, clue1.clone(), Some(1))
+                    .unwrap();
+            });
+            scope.spawn(move || {
+                barrier.wait();
+                cache
+                    .sweep_expired_omr_clue_hints_at(omr_hint_unix_now())
+                    .unwrap();
+            });
+        });
+
+        // Surviving clue for index 1 must retain TTL metadata and survive sweeps.
+        assert!(
+            cache.omr_clue_index_taken(&tx_hash, 1).unwrap(),
+            "round {round}: clue index 1 lost during concurrent remove/sweep"
+        );
+        assert!(
+            cache
+                .omr_clue_hint_meta
+                .get(tx_hash.as_slice())
+                .unwrap()
+                .is_some(),
+            "round {round}: surviving clue lost TTL metadata"
+        );
+
+        cache
+            .sweep_expired_omr_clue_hints_at(omr_hint_unix_now())
+            .unwrap();
+        assert!(
+            cache.omr_clue_index_taken(&tx_hash, 1).unwrap(),
+            "round {round}: surviving clue was wrongly swept as orphan"
+        );
+
+        let mut block = make_multi_output_block(round + 1, 2);
+        block.txs[0].tx_hash = tx_hash;
+        cache.apply_omr_clue_hints(&mut block).unwrap();
+        assert_eq!(block.txs[0].outputs[1].omr_clue, clue1);
+    }
+}
+
+#[test]
+fn concurrent_omr_metadata_enc_enforces_first_writer_wins_and_retains_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let tx_hash = [0x6Eu8; 32];
+    let threads = 8usize;
+    let barrier = std::sync::Barrier::new(threads);
+    let winners = std::sync::Mutex::new(Vec::<(usize, Vec<u8>)>::new());
+
+    std::thread::scope(|scope| {
+        for i in 0..threads {
+            let (cache, barrier, winners) = (&cache, &barrier, &winners);
+            scope.spawn(move || {
+                let payload = format!("memo-writer-{i}").into_bytes();
+                barrier.wait();
+                if cache
+                    .store_omr_metadata_enc_if_absent(&tx_hash, payload.clone(), Some(i as u32))
+                    .unwrap()
+                {
+                    winners.lock().unwrap().push((i, payload));
+                }
+            });
+        }
+    });
+
+    let winners = winners.into_inner().unwrap();
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one concurrent writer must win first-writer-wins"
+    );
+    let (win_idx, win_payload) = &winners[0];
+    assert!(
+        cache
+            .omr_metadata_enc_meta
+            .get(tx_hash.as_slice())
+            .unwrap()
+            .is_some()
+    );
+    cache
+        .sweep_expired_omr_clue_hints_at(omr_hint_unix_now())
+        .unwrap();
+    assert!(cache.has_omr_metadata_enc(&tx_hash).unwrap());
+
+    let mut block = make_multi_output_block(1, threads);
+    block.txs[0].tx_hash = tx_hash;
+    cache.apply_omr_clue_hints(&mut block).unwrap();
+    assert_eq!(
+        block.txs[0].outputs[*win_idx].omr_metadata_enc,
+        *win_payload
+    );
+}
+
+/// Verify 8 concurrent callers racing to claim the same `(tx_hash, output_index)`
+/// via `store_omr_clue_hint_if_absent` produce exactly one winner, retain TTL
+/// metadata, and survive `sweep_expired_omr_clue_hints_at`.
+#[test]
+fn concurrent_omr_clue_hint_same_index_enforces_first_writer_wins_and_retains_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let threads = 8usize;
+    let target_index = 1u32;
+
+    for round in 0..16u32 {
+        let mut tx_hash = [0u8; 32];
+        tx_hash[..4].copy_from_slice(&round.to_le_bytes());
+        tx_hash[4] = 0x7Cu8;
+
+        let barrier = std::sync::Barrier::new(threads);
+        let winners = std::sync::Mutex::new(Vec::<(usize, Vec<u8>)>::new());
+
+        std::thread::scope(|scope| {
+            for i in 0..threads {
+                let (cache, barrier, winners) = (&cache, &barrier, &winners);
+                scope.spawn(move || {
+                    let clue = vec![0xC0u8.wrapping_add(i as u8); 16];
+                    barrier.wait();
+                    if cache
+                        .store_omr_clue_hint_if_absent(&tx_hash, clue.clone(), Some(target_index))
+                        .unwrap()
+                    {
+                        winners.lock().unwrap().push((i, clue));
+                    }
+                });
+            }
+        });
+
+        let winners = winners.into_inner().unwrap();
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: exactly one concurrent writer must win the same (tx_hash, output_index)"
+        );
+        let (_, win_clue) = &winners[0];
+        assert_eq!(
+            cache.omr_clue_hints_count.load(Ordering::Acquire),
+            round as usize + 1,
+            "round {round}: losing racers must not leak clue-hint admission slots"
+        );
+        assert!(
+            cache
+                .omr_clue_hint_meta
+                .get(tx_hash.as_slice())
+                .unwrap()
+                .is_some(),
+            "round {round}: winning clue hint must retain TTL metadata"
+        );
+
+        cache
+            .sweep_expired_omr_clue_hints_at(omr_hint_unix_now())
+            .unwrap();
+        assert!(
+            cache.omr_clue_index_taken(&tx_hash, target_index).unwrap(),
+            "round {round}: winning clue hint must survive expiry sweep"
+        );
+        assert!(
+            cache
+                .omr_clue_hint_meta
+                .get(tx_hash.as_slice())
+                .unwrap()
+                .is_some(),
+            "round {round}: TTL metadata must survive expiry sweep"
+        );
+
+        let mut block = make_multi_output_block(round + 1, 3);
+        block.txs[0].tx_hash = tx_hash;
+        cache.apply_omr_clue_hints(&mut block).unwrap();
+        assert!(block.txs[0].outputs[0].omr_clue.is_empty());
+        assert_eq!(
+            block.txs[0].outputs[target_index as usize].omr_clue,
+            *win_clue
+        );
+        assert!(block.txs[0].outputs[2].omr_clue.is_empty());
+    }
 }

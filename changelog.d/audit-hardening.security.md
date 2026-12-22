@@ -1,0 +1,6 @@
+- Serialize per-`tx_hash` OMR clue-hint and encrypted-metadata writes, expiry checks, rollback cleanup, and sweeps under sharded locks (`OMR_TX_LOCK_SHARDS = 64`), enforcing atomic first-writer-wins (`store_omr_clue_hint_if_absent` / `store_omr_metadata_enc_if_absent`).
+- Bind `SendTransaction` to `RegisterOmrClue` peer ownership using the exact canonical peer IP (`peer_ip`) rather than the IPv6 `/64`-masked rate-limit key (`peer_rate_ip`).
+- Isolate read-only `GetClueKeyBucket` behind its own fixed `60/min` per-peer rate limiter (`clue_read_rate_limiter`), independent of both `clue_rate_limiter` (`32/min` writes) and configurable `rpc_rate_limit_per_min`.
+- Account for `Vec<u8>` header overhead and heap capacity in Round-2 PIR window memory tracking (`pir_payload_bytes`), and document the `DetectionKeyPool` global LRU eviction tradeoff.
+- Harden Cloudflare Tunnel install/setup scripts (`--token-file` with `0600` permissions, `http2` transport, removing `noTLSVerify: true`, and avoiding shell history / recommending rotation of prior `--token` credentials).
+- Pin GitHub Actions workflow steps to full commit SHAs with `contents: read` permissions, update `serde` to `1.0.230`, and add `SECURITY.md`, `docs/security-threat-model.md`, `.github/CODEOWNERS`, and `.github/dependabot.yml`.

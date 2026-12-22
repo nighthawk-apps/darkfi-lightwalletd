@@ -400,7 +400,9 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<proto::SendResponse>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
-        let peer = self.peer_rate_ip(&request);
+        // Exact canonical peer IP for SendTransaction↔RegisterOmrClue binding
+        // (rate limiting above uses `/64`-grouped `peer_rate_ip`).
+        let peer = self.peer_ip(&request);
         let mut req = request.into_inner();
         let extra_clue_bytes: usize = req.extra_omr_clues.iter().map(|c| c.omr_clue.len()).sum();
         let in_flight_bytes = req
@@ -1067,40 +1069,34 @@ impl DarkFiLightWallet for LightWalletService {
         }
 
         if !req.omr_clue.is_empty() {
-            if self
+            let stored = self
                 .cache
-                .omr_clue_index_taken(&hash, req.omr_clue_output_index)
-                .unwrap_or(false)
-            {
+                .store_omr_clue_hint_if_absent(&hash, req.omr_clue, Some(req.omr_clue_output_index))
+                .map_err(|e| Status::internal(format!("Failed to store OMR clue: {e}")))?;
+            if !stored {
                 // S3: first-writer-wins per output index — do not overwrite.
                 tracing::info!(
                     target: "lightwalletd::server",
                     "OMR clue already present for RegisterOmrClue output {}; first-writer-wins",
                     req.omr_clue_output_index
                 );
-            } else {
-                self.cache
-                    .store_omr_clue_hint(&hash, req.omr_clue, Some(req.omr_clue_output_index))
-                    .map_err(|e| Status::internal(format!("Failed to store OMR clue: {e}")))?;
             }
         }
 
         if !req.omr_metadata_enc.is_empty() {
-            if self.cache.has_omr_metadata_enc(&hash).unwrap_or(false) {
+            let stored = self
+                .cache
+                .store_omr_metadata_enc_if_absent(
+                    &hash,
+                    req.omr_metadata_enc,
+                    Some(req.omr_clue_output_index),
+                )
+                .map_err(|e| Status::internal(format!("Failed to store OMR metadata_enc: {e}")))?;
+            if !stored {
                 tracing::info!(
                     target: "lightwalletd::server",
                     "OMR metadata_enc already present for RegisterOmrClue; first-writer-wins"
                 );
-            } else {
-                self.cache
-                    .store_omr_metadata_enc(
-                        &hash,
-                        req.omr_metadata_enc,
-                        Some(req.omr_clue_output_index),
-                    )
-                    .map_err(|e| {
-                        Status::internal(format!("Failed to store OMR metadata_enc: {e}"))
-                    })?;
             }
         }
 
@@ -1533,7 +1529,11 @@ impl DarkFiLightWallet for LightWalletService {
         request: Request<proto::ClueKeyBucketRequest>,
     ) -> Result<Response<proto::ClueKeyBucket>, Status> {
         self.metrics.record_request();
-        self.check_clue_rate_limit(&request)?;
+        // Read-only directory lookup uses its own fixed 60/min per-peer limiter,
+        // keeping write registrations (`RegisterCluePublicKey` / `RegisterOmrClue`)
+        // isolated in `clue_rate_limiter` while capping bucket-scrape bandwidth
+        // even if `rpc_rate_limit_per_min` is raised or set to 0.
+        self.check_clue_read_rate_limit(&request)?;
         let bucket = request.into_inner().bucket;
         if bucket >= crate::clue_ownership::CLUE_BUCKET_COUNT {
             return Err(Status::invalid_argument(format!(

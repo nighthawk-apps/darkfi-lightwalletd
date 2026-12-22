@@ -17,9 +17,13 @@ pub struct LightWalletService {
     pub(super) omr_rate_limiter: Arc<PeerRateLimiter>,
     /// Per-peer FetchPirMessages limiter (charged per limb and stripe)
     pub(super) pir_rate_limiter: Arc<PeerRateLimiter>,
-    /// Per-peer RegisterOmrClue rate limiter (S12) — tighter than digest.
+    /// Per-peer OMR clue write limiter (`RegisterOmrClue` / `RegisterCluePublicKey`).
+    /// Read-only `GetClueKeyBucket` uses `clue_read_rate_limiter` instead.
     pub(super) clue_rate_limiter: Arc<PeerRateLimiter>,
-    /// Per-peer GetBlockRange / SendTransaction rate limiter.
+    /// Fixed per-peer read-only `GetClueKeyBucket` limiter (60/min), independent
+    /// of both `clue_rate_limiter` writes and configurable `rpc_rate_limit_per_min`.
+    pub(super) clue_read_rate_limiter: Arc<PeerRateLimiter>,
+    /// Per-peer RPC rate limiter (`GetBlockRange`, `SendTransaction`, etc.).
     pub(super) rpc_rate_limiter: Arc<PeerRateLimiter>,
     /// Max raw transaction bytes after envelope strip.
     pub(super) max_tx_bytes: usize,
@@ -164,6 +168,10 @@ impl LightWalletService {
                 Duration::from_secs(60),
             )),
             clue_rate_limiter: Arc::new(PeerRateLimiter::new(32, Duration::from_secs(60))),
+            clue_read_rate_limiter: Arc::new(PeerRateLimiter::new(
+                CLUE_READ_RATE_LIMIT_PER_MIN,
+                Duration::from_secs(60),
+            )),
             rpc_rate_limiter: Arc::new(PeerRateLimiter::new(
                 rpc_rate_limit_per_min,
                 Duration::from_secs(60),
@@ -244,6 +252,8 @@ impl LightWalletService {
         self.pir_rate_limiter
             .set_gc_threshold(rate_limit_gc_threshold);
         self.clue_rate_limiter
+            .set_gc_threshold(rate_limit_gc_threshold);
+        self.clue_read_rate_limiter
             .set_gc_threshold(rate_limit_gc_threshold);
         self.rpc_rate_limiter
             .set_gc_threshold(rate_limit_gc_threshold);
@@ -516,6 +526,22 @@ impl LightWalletService {
         }
     }
 
+    /// Enforce the fixed per-peer rate limit for read-only `GetClueKeyBucket` lookups.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn check_clue_read_rate_limit<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if self
+            .clue_read_rate_limiter
+            .check(self.peer_rate_ip(request))
+        {
+            Ok(())
+        } else {
+            self.metrics.record_rate_limited();
+            Err(Status::resource_exhausted(
+                "OMR clue directory read rate limit exceeded; retry later",
+            ))
+        }
+    }
+
     #[allow(clippy::result_large_err)]
     pub(super) fn check_rpc_rate_limit<T>(&self, request: &Request<T>) -> Result<(), Status> {
         if self.rpc_rate_limiter.check(self.peer_rate_ip(request)) {
@@ -679,29 +705,26 @@ impl LightWalletService {
 
     /// Store a validated SendTransaction clue; `true` if this call stored it.
     ///
-    /// S3: first-writer-wins — an existing hint is never overwritten.
+    /// S3: atomic first-writer-wins under the cache per-tx lock — an existing
+    /// hint is never overwritten.
     pub(super) fn store_send_clue_hint(
         &self,
         hash: &[u8; 32],
         clue: Vec<u8>,
         output_index: u32,
     ) -> bool {
-        if self
-            .cache
-            .omr_clue_index_taken(hash, output_index)
-            .unwrap_or(false)
-        {
-            tracing::info!(
-                target: "lightwalletd::server",
-                "OMR clue already present for tx output {output_index}; first-writer-wins, not overwriting"
-            );
-            return false;
-        }
         match self
             .cache
-            .store_omr_clue_hint(hash, clue, Some(output_index))
+            .store_omr_clue_hint_if_absent(hash, clue, Some(output_index))
         {
-            Ok(()) => true,
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::info!(
+                    target: "lightwalletd::server",
+                    "OMR clue already present for tx output {output_index}; first-writer-wins, not overwriting"
+                );
+                false
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "lightwalletd::server",
@@ -714,25 +737,26 @@ impl LightWalletService {
 
     /// Store opaque recipient-encrypted OMR metadata; `true` if this call stored it.
     ///
-    /// First-writer-wins — an existing metadata entry is never overwritten.
+    /// Atomic first-writer-wins under the cache per-tx lock — an existing
+    /// metadata entry is never overwritten.
     pub(super) fn store_send_metadata_enc(
         &self,
         hash: &[u8; 32],
         metadata_enc: Vec<u8>,
         output_index: u32,
     ) -> bool {
-        if self.cache.has_omr_metadata_enc(hash).unwrap_or(false) {
-            tracing::info!(
-                target: "lightwalletd::server",
-                "OMR metadata_enc already present for tx; first-writer-wins, not overwriting"
-            );
-            return false;
-        }
         match self
             .cache
-            .store_omr_metadata_enc(hash, metadata_enc, Some(output_index))
+            .store_omr_metadata_enc_if_absent(hash, metadata_enc, Some(output_index))
         {
-            Ok(()) => true,
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::info!(
+                    target: "lightwalletd::server",
+                    "OMR metadata_enc already present for tx; first-writer-wins, not overwriting"
+                );
+                false
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "lightwalletd::server",

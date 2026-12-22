@@ -432,7 +432,12 @@ impl Cache {
             }
         }
         for key in expired {
-            self.delete_omr_clue_hint(key.as_slice())?;
+            let _guard = self.lock_omr_tx(key.as_slice());
+            if let Some(value) = self.omr_clue_hint_meta.get(key.as_slice())?
+                && omr_hint_meta_expired(value.as_ref(), now)
+            {
+                self.delete_omr_clue_hint_locked(key.as_slice())?;
+            }
         }
 
         // Sweep orphan clue hints that lack TTL meta (crash between meta and hint).
@@ -444,10 +449,11 @@ impl Cache {
             }
         }
         for key in orphan_hints {
+            let _guard = self.lock_omr_tx(key.as_slice());
             if self.omr_clue_hint_meta.get(key.as_slice())?.is_some() {
                 continue;
             }
-            self.delete_omr_clue_hint(key.as_slice())?;
+            self.delete_omr_clue_hint_locked(key.as_slice())?;
         }
 
         let mut expired_meta = Vec::new();
@@ -458,7 +464,12 @@ impl Cache {
             }
         }
         for key in expired_meta {
-            self.delete_omr_metadata_enc(key.as_slice())?;
+            let _guard = self.lock_omr_tx(key.as_slice());
+            if let Some(value) = self.omr_metadata_enc_meta.get(key.as_slice())?
+                && omr_metadata_enc_row_expired(Some(value.as_ref()), now)
+            {
+                self.delete_omr_metadata_enc_locked(key.as_slice())?;
+            }
         }
 
         // Ciphertext with no TTL meta (a crash between the two writes) would
@@ -471,39 +482,46 @@ impl Cache {
             }
         }
         for key in orphaned {
+            let _guard = self.lock_omr_tx(key.as_slice());
             // A store may have written TTL meta after this key was queued.
             if self.omr_metadata_enc_meta.get(key.as_slice())?.is_some() {
                 continue;
             }
-            self.delete_omr_metadata_enc(key.as_slice())?;
+            self.delete_omr_metadata_enc_locked(key.as_slice())?;
         }
         Ok(())
     }
 
-    /// Drop this tx's hint when its meta row is expired. Does not scan the tree.
-    pub(super) fn drop_omr_clue_hint_if_expired(&self, tx_hash: &[u8; 32]) -> Result<bool> {
-        let Some(value) = self.omr_clue_hint_meta.get(tx_hash.as_slice())? else {
-            return Ok(false);
-        };
-        if !omr_hint_meta_expired(value.as_ref(), omr_hint_unix_now()) {
-            return Ok(false);
+    /// Drop this tx's hint when its meta row is expired or missing. Does not scan
+    /// the tree. Caller MUST hold `self.lock_omr_tx(tx_hash)`.
+    pub(super) fn drop_omr_clue_hint_if_expired_locked(&self, tx_hash: &[u8; 32]) -> Result<bool> {
+        let now = omr_hint_unix_now();
+        match self.omr_clue_hint_meta.get(tx_hash.as_slice())? {
+            Some(value) if !omr_hint_meta_expired(value.as_ref(), now) => Ok(false),
+            Some(_) => self.delete_omr_clue_hint_locked(tx_hash.as_slice()),
+            None => {
+                if self.omr_clue_hints.get(tx_hash.as_slice())?.is_some() {
+                    self.delete_omr_clue_hint_locked(tx_hash.as_slice())
+                } else {
+                    Ok(false)
+                }
+            }
         }
-        self.delete_omr_clue_hint(tx_hash.as_slice())?;
-        Ok(true)
     }
 
-    /// Drop this tx's encrypted OMR metadata when its TTL has elapsed.
-    ///
-    /// A ciphertext row with no meta record has no TTL, so it is deleted
-    /// rather than kept.
-    pub(super) fn drop_omr_metadata_enc_if_expired(&self, tx_hash: &[u8; 32]) -> Result<bool> {
+    /// Drop this tx's encrypted OMR metadata when its TTL has elapsed or is
+    /// missing. Caller MUST hold `self.lock_omr_tx(tx_hash)`.
+    pub(super) fn drop_omr_metadata_enc_if_expired_locked(
+        &self,
+        tx_hash: &[u8; 32],
+    ) -> Result<bool> {
         let now = omr_hint_unix_now();
         match self.omr_metadata_enc_meta.get(tx_hash.as_slice())? {
             Some(value) if !omr_metadata_enc_row_expired(Some(value.as_ref()), now) => Ok(false),
-            Some(_) => self.delete_omr_metadata_enc(tx_hash.as_slice()),
+            Some(_) => self.delete_omr_metadata_enc_locked(tx_hash.as_slice()),
             None => {
                 if self.omr_metadata_enc.get(tx_hash.as_slice())?.is_some() {
-                    self.delete_omr_metadata_enc(tx_hash.as_slice())
+                    self.delete_omr_metadata_enc_locked(tx_hash.as_slice())
                 } else {
                     Ok(false)
                 }
@@ -524,15 +542,16 @@ impl Cache {
     pub fn apply_omr_clue_hints(&self, block: &mut CompactBlock) -> Result<()> {
         for tx in &mut block.txs {
             let tx_hash: [u8; 32] = tx.tx_hash;
+            let _guard = self.lock_omr_tx(tx_hash.as_slice());
 
             // Merge FHE clues, one per output index. An expired hint for this
             // tx is dropped here without scanning the rest of the meta tree.
-            if !self.drop_omr_clue_hint_if_expired(&tx_hash)?
+            if !self.drop_omr_clue_hint_if_expired_locked(&tx_hash)?
                 && let Some(stored_bytes) = self.omr_clue_hints.get(tx_hash.as_slice())?
             {
                 let clues = decode_omr_clue_hints(&stored_bytes);
                 if clues.is_empty() || clues.iter().all(|(_, c)| c.is_empty()) {
-                    self.delete_omr_clue_hint(tx_hash.as_slice())?;
+                    self.delete_omr_clue_hint_locked(tx_hash.as_slice())?;
                 } else {
                     for (output_index, clue) in clues {
                         if clue.is_empty() {
@@ -559,12 +578,12 @@ impl Cache {
 
             // Merge recipient-encrypted OMR metadata (kept until TTL expiry so
             // reorgs can re-merge it, matching omr_clue_hints).
-            if !self.drop_omr_metadata_enc_if_expired(&tx_hash)?
+            if !self.drop_omr_metadata_enc_if_expired_locked(&tx_hash)?
                 && let Some(stored_meta) = self.omr_metadata_enc.get(tx_hash.as_slice())?
             {
                 let (output_index, meta_enc) = parse_stored_omr_clue_hint(&stored_meta);
                 if meta_enc.is_empty() {
-                    self.delete_omr_metadata_enc(tx_hash.as_slice())?;
+                    self.delete_omr_metadata_enc_locked(tx_hash.as_slice())?;
                 } else if output_index.is_some()
                     || !tx.outputs.iter().any(|o| o.omr_metadata_enc == meta_enc)
                 {

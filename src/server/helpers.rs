@@ -102,6 +102,11 @@ pub(crate) const MAX_PIR_QUERY_CT_BYTES: usize = 256 * 1024;
 /// Round-2 PIR rate budget per peer per minute. One FetchPirMessages request
 /// costs `PIR_MESSAGE_LIMBS x stripes / 8` units.
 pub(super) const PIR_RATE_LIMIT_PER_MIN: u32 = 4096;
+/// Fixed per-peer rate limit for read-only `GetClueKeyBucket` lookups.
+/// Kept independent of both `clue_rate_limiter` writes (32/min) and the
+/// operator-configurable `rpc_rate_limit_per_min` so setting `0` or a high
+/// general RPC limit cannot open a multi-GB/min directory scrape.
+pub(super) const CLUE_READ_RATE_LIMIT_PER_MIN: u32 = 60;
 /// Max opaque recipient OMR metadata on SendTransaction / RegisterOmrClue.
 /// Equals `blackhawk_unifomr::MAX_PIR_METADATA_BYTES`, so every stored row fits a
 /// Round-2 PIR entry.
@@ -1034,7 +1039,9 @@ impl PirPayloadCache {
 
 #[cfg(feature = "unifomr")]
 pub(super) fn pir_payload_bytes(payloads: &[Vec<u8>]) -> usize {
-    payloads.iter().map(Vec::len).sum()
+    payloads.iter().fold(0usize, |acc, v| {
+        acc.saturating_add(std::mem::size_of::<Vec<u8>>().saturating_add(v.capacity()))
+    })
 }
 
 #[cfg(feature = "unifomr")]

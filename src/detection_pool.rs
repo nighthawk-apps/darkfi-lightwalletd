@@ -218,6 +218,26 @@ impl DetectionKeyPool {
         Ok(())
     }
 
+    /// Insert a validated detection key for `peer`, enforcing both per-peer and
+    /// global handle/byte limits.
+    ///
+    /// # Public UnifOMR Operator Tradeoff (Global LRU Eviction)
+    ///
+    /// Each peer (grouped by IPv4 address or IPv6 `/64` prefix at the gRPC layer)
+    /// may retain at most [`MAX_DETECTION_HANDLES_PER_PEER`] handles so one source
+    /// cannot monopolize the pool. Once the global handle cap (`max_handles`) or
+    /// RAM budget (`max_total_bytes`, default 8 GiB ≈ 128 parsed ~64 MiB keys) is
+    /// reached, new registrations evict globally least-recently-used handles across
+    /// all peers rather than rejecting new arrivals.
+    ///
+    /// This prevents permanent pool lockout by idle handles, at the tradeoff that
+    /// sustained distributed churn from many distinct source IPs (e.g., a botnet or
+    /// fast-rotating Tor exits) can evict idle honest handles early, forcing those
+    /// wallets to re-upload their ~30 MiB detection key on the next
+    /// `GetUnifOmrDigestFromPool` (`NOT_FOUND`). Public UnifOMR operators should
+    /// size `detection_pool_mib` / `detection_pool_handles` for active wallet
+    /// concurrency and pair the pool with `omr_rate_limit_per_min` plus upstream
+    /// L4/edge rate limiting (see `docs/deploy-hardening.md`).
     #[cfg_attr(not(any(test, feature = "unifomr")), allow(dead_code))]
     pub fn insert_for_peer(
         &mut self,
@@ -258,7 +278,10 @@ impl DetectionKeyPool {
                 None => break,
             }
         }
-        // Evict global LRU handles to stay within handle/byte capacity instead of locking out.
+        // Evict global LRU handles to stay within handle/byte capacity instead of
+        // permanently locking out new peers (tradeoff: under high distributed IP
+        // churn, idle handles may be evicted early and require client re-upload;
+        // see method doc comment and `docs/security-threat-model.md`).
         while self.entries.len() >= self.max_handles
             || self.total_bytes.saturating_add(bytes) > self.max_total_bytes
         {

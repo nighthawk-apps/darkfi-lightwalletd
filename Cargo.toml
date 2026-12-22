@@ -73,7 +73,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 blake3 = "1.8.7"
 
 # Config
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2"
 
 # Misc
