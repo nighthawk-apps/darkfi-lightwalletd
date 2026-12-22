@@ -1151,7 +1151,7 @@ async fn send_transaction_keeps_pre_broadcast_metadata_when_broadcast_reply_is_l
     );
 
     let (primary_clue, extra_clues) = send_clues();
-    let resp = DarkFiLightWallet::send_transaction(
+    let status = DarkFiLightWallet::send_transaction(
         &svc,
         Request::new(proto::RawTransaction {
             data: raw_tx,
@@ -1162,9 +1162,8 @@ async fn send_transaction_keeps_pre_broadcast_metadata_when_broadcast_reply_is_l
         }),
     )
     .await
-    .unwrap()
-    .into_inner();
-    assert_eq!(resp.error, "Transaction broadcast failed");
+    .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
     assert!(
         cache.has_omr_metadata_enc(&tx_hash).unwrap(),
         "a lost broadcast reply must keep pre-broadcast metadata until the TTL"
@@ -3198,4 +3197,50 @@ fn pir_payload_bytes_counts_vec_headers_and_capacity() {
         pir_payload_bytes(&mixed),
         hdr + (hdr + spare_cap) + (hdr + exact_cap)
     );
+}
+
+/// Once darkfid has read the transaction, a lost answer says nothing about it.
+/// "Transaction broadcast failed" would let the wallet spend the coins again.
+#[tokio::test]
+async fn a_lost_broadcast_answer_is_not_reported_as_a_rejection() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let send = |addr: std::net::SocketAddr| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(0u32);
+        let svc = LightWalletService::with_limits(
+            Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap()),
+            Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
+                url::Url::parse(&format!("http://{addr}")).unwrap(),
+            )),
+            "test".into(),
+            0x01,
+            10_000,
+            10_000,
+            DEFAULT_MAX_TX_BYTES,
+            rx,
+            Vec::new(),
+        );
+        let tx = proto::RawTransaction {
+            data: vec![1, 2, 3, 4],
+            ..Default::default()
+        };
+        svc.send_transaction(Request::new(tx)).await
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hangs_up = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        let _ = BufReader::new(stream).read_line(&mut line).await;
+        line
+    });
+    let status = send(addr).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(hangs_up.await.unwrap().contains("tx.broadcast"));
+
+    // Nobody is listening now, so the transaction was certainly not sent.
+    let refused = send(addr).await.unwrap().into_inner();
+    assert_eq!(refused.error, "Transaction broadcast failed");
 }

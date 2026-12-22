@@ -663,11 +663,12 @@ impl DarkFiLightWallet for LightWalletService {
                     "Transaction broadcast failed: {e}"
                 );
                 // Rejected txs must not park clue hints or metadata for the full TTL.
-                // Only a JSON-RPC answer is a rejection. A transport or parse
-                // failure may follow darkfid accepting the tx; a retry is then
+                // Only a JSON-RPC answer or a failed connect means that. A lost or
+                // unreadable answer may follow darkfid accepting the tx; a retry is then
                 // a duplicate, so dropping here would lose the clue for good.
                 let followup = match e {
-                    crate::error::LightWalletError::RpcError(_) => {
+                    crate::error::LightWalletError::RpcError(_)
+                    | crate::error::LightWalletError::ConnectFailed(_) => {
                         PreBroadcastFollowup::BroadcastFailed
                     }
                     _ => PreBroadcastFollowup::BroadcastIndeterminate,
@@ -676,6 +677,11 @@ impl DarkFiLightWallet for LightWalletService {
                     && let Some(hash) = tx_hash_for_clue
                 {
                     cleanup_pre_broadcast(&hash);
+                }
+                if followup == PreBroadcastFollowup::BroadcastIndeterminate {
+                    // An answer would read as a rejection, and the wallet would
+                    // spend the same coins again.
+                    return Err(backend_unavailable());
                 }
                 Ok(Response::new(proto::SendResponse {
                     tx_hash: Vec::new(),

@@ -45,6 +45,10 @@ pub enum LightWalletError {
     #[error("Connection error: {0}")]
     ConnectionError(String),
 
+    /// The connection was never made, so nothing was sent.
+    #[error("Connection error: {0}")]
+    ConnectFailed(String),
+
     #[error("Chain reorg detected at height {0}")]
     ReorgDetected(u32),
 
@@ -69,7 +73,10 @@ impl LightWalletError {
 
     /// Transient darkfid transport failure (retry next poll; do not rewind).
     pub fn is_connection(&self) -> bool {
-        matches!(self, LightWalletError::ConnectionError(_))
+        matches!(
+            self,
+            LightWalletError::ConnectionError(_) | LightWalletError::ConnectFailed(_)
+        )
     }
 }
 

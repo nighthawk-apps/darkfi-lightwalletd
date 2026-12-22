@@ -317,13 +317,13 @@ impl DarkfidRpcClient {
         let mut stream = tokio::time::timeout(self.timeout, connect_fut)
             .await
             .map_err(|_| {
-                RpcCallError::Other(LightWalletError::ConnectionError(format!(
+                RpcCallError::Other(LightWalletError::ConnectFailed(format!(
                     "Timeout connecting to darkfid at {}",
                     self.connect_addr
                 )))
             })?
             .map_err(|e| {
-                RpcCallError::Other(LightWalletError::ConnectionError(format!(
+                RpcCallError::Other(LightWalletError::ConnectFailed(format!(
                     "Failed to connect to {} ({}): {}",
                     self.endpoint, self.connect_addr, e
                 )))
