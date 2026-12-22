@@ -1,2 +1,0 @@
-- `SendTransaction` answers `UNAVAILABLE` when darkfid's reply is lost after the transaction was handed over, instead of reporting a rejection. The transaction may be in the mempool, and wallets now keep it as pending.
-- `scripts/deploy-studio-lwd.sh`: a rollback waits until the failed service is unloaded before it starts the previous one, so a failed deploy no longer leaves the server stopped.

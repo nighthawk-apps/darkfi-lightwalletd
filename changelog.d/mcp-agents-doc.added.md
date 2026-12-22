@@ -1,1 +1,0 @@
-- Document MCP connector setup via `blackhawk-mcp` and why `darkfi-lightwalletd` remains gRPC-only in `docs/mcp-agents.md`.

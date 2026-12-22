@@ -1,1 +1,0 @@
-- DarkFi moves to `5d4ee050f` on `nighthawk-testnet`, which merges upstream `master` `28d5dfe67`. Arti now comes from the revision DarkFi pins, and the `rsa` 0.9 advisory (RUSTSEC-2023-0071) no longer applies.

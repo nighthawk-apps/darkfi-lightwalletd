@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Unreleased changes are added as fragments under [`changelog.d/`](changelog.d/README.md).
 
+## [0.3.24] - 2026-12-22
+
+### Security
+
+- Serialize per-`tx_hash` OMR clue-hint and encrypted-metadata writes, expiry checks, rollback cleanup, and sweeps under sharded locks (`OMR_TX_LOCK_SHARDS = 64`), enforcing atomic first-writer-wins (`store_omr_clue_hint_if_absent` / `store_omr_metadata_enc_if_absent`).
+- Bind `SendTransaction` to `RegisterOmrClue` peer ownership using the exact canonical peer IP (`peer_ip`) rather than the IPv6 `/64`-masked rate-limit key (`peer_rate_ip`).
+- Isolate read-only `GetClueKeyBucket` behind its own fixed `60/min` per-peer rate limiter (`clue_read_rate_limiter`), independent of both `clue_rate_limiter` (`32/min` writes) and configurable `rpc_rate_limit_per_min`.
+- Account for `Vec<u8>` header overhead and heap capacity in Round-2 PIR window memory tracking (`pir_payload_bytes`), and document the `DetectionKeyPool` global LRU eviction tradeoff.
+- Harden Cloudflare Tunnel install/setup scripts (`--token-file` with `0600` permissions, `http2` transport, removing `noTLSVerify: true`, and avoiding shell history / recommending rotation of prior `--token` credentials).
+- Pin GitHub Actions workflow steps to full commit SHAs with `contents: read` permissions, update `serde` to `1.0.230`, and add `SECURITY.md`, `docs/security-threat-model.md`, `.github/CODEOWNERS`, and `.github/dependabot.yml`.
+
+### Added
+
+- Document MCP connector setup via `blackhawk-mcp` and why `darkfi-lightwalletd` remains gRPC-only in `docs/mcp-agents.md`.
+
+### Fixed
+
+- `SendTransaction` answers `UNAVAILABLE` when darkfid's reply is lost after the transaction was handed over, instead of reporting a rejection. The transaction may be in the mempool, and wallets now keep it as pending.
+- `scripts/deploy-studio-lwd.sh`: a rollback waits until the failed service is unloaded before it starts the previous one, so a failed deploy no longer leaves the server stopped.
+
+### Dependencies
+
+- DarkFi moves to `5d4ee050f` on `nighthawk-testnet`, which merges upstream `master` `28d5dfe67`. Arti now comes from the revision DarkFi pins, and the `rsa` 0.9 advisory (RUSTSEC-2023-0071) no longer applies.
+
 ## [0.3.23] - 2026-12-21
 
 ### Changed
