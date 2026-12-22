@@ -80,7 +80,7 @@ See `blackhawk`'s [`crates/blackhawk-mcp/README.md`](https://github.com/nighthaw
 
 If an agent or tool calls `DarkFiLightWallet` (`proto/lightwallet.proto`) directly instead of going through `blackhawk-mcp`:
 
-1. **Proto `3.0.0` major-version check:** Call `GetLightInfo` first and require `proto_version` major `3` (`proto_major_mismatch(server, "3.0.0") == false`). Keep `network` as `"testnet"` (or `"mainnet"` / `"localnet"`) while matching `chain_name` (`darkfi-testnet`, `darkfi-localnet`, `darkfi-mainnet`).
+1. **Proto `3.0.0` major-version check:** Call `GetLightInfo` first and require `proto_version` major `3` (`proto_major_mismatch(server, "3.0.0") == false`). Check that `network` is `"testnet"` or `"mainnet"` (a localnet server answers `"testnet"`), and that it agrees with `chain_name` (`darkfi-testnet`, `darkfi-localnet`, `darkfi-mainnet`).
 2. **Cloudflare `application/grpc` content-type rule:** Behind Cloudflare (`testnet.lightwalletd.com:443`), send `content-type: application/grpc` (not `application/grpc; charset=utf-8`, which causes Cloudflare to drop `grpc-status` trailers).
 3. **Mandatory leaf TLS pinning:** Non-loopback `https://` endpoints require 32-byte leaf DER SHA-256 pinning (supporting 1–4 concatenated pins across certificate rotations).
 4. **Core public `DarkFiLightWallet` RPCs (the 7 network tools above wrap the first subset; sync/OMR RPCs are called internally by `blackhawk`):**

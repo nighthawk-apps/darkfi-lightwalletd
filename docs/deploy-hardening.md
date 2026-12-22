@@ -7,7 +7,7 @@ Application limits (connection cap, SendTransaction size, rate limits) are confi
 ```
 Internet → DDoS scrubbing → HAProxy (L4 conn limits)
          → nginx (TLS 1.3 + gRPC rate limits)
-         → darkfi-lightwalletd on 127.0.0.1:9068
+         → darkfi-lightwalletd on 127.0.0.1:9067
          → darkfid on 127.0.0.1:18345
 ```
 
@@ -20,9 +20,9 @@ Internet → DDoS scrubbing → HAProxy (L4 conn limits)
 
 - `ssl_protocols TLSv1.3;`
 - `limit_conn` / `limit_req` per `$binary_remote_addr`
-- `client_max_body_size 80m;` (Param2 UnifOMR det-keys are ~30.03 MiB each, 80 MiB multi-key cap; the default 4m will reject `RegisterDetectionKey`)
+- `client_max_body_size 80m;` (UnifOMR detection keys are about 30 MiB and may be up to 40 MiB; the nginx default of 1m rejects `RegisterDetectionKey`)
 - `grpc_read_timeout` / `grpc_send_timeout` ≤ 300s (must match `request_timeout_s`; Param2 FHE + Tor can exceed 60s)
-- Proxy to `grpc://127.0.0.1:9068`
+- Proxy to `grpc://127.0.0.1:9067`
 - Set `X-Forwarded-For` to the *immediate* client IP (do **not** use
   `$proxy_add_x_forwarded_for`, which appends and lets a client spoof the
   leftmost hop). Example: `proxy_set_header X-Forwarded-For $remote_addr;`
@@ -37,7 +37,7 @@ Internet → DDoS scrubbing → HAProxy (L4 conn limits)
 
 ## Application checklist
 
-1. `grpc_listen = "127.0.0.1:9068"` behind the reverse proxy (or public bind **with** `tls_cert_path` + `tls_key_path`).
+1. `grpc_listen = "127.0.0.1:9067"` behind the reverse proxy (or public bind **with** `tls_cert_path` + `tls_key_path`).
 2. Set global/per-connection limits from `lightwalletd.toml.example` (either top-level keys or under `[limits]`):
    - `max_connections = 512`, `max_streams_per_conn = 256`: HTTP/2 transport ceiling per connection. Keep HAProxy `maxconn` ≥ `max_connections` and nginx `keepalive_requests` / `http2_max_concurrent_streams` at least as high as `max_streams_per_conn` so healthy wallets are not torn down at L7.
    - `max_concurrent_stream_rpcs = 400` (`0` disables): process-wide cap across all streaming RPCs (`GetBlockRange`, `GetCompactOutputBodies`, `GetCompactOutputsByFunc`, `GetCompactDaoCalls`, `GetCompactBlocksAtHeights`, `GetNoteCommitments`, `GetNullifiers`, `GetCheckpointSnapshot`, `SubscribeBlocks`, `FetchPirMessages`, `RegisterDetectionKey`), failing fast with `UNAVAILABLE` above the cap while `active_streams` exposes live pressure. Note `max_connections × max_streams_per_conn` (512 × 256) is deliberately bounded by `max_concurrent_stream_rpcs = 400` and per-range `MAX_BLOCK_RANGE_STREAMS = 200`. Keep nginx/HAProxy aggregate upstream concurrency limits (`worker_connections`, `limit_conn`) above `max_concurrent_stream_rpcs`.

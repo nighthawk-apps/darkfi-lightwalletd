@@ -6,7 +6,7 @@ Operational guide for the Nighthawk DarkFi testnet lightwallet stack on Mac Stud
 
 ## 1. Mac Studio `launchd` Service Stack
 
-All four services run as user LaunchAgents under `~/Library/LaunchAgents/` (user `hawk`, repos in `~/GitHub/`):
+These run as user LaunchAgents under `~/Library/LaunchAgents/` (user `hawk`, repos in `~/GitHub/`):
 
 | LaunchAgent Label | Purpose | Endpoint / Binding | Logs |
 |---|---|---|---|
@@ -14,7 +14,7 @@ All four services run as user LaunchAgents under `~/Library/LaunchAgents/` (user
 | `org.darkfi.lightwalletd` | Compact-block & OMR gRPC server | gRPC `127.0.0.1:9067` (h2c loopback) | `~/Library/Logs/darkfi/lightwalletd.*` |
 | `com.caddy.lightwalletd` | h2 TLS origin for cloudflared | `127.0.0.1:8443` → `9067` | `~/Library/Logs/darkfi/caddy.*` |
 | `com.cloudflare.lightwalletd` | Public HTTPS tunnel | `https://testnet.lightwalletd.com:443` → Caddy | `~/Library/Logs/darkfi/cloudflared.*` |
-| `org.darkfi.xmrig` | Testnet CPU miner connected to local Stratum | `127.0.0.1:18347` | `~/Library/Logs/darkfi/xmrig.*` |
+| `org.darkfi.xmrig` | Testnet CPU miner, optional. Off when the machine is needed for other work | `127.0.0.1:18347` | `~/Library/Logs/darkfi/xmrig.*` |
 
 ### Service Supervision Commands
 
@@ -153,7 +153,7 @@ Safe cleanup targets when reclaiming space:
 Nighthawk clients enforce **fail-closed leaf DER SHA-256 certificate pinning** on remote `https://` endpoints (see [`TLS_PINNING.md`](TLS_PINNING.md)).
 
 - **Current live testnet endpoint:** `https://testnet.lightwalletd.com:443`
-- **Current leaf pin:** `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2` (Cloudflare Universal SSL edge cert; re-check after CF cert rotation).
+- **Current leaf pin:** `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2` (Cloudflare Universal SSL edge certificate, valid until **2027-02-01**). Wallets that ship before then need the next pin as well.
 
 ### Step 1: Compute the Live Leaf DER SHA-256 Pin & Expiry
 
@@ -182,7 +182,7 @@ Clients that support dual-pin rotation accept both a **primary** pin and a **pre
      - `nighthawk-ios-wallet` (`project.pbxproj` / `LightwalletTlsPin.swift`)
      - `nighthawk-desktop` (default pin constants + `prefs.json` override)
      - `moonshine` (default testnet pin constant)
-     - `docs/VERSION_LOCKSTEP.md` and Mac Studio `~/.local/share/darkfi/studio-lwd-endpoint.env`
+     - `nighthawk-android-wallet/docs/VERSION_LOCKSTEP.md`, `docs/OPERATIONS.md` and `docs/mcp-agents.md` here, and Mac Studio `~/.local/share/darkfi/studio-lwd-endpoint.env`
    - Deploy the new certificate on the server and restart `lightwalletd` / TLS terminator.
 2. **After unexpected edge certificate rotation:**
    - Compute `NEW_PIN` with Step 1 immediately.

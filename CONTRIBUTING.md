@@ -9,10 +9,11 @@ opening a PR:
 cargo fmt --check
 cargo clippy --all-targets --no-deps -- -D warnings
 cargo clippy --all-targets --no-deps --features unifomr -- -D warnings
-cargo test --lib
-cargo test --lib --features unifomr
-cargo deny check advisories sources
+cargo test --locked --all-targets
+cargo test --locked --release --features unifomr
+cargo deny --locked --all-features check advisories sources
 python3 scripts/check-changelog.py
+python3 scripts/check-docs.py
 ```
 
 When editing TOML, shell scripts, YAML, or Python tools, also run `taplo check`,

@@ -1,9 +1,9 @@
-# Lightwalletd TLS certificate pinning (S8)
+# TLS certificate pinning
 
 Remote `https://` / `tcp+tls://` lightwalletd endpoints **require** a TLS pin.
 Without it, Nighthawk clients **fail closed** at bootstrap / connect.
 
-PinnedVerifier also checks leaf **notBefore/notAfter** and **hostname (SAN/CN)**
+The verifier also checks leaf **notBefore/notAfter** and **hostname (SAN/CN)**
 after the SHA-256 pin matches.
 
 ## Release builds
@@ -52,7 +52,7 @@ A ready-to-merge snippet is written next to the certs as
 ## Android
 
 ```bash
-./gradlew :app:assembleDarkfimainnetRelease -PLIGHTWALLET_TLS_PIN_SHA256=<64hex>
+./gradlew :app:assembleDarkfitestnetRelease -PLIGHTWALLET_TLS_PIN_SHA256=<64hex>
 ```
 
 Or `gradle.properties`:
@@ -83,9 +83,4 @@ Settings → **LWD TLS pin**, or `prefs.json` field `lightwalletTlsPinSha256`
 
 Leave the pin empty and use `http://127.0.0.1:9067` (cleartext loopback only).
 
-## Mac Studio e2e note
-
-1. Generate certs on the Studio (`self-signed` for LAN, `letsencrypt` for public DNS).
-2. Point `lightwalletd.toml` at `server.crt` / `server.key`.
-3. Distribute the **same** `LIGHTWALLET_TLS_PIN_SHA256` to moonshine / Android / iOS / desktop.
-4. Restart LWD, then run funded UnifOMR matrix tests.
+Rotation steps are in [OPERATIONS.md](OPERATIONS.md#4-tls-leaf-certificate-pin-rotation-runbook).

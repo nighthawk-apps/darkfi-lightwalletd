@@ -1,26 +1,8 @@
-# Upstream DarkFi proposals (crypto / wallet)
+# Proposals for upstream DarkFi
 
-Nighthawk cannot land these directly in [git.dark.fi/darkrenaissance/darkfi](https://git.dark.fi/darkrenaissance/darkfi) (not the GitHub mirror). This list is
-for upstream discussion / PRs. Local mobile clients keep a `bin/drk` SQLCipher
-overlay at vendor pin `ae0339804` + `bin/drk @ c4d1776` until resolved.
+Changes that would help every DarkFi wallet and belong in [DarkFi itself](https://git.dark.fi/darkrenaissance/darkfi). They are open for discussion there; Nighthawk works without them.
 
-## P1 — Wallet storage encryption for mobile
-
-**Problem.** Upstream replaced `drk` rusqlite/SQLCipher with turso + aegis256.
-Mobile wallets require SQLCipher (`PRAGMA key`) for existing threat models and
-App Store / Play storage expectations. Turso encryption is not SQLCipher-compatible;
-existing wallet DBs would not open.
-
-**Recommended fix.** Either:
-1. Restore optional `rusqlite` + `sqlcipher` feature on `bin/drk` alongside turso
-   (feature-gated backends), or
-2. Document a migration path from SQLCipher → turso with explicit re-encrypt
-   tooling and a stable KDF, then give clients time to migrate.
-
-**Why.** Without a SQLCipher-compatible path, mobile cannot track upstream `drk`
-without breaking encrypted-at-rest wallets.
-
-## P2 — Secret zeroization in wallet key paths
+## 1. Secret zeroization in wallet key paths
 
 **Problem.** Mnemonic → `SecretKey` derivation and note decryption paths often
 leave seed material in `String` / heap buffers without `zeroize`.
@@ -31,7 +13,7 @@ mnemonics across plugin boundaries.
 
 **Why.** Reduces secret lifetime in process memory for all frontends (app, drk CLI).
 
-## P3 — Exclusive wallet mutation locking
+## 2. Exclusive wallet mutation locking
 
 **Problem.** Wallet DB mutations (spend marking, coin insert, keygen) can race
 under shared locks when sync and send run concurrently.
@@ -42,7 +24,7 @@ so FFI/GUI layers do not invent divergent locking.
 
 **Why.** Prevents TOCTOU between sync coin discovery and spend marking.
 
-## P4 — Optional compact-block / scan cache encryption
+## 3. Optional compact-block / scan cache encryption
 
 **Problem.** Compact-block caches and Merkle/scan side stores are often plaintext
 on disk even when the wallet DB is encrypted.
@@ -53,7 +35,7 @@ recoverable by resync if lost.
 
 **Why.** Reduces forensic recovery of sync interest / note ciphertext blobs.
 
-## P5 — Address / payment-key ownership proofs as a reusable primitive
+## 4. Address / payment-key ownership proofs as a reusable primitive
 
 **Problem.** Nighthawk LWD now requires Schnorr ownership proofs for UnifOMR
 clue-PK directory registration (`DarkFi-UnifOMR-CluePK`). Similar patterns
@@ -65,7 +47,7 @@ with domain separation constants, rather than each app inventing transcripts.
 
 **Why.** Avoids divergent Schnorr transcripts across ecosystem services.
 
-## P6 — Transaction “hint” commitments for off-chain metadata
+## 5. Transaction “hint” commitments for off-chain metadata
 
 **Problem.** UnifOMR clues sit outside the consensus-signed tx bytes, enabling
 first-writer races on light servers.
@@ -76,18 +58,9 @@ metadata), so light servers can reject unbound clues.
 
 **Why.** Removes class of unsigned-hint poisoning without trusting LWD peer bind.
 
-## P7 — Net / RPC hardening already upstream
+## Not for upstream
 
-Recent upstream work (bounded broadcasts, subscriber teardown, host registry
-retention, inbound slot leak fix) is valuable. Mobile FFI vendors should track
-these once the wallet-DB strategy (P1) is settled — no additional proposal
-beyond “keep merging net/rpc hardening”.
-
----
-
-### Out of scope for upstream (stay Nighthawk-layer)
-
-- UniFFI surface (`darkfi-mobile-ffi`)
-- UnifOMR Param2 / LWD gRPC / decoy clue directory
-- TLS pin policy for lightwalletd clients
-- Mobile/desktop GUI settings parity
+- The UniFFI interface (`blackhawk`)
+- UnifOMR, the lightwalletd gRPC API and its clue-key directory
+- Certificate pinning for lightwalletd clients
+- App settings and screens

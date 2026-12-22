@@ -1,6 +1,6 @@
 # darkfi-lightwalletd — Extended Documentation
 
-Full architecture, configuration, gRPC specification, feature matrices, infrastructure sizing, and benchmarks moved out of [`README.md`](../README.md).
+Architecture, configuration, the gRPC API, feature matrices, sizing and benchmarks behind [`README.md`](../README.md).
 
 ## Architecture
 
@@ -37,8 +37,8 @@ parent/
 ```bash
 # Clean setup on macOS:
 brew install protobuf
-# Reuse Android's pinned DarkFi submodule instead of a second clone:
-ln -sfn nighthawk-android-wallet/third_party/darkfi darkfi-nighthawk-testnet
+# Reuse blackhawk's pinned DarkFi submodule instead of a second clone:
+ln -sfn blackhawk/third_party/darkfi darkfi-nighthawk-testnet
 
 # Fetch pin overrides:
 DARKFI_DIR=/path/to/darkfi-nighthawk-testnet DARKFI_GIT_REF=<commit> ./scripts/fetch-darkfi.sh
@@ -98,15 +98,20 @@ Defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `3.0.0
 |---|---|
 | `GetLightInfo` | Server/proto version, tip, `chain_name`, `omr_supported` |
 | `GetBlock` / `GetBlockRange` | Compact blocks (`omit_omr_clues` supported) |
+| `GetCompactOutputBodies` | Outputs only, for trial decryption: what wallets sync with by default |
+| `GetCompactOutputsByFunc` / `GetCompactDaoCalls` | Outputs of one Money function, such as token mints / compact DAO calls |
 | `GetCompactBlocksAtHeights` | Sparse compact blocks |
 | `GetChainTip` / `SubscribeBlocks` | Tip height + hash / live block stream |
+| `GetTransaction` | A transaction by hash, from the chain or the mempool. Wallets use it to confirm a broadcast |
 | `SendTransaction` | Broadcast + optional `omr_clue` / `extra_omr_clues` → `clue_accepted` |
 | `RegisterOmrClue` | Transitional peer-bound clue registration |
 | `RegisterDetectionKey` / `GetUnifOmrDigestFromPool` | UnifOMR Round 1: pool a detection key, then digest a padded window (scheme `0x05`). `window_end_hash` binds the digest to the chain |
 | `FetchPirMessages` | UnifOMR Round 2: fixed-shape PIR over the digest window's messages (always 568 limbs). `expected_end_hash` answers `ABORTED` after a reorg |
 | `RegisterCluePublicKey` / `GetClueKeyBucket` | UnifOMR clue-key directory (`2,596 B` seed-compressed keys, recipient-signed entries, 8-bit buckets) |
 | `GetOmrCapabilities` | Disabled in default binary; advertises `"unifomr-v2"` with `--features unifomr` |
-| `GetNullifiers` / `GetNoteCommitments` / `GetCheckpointSnapshot` | Spend, commitment, and instant checkpoint sync |
+| `GetNullifiers` / `GetNoteCommitments` | Spends and coins of a padded range |
+| `GetTreeState` / `GetCheckpointSnapshot` | Money tree at a height (`state_root = blake3(tree_data)`) / everything a wallet needs to start from a checkpoint |
+| `LookupZkas` | ZK circuits of a contract |
 
 Streaming `DetectionKeyChunk` framing:
 - The first chunk carries `num_keys` (up to 16).
@@ -120,8 +125,8 @@ Streaming `DetectionKeyChunk` framing:
 |---|---|
 | Network byte | Mainnet `0x00` · Testnet `0x01` |
 | OMR scheme | **UnifOMR `0x05`** (`"unifomr-v2"`) |
-| Multi-address cap | **16** keys; SIMD slots = block heights |
-| `func_code` (`CompactOutput` / `CompactOutputBody`) | `MoneyFunction` discriminant: `0` = `FeeV1`, `1` = `GenesisMintV1`, `2` = `PoWRewardV1`, `3` = `TransferV1`, `4` = `AuthTokenMintV1`, `5` = `AuthTokenFreezeV1`, `6` = `TokenMintV1`, `7` = `BurnV1` (proto `2.1.0`+ `CACHE_FORMAT_VERSION >= 2`). |
+| Multi-address cap | **16** keys; one message in each SIMD slot, mapped to heights by `slot_heights` |
+| `func_code` (`CompactOutput` / `CompactOutputBody`) | `MoneyFunction` discriminant: `0` = `FeeV1`, `1` = `GenesisMintV1`, `2` = `PoWRewardV1`, `3` = `TransferV1`, `4` = `AuthTokenMintV1`, `5` = `AuthTokenFreezeV1`, `6` = `TokenMintV1`, `7` = `BurnV1`. |
 
 ## Feature & privacy matrix
 
@@ -129,7 +134,7 @@ Streaming `DetectionKeyChunk` framing:
 
 | Feature | Status | Notes |
 |---|---|---|
-| TLS off-loopback (S6) | ✅ | Cleartext only on `127.0.0.1` / `::1` / `localhost` |
+| TLS off-loopback | ✅ | Cleartext only on `127.0.0.1` / `::1` / `localhost` |
 | PEM TLS | ✅ | `tls_cert_path` + `tls_key_path` |
 | OMR / PIR rate limits | ✅ | `omr_rate_limit_per_min` + proportional PIR limiter |
 | Clue rate limit | ✅ | Tighter limit on `RegisterOmrClue` |
@@ -141,15 +146,14 @@ Streaming `DetectionKeyChunk` framing:
 | Feature | Status | Notes |
 |---|---|---|
 | Proof/signature stripping | ✅ | Compact blocks only |
-| Empty-height FHE slots (S19) | ✅ | Every height in range occupies a SIMD slot |
-| Clue hint TTL (S21) | ✅ | Orphan hints expire after **24h** |
-| First-empty / indexed clue apply (S20) | ✅ | One clue → first empty output or explicit index |
+| Clue hint TTL | ✅ | Orphan hints expire after **24h** |
+| First-empty / indexed clue apply | ✅ | One clue → first empty output or explicit index |
 | Clue-key directory | ✅ | Recipient-signed entries returned by bucket; unregistered keys absent |
 | Per-message SIMD packing | ✅ | One clue per SIMD slot (`slot_heights`), `ℓ=2` bit AND |
-| Multi-key digest (S17) | ✅ | Cap **16** keys; offloaded to `spawn_blocking` |
+| Multi-key digest | ✅ | Cap **16** keys; offloaded to `spawn_blocking` |
 | UnifOMR clue validation | ✅ | Size, parse, and noise bound verified |
 | `SendTransaction` + `omr_clue` | ✅ | `extra_omr_clues` covers sender change; `clue_accepted` decoupled from tx broadcast |
-| `RegisterOmrClue` peer bind (S12) | ✅ | Requires prior `SendTransaction` from same peer within 24h |
+| `RegisterOmrClue` peer bind | ✅ | Requires prior `SendTransaction` from same peer within 24h |
 
 ### Privacy invariants
 
@@ -165,6 +169,7 @@ Default **trial decryption** is cheap per client and supports `omit_omr_clues`. 
 
 | Cap | Default | Config key |
 |---|---|---|
+| General RPCs / min / IP | 120 | `rpc_rate_limit_per_min` |
 | Max TCP connections | 512 | `max_connections` |
 | Max streams / connection | 256 | `max_streams_per_conn` |
 | Global concurrent stream RPCs | 400 | `max_concurrent_stream_rpcs` |
@@ -178,7 +183,7 @@ Default **trial decryption** is cheap per client and supports `omit_omr_clues`. 
 | Det-key upload deadline | 300 s | `upload_deadline_s` |
 | Pooled detection keys | ≤4096 handles, 8 GiB, 24h TTL | `detection_pool_handles`, `detection_pool_mib`, `detection_key_ttl_secs` |
 | Det-key / request | ≤40 MiB | `max_detection_key_bytes` |
-| Compact-block range | ≤10,000 heights | `max_range_per_request` |
+| Compact-block range | ≤10,000 heights | fixed (`MAX_BLOCKS_PER_REQUEST`) |
 
 ### Host specs (trial decryption — default binary)
 
@@ -222,5 +227,4 @@ Command: `cargo test --release --features unifomr --lib measure_hosting_timings 
 DarkFi's Money Merkle tree uses **Sinsemilla** `MerkleCRH` (`darkfi` `MerkleNode::combine`). Compact blocks carry Pedersen value commitments (`value_commit`) for spend proofs, while light clients append `coin` field elements into the tree:
 - Tip tree on lightwalletd keeps the dummy `ZERO` leaf so roots match wallets (`empty_tip_tree`).
 - Clients reject non-canonical coin bytes instead of silently shifting leaves.
-- Supplemental trial decrypt walks compact blocks with `append_commitments = false` to avoid double-appending.
-- Checkpoints and `GetNoteCommitments` replay handle fast catch-up ([`docs/wallet-sync-speed-plan.md`](wallet-sync-speed-plan.md)).
+- `GetCheckpointSnapshot` gives a new or restored wallet the tree at its birthday, and `GetNoteCommitments` replays the coins after it. The server keeps a tree snapshot every 1,024 blocks.

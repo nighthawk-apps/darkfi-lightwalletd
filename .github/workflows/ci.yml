@@ -80,6 +80,10 @@ jobs:
           command: check advisories sources
           manifest-path: darkfi-lightwalletd/Cargo.toml
 
+      - name: Check docs against the code
+        working-directory: darkfi-lightwalletd
+        run: python3 scripts/check-docs.py
+
       - name: Validate changelog fragments
         working-directory: darkfi-lightwalletd
         env:
