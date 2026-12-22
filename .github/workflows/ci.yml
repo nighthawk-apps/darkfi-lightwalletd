@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # blackhawk commit providing blackhawk-unifomr and the shared lightwallet.proto.
@@ -17,12 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout darkfi-lightwalletd
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: darkfi-lightwalletd
 
       - name: Checkout blackhawk (blackhawk-unifomr)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: nighthawk-apps/blackhawk
           ref: ${{ env.BLACKHAWK_PIN }}
@@ -32,7 +35,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -41,7 +44,7 @@ jobs:
         run: ./scripts/fetch-darkfi.sh
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: darkfi-lightwalletd
 
@@ -71,7 +74,7 @@ jobs:
       # cargo deny --locked --all-features check advisories sources: the
       # optional unifomr dependencies are audited too.
       - name: Dependency advisory check (cargo-deny, all features)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           arguments: --locked --all-features
           command: check advisories sources

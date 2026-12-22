@@ -1,0 +1,12 @@
+# Note: Rust/Cargo updates are omitted here because Cargo.toml uses external
+# sibling path dependencies (`../`); dependency advisories and sources are
+# enforced via `cargo deny --locked --all-features` in CI.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "ci"
