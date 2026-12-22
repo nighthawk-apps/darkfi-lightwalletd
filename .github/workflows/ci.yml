@@ -12,7 +12,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # blackhawk commit providing blackhawk-unifomr and the shared lightwallet.proto.
-  BLACKHAWK_PIN: 1a3cec6f771c32b818c23f0c7580fa0e6bb3f3a7
+  BLACKHAWK_PIN: 23393310a44f0c31757629bdf8682f3644472b84
 
 jobs:
   check:
