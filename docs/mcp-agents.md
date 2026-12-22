@@ -6,7 +6,7 @@
 
 1. **Shielded-only privacy boundary:** `darkfi-lightwalletd` holds zero mnemonics, zero spending/viewing keys, zero decrypted balances, and zero Halo2 proof keys. All trial decryption, note state, Merkle verification, and transaction proving stay client-side inside `blackhawk`.
 2. **Tight public attack surface & Cloudflare compatibility:** Keeping the server strictly HTTP/2 gRPC preserves leaf-certificate TLS pinning, per-IP OMR/PIR/RPC rate limits, stream caps, and Cloudflare HTTP/2 gRPC proxying without opening an extra unauthenticated HTTP/SSE surface on the server.
-3. **One client connector for agents:** AI agents connect through [`blackhawk-mcp`](https://github.com/nighthawk-apps/blackhawk/tree/main/crates/blackhawk-mcp) (expects `blackhawk` `main` once published) over local stdio. `blackhawk-mcp` uses `blackhawk::lightwallet_client::LightwalletClient` directly for walletless network queries and optionally opens `blackhawk::DarkfiWalletHandle` locally with read-only defaults and hard per-transaction spend caps.
+3. **One client connector for agents:** AI agents connect through [`blackhawk-mcp`](https://github.com/nighthawk-apps/blackhawk/tree/main/crates/blackhawk-mcp) over local stdio. `blackhawk-mcp` uses `blackhawk::lightwallet_client::LightwalletClient` directly for walletless network queries and optionally opens `blackhawk::DarkfiWalletHandle` locally with read-only defaults and hard per-transaction spend caps.
 
 ---
 
@@ -50,6 +50,10 @@ MCP host JSON snippet (walletless network-query mode):
 }
 ```
 
+### Sync method
+
+Wallets opened by `blackhawk-mcp` sync by **trial decryption**, the standard method and the default: they request padded ranges of compact outputs and decrypt them locally, so this server does not learn which notes match. No server feature or registration is needed. UnifOMR is experimental, opt-in on the client (`--strict-omr-only`), and needs a server built with `--features unifomr`.
+
 ### Local Development Node (`http://127.0.0.1:9067`)
 
 Cleartext HTTP is permitted on loopback (`127.0.0.1`, `localhost`, `::1`) without TLS pins:
@@ -68,7 +72,7 @@ Cleartext HTTP is permitted on loopback (`127.0.0.1`, `localhost`, `::1`) withou
 }
 ```
 
-See `blackhawk`'s [`crates/blackhawk-mcp/README.md`](https://github.com/nighthawk-apps/blackhawk/blob/main/crates/blackhawk-mcp/README.md) (on `blackhawk` `main` once published) for the full **30-tool catalog** (network queries, wallet balance/history/transfers, custom token generation/minting/freezing, and DAO creation/funding/proposals/voting/execution) plus active-wallet flags (`--wallet-dir`, `DARKFI_WALLET_MNEMONIC_FILE`, `DARKFI_WALLET_PASS_FILE`) and opt-in capability gates (`--allow-spend`, `--max-send-atomic`, `--allow-token-admin`, `--allow-dao-write`, `--allow-dao-key-export`).
+See `blackhawk`'s [`crates/blackhawk-mcp/README.md`](https://github.com/nighthawk-apps/blackhawk/blob/main/crates/blackhawk-mcp/README.md) for the full **30-tool catalog** (network queries, wallet balance/history/transfers, custom token generation/minting/freezing, and DAO creation/funding/proposals/voting/execution) plus creating a wallet for the agent (`--new-seed`), the order of calls, what to do after a failed send, active-wallet flags (`--wallet-dir`, `DARKFI_WALLET_MNEMONIC_FILE`, `DARKFI_WALLET_PASS_FILE`) and opt-in capability gates (`--allow-spend`, `--max-send-atomic`, `--allow-token-admin`, `--allow-dao-write`, `--allow-dao-key-export`).
 
 ---
 
