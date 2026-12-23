@@ -78,7 +78,7 @@ grpcurl -import-path proto -proto lightwallet.proto -d '{}' \
 
 `GetOmrCapabilities` must answer `"enabled": true` and `"scheme": "unifomr-v2"`. The deploy script defaults `STUDIO_REPO_DIR` to the checkout root locally (or `~/GitHub/darkfi-lightwalletd` on `--remote` unless overridden). It refuses a binary whose `--version` lacks `+unifomr` before it stops the running service. After the restart it checks loopback listen and `GetOmrCapabilities` (needs `grpcurl`), rolls back to the previous binary on any failure, and removes the `.prev` backups on success. The build needs `../blackhawk` at the commit in `.github/workflows/ci.yml` `BLACKHAWK_PIN` and `../darkfi-nighthawk-testnet` at `scripts/darkfi.rev`.
 
-> **CPU headroom note (`org.darkfi.xmrig`):** Keep `xmrig` thread count conservative (e.g. `-t 4` to `-t 6`, rather than saturating all cores) so `darkfid`, `darkfi-lightwalletd`, and Xcode test runs retain headroom during multi-tester bursts.
+> **CPU headroom note (`org.darkfi.xmrig`):** Run `xmrig` on one core only (`-t 1 --randomx-init=1`). The machine has other main work. launchd restarts the miner, so set this in the plist, then `launchctl bootout` and `bootstrap` the service.
 
 ---
 

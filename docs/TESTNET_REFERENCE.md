@@ -42,7 +42,7 @@ cd contrib/localnet/darkfid-single-node
 In a second terminal, mine to the wallet:
 
 ```bash
-xmrig -r 1000 -R 20 -o 127.0.0.1:48347 -t 2 -u "$(../../../drk -c drk.toml wallet address)"
+xmrig -r 1000 -R 20 -o 127.0.0.1:48347 -t 1 -u "$(../../../drk -c drk.toml wallet address)"
 ```
 
 In a third, start lightwalletd:

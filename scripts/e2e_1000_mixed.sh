@@ -264,7 +264,7 @@ echo "faucet=$FAUCET"
 
 if [[ -z "$xmrig_pid" ]] || ! kill -0 "$xmrig_pid" 2>/dev/null; then
   echo "starting xmrig"
-  "$XMRIG" -r 1000 -R 20 -o 127.0.0.1:48347 -t 2 -u "$FAUCET" >"$WORK/xmrig.log" 2>&1 &
+  "$XMRIG" -r 1000 -R 20 -o 127.0.0.1:48347 -t 1 -u "$FAUCET" >"$WORK/xmrig.log" 2>&1 &
   xmrig_pid=$!
   started_xmrig=1
 fi
