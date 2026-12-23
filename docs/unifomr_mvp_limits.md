@@ -4,7 +4,7 @@ This is the reference for every Nighthawk repository; the others link here. The 
 
 UnifOMR v3 is an **experimental opt-in**. Wallets sync by padded trial decryption unless the user turns UnifOMR on, and the server offers it only when built with `--features unifomr`. "v3" is the protocol that came with proto `3.0.0`: recipient-signed clue-key buckets and fixed-shape message PIR. The scheme string on the wire stays `unifomr-v2`, because the clue cryptography did not change. Byte layouts are in [`WIRE.md`](https://github.com/nighthawk-apps/blackhawk/blob/main/crates/blackhawk-unifomr/WIRE.md).
 
-**Current release:** lightwalletd 0.3.24, `blackhawk` 0.4.9, Moonshine 3.3.4, desktop 3.3.4, Android 3.3.04, iOS 3.3.04.
+**Current release:** lightwalletd 0.3.24, `blackhawk` 0.4.10, Moonshine 3.3.4, desktop 3.3.5, Android 3.3.04, iOS 3.3.04.
 
 ## What each mode receives
 
