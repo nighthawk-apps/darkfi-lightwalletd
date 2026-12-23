@@ -14,6 +14,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=GIT_HASH={git}");
-    println!("cargo:rerun-if-changed=.git/HEAD");
+    // .git/HEAD only names the branch. This file grows with every commit and pull.
+    println!("cargo:rerun-if-changed=.git/logs/HEAD");
+    println!("cargo:rerun-if-changed=proto");
     Ok(())
 }

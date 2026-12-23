@@ -1,0 +1,1 @@
+- A build after `git pull` now picks up a changed `lightwallet.proto` and reports the new commit. The build script only watched the name of the current branch.
