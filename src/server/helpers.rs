@@ -661,6 +661,7 @@ pub(super) fn spawn_output_bodies(
                         omr_metadata_enc: output.omr_metadata_enc.clone(),
                         tx_hash: tx_body.tx_hash.to_vec(),
                         func_code: u32::from(output.func_code),
+                        timestamp: block.timestamp,
                     };
                     if !send_stream(&tx, Ok(body)).await {
                         return;
@@ -732,6 +733,7 @@ pub(super) fn spawn_outputs_by_func(
                         omr_metadata_enc: output.omr_metadata_enc.clone(),
                         tx_hash: tx_body.tx_hash.to_vec(),
                         func_code,
+                        timestamp: block.timestamp,
                     };
                     if !send_stream(&tx, Ok(body)).await {
                         return;
@@ -752,6 +754,7 @@ pub(super) fn spawn_outputs_by_func(
                     omr_metadata_enc: Vec::new(),
                     tx_hash: event.tx_hash.to_vec(),
                     func_code,
+                    timestamp: block.timestamp,
                 };
                 if !send_stream(&tx, Ok(body)).await {
                     return;

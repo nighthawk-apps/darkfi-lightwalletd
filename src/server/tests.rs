@@ -615,6 +615,7 @@ async fn compact_output_bodies_are_one_per_output_in_a_padded_range() {
     assert_eq!(bodies[0].omr_clue, vec![5]);
     assert_eq!(bodies[0].omr_metadata_enc, vec![6]);
     assert_eq!(bodies[0].tx_hash, vec![0x44; 32]);
+    assert!(bodies.iter().all(|body| body.timestamp == 1023));
     assert_eq!(bodies[1].coin, coin_b.to_vec());
     assert_eq!(bodies[1].hash, tip_hash.to_vec());
     assert!(bodies[1].omr_clue.is_empty());

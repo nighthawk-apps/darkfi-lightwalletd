@@ -1,0 +1,1 @@
+- `GetCompactOutputBodies` and `GetCompactOutputsByFunc` send the block time with every output (`timestamp`, field 10). Wallets sync from these streams, so without it they could not show a date for any transaction. Older wallets ignore the field.
