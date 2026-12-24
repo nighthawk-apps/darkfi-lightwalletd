@@ -397,6 +397,16 @@ impl LightWalletService {
         }
     }
 
+    /// Whether another peer than `peer` sent this transaction first.
+    pub(super) fn sent_by_other_peer(&self, tx_hash: &[u8; 32], peer: IpAddr) -> bool {
+        self.recent_send_peers.lock().is_ok_and(|table| {
+            table
+                .entries
+                .get(tx_hash)
+                .is_some_and(|(bound, at)| *bound != peer && at.elapsed() < SEND_PEER_BIND_TTL)
+        })
+    }
+
     pub(super) fn send_peer_matches(&self, tx_hash: &[u8; 32], peer: IpAddr) -> bool {
         let Ok(mut table) = self.recent_send_peers.lock() else {
             return false;
@@ -447,39 +457,72 @@ impl LightWalletService {
         map.get(tx_hash).map(|(bytes, _)| bytes.clone())
     }
 
+    /// Ask darkfid once where a transaction is. An error means it could not say.
+    pub(super) async fn lookup_tx(
+        &self,
+        tx_hash_hex: &str,
+    ) -> Result<TxLookup, crate::error::LightWalletError> {
+        use crate::error::LightWalletError;
+        // Mempool first: a transaction moves from there to the chain, so the
+        // other order can miss it in both.
+        let pending = match self.rpc_client.get_pending_tx_hashes().await {
+            Ok(pending) if pending.iter().any(|h| h == tx_hash_hex) => {
+                return Ok(TxLookup::Pending);
+            }
+            Err(e) if e.is_connection() => return Err(e),
+            other => other,
+        };
+        match self.rpc_client.get_tx(tx_hash_hex).await {
+            Ok(raw_tx) => Ok(TxLookup::OnChain(raw_tx)),
+            Err(LightWalletError::TxNotFound(_)) => pending.map(|_| TxLookup::Absent),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) async fn confirm_tx_in_mempool_or_chain(
         &self,
         tx_hash_hex: &str,
     ) -> Result<bool, crate::error::LightWalletError> {
         let needle = tx_hash_hex.trim().to_ascii_lowercase();
-        let mut last_indeterminate_err: Option<crate::error::LightWalletError> = None;
+        let mut last = Ok(false);
         for attempt in 0..4 {
-            let mut attempt_err: Option<crate::error::LightWalletError> = None;
-            match self.rpc_client.get_pending_tx_hashes().await {
-                Ok(pending) if pending.iter().any(|h| h == &needle) => return Ok(true),
-                Ok(_) => {}
-                Err(e) if e.is_connection() => return Err(e),
-                Err(e) => attempt_err = Some(e),
-            }
-            match self.rpc_client.get_tx(&needle).await {
+            last = match self.lookup_tx(&needle).await {
+                Ok(TxLookup::Absent) => Ok(false),
                 Ok(_) => return Ok(true),
                 Err(e) if e.is_connection() => return Err(e),
-                Err(e @ crate::error::LightWalletError::SerializationError(_)) => {
-                    attempt_err.get_or_insert(e);
-                }
-                // `darkfid`'s `blockchain.get_tx` returns JSON-RPC InternalError (-32603)
-                // when a tx is not yet on chain, so RpcError here means absent from chain.
-                Err(_) => {}
-            }
-            last_indeterminate_err = attempt_err;
+                Err(e) => Err(e),
+            };
             if attempt < 3 {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
         }
-        if let Some(e) = last_indeterminate_err {
-            return Err(e);
+        last
+    }
+
+    /// What a JSON-RPC error on `tx.broadcast` means for the transaction.
+    ///
+    /// darkfid stores a transaction before it cleans up and relays it, and
+    /// answers with an error when one of those fails. It also refuses a
+    /// transaction it already has. One look is enough: the store came first.
+    pub(super) async fn followup_broadcast_error(
+        &self,
+        tx_hash: &[u8; 32],
+    ) -> PreBroadcastFollowup {
+        match self.lookup_tx(&hex::encode(tx_hash)).await {
+            Ok(TxLookup::Absent) if self.cached_mempool_tx(tx_hash).is_none() => {
+                PreBroadcastFollowup::BroadcastFailed
+            }
+            // Accepted here before, so an unconfirmed proposal may hold it.
+            Ok(TxLookup::Absent) => PreBroadcastFollowup::BroadcastIndeterminate,
+            Ok(_) => PreBroadcastFollowup::Confirmed,
+            Err(e) => {
+                tracing::warn!(
+                    target: "lightwalletd::server",
+                    "Could not check a transaction after a broadcast error: {e}"
+                );
+                PreBroadcastFollowup::BroadcastIndeterminate
+            }
         }
-        Ok(false)
     }
 
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]

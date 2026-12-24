@@ -345,7 +345,9 @@ impl DarkFiLightWallet for LightWalletService {
         )))
     }
 
-    /// Get a full transaction by hash.
+    /// Get a full transaction by hash. `NOT_FOUND` only when darkfid says it is
+    /// neither pending nor confirmed, and this server did not see it accepted
+    /// in the last half hour. Any doubt is `UNAVAILABLE`.
     async fn get_transaction(
         &self,
         request: Request<proto::TxHash>,
@@ -353,39 +355,40 @@ impl DarkFiLightWallet for LightWalletService {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
         let hash = request.into_inner().hash;
-        if hash.len() != 32 {
-            return Err(Status::invalid_argument(format!(
+        let hash: [u8; 32] = hash.as_slice().try_into().map_err(|_| {
+            Status::invalid_argument(format!(
                 "transaction hash must be 32 bytes, got {}",
                 hash.len()
-            )));
-        }
-        let hash_hex = hex::encode(&hash);
+            ))
+        })?;
+        let hash_hex = hex::encode(hash);
 
+        let found = |data| {
+            Ok(Response::new(proto::RawTransaction {
+                data,
+                ..Default::default()
+            }))
+        };
         match self.rpc_client.get_tx(&hash_hex).await {
-            Ok(tx_bytes) => Ok(Response::new(proto::RawTransaction {
-                data: tx_bytes,
-                omr_clue: vec![],
-                omr_clue_output_index: 0,
-                omr_metadata_enc: vec![],
-                extra_omr_clues: vec![],
-            })),
-            Err(e) if e.is_connection() => Err(backend_unavailable()),
-            Err(_) => {
-                if let Ok(pending) = self.rpc_client.get_pending_tx_hashes().await
-                    && pending.iter().any(|h| h == &hash_hex)
-                    && let Ok(arr) = <[u8; 32]>::try_from(hash.as_slice())
-                    && let Some(tx_bytes) = self.cached_mempool_tx(&arr)
-                {
-                    return Ok(Response::new(proto::RawTransaction {
-                        data: tx_bytes,
-                        omr_clue: vec![],
-                        omr_clue_output_index: 0,
-                        omr_metadata_enc: vec![],
-                        extra_omr_clues: vec![],
-                    }));
-                }
+            Ok(tx_bytes) => return found(tx_bytes),
+            Err(crate::error::LightWalletError::TxNotFound(_)) => {}
+            Err(_) => return Err(backend_unavailable()),
+        }
+        // Wallets take NOT_FOUND as a sign that the transaction is gone, so it
+        // needs darkfid to say so, and no sign that a proposal may hold it.
+        let sent_here = self.cached_mempool_tx(&hash);
+        match self.lookup_tx(&hash_hex).await {
+            Ok(TxLookup::OnChain(tx_bytes)) => found(tx_bytes),
+            Ok(TxLookup::Pending) => match sent_here {
+                Some(tx_bytes) => found(tx_bytes),
+                None => Err(Status::unavailable(
+                    "transaction is pending; its bytes are not available here",
+                )),
+            },
+            Ok(TxLookup::Absent) if sent_here.is_none() => {
                 Err(Status::not_found("transaction not found"))
             }
+            Ok(TxLookup::Absent) | Err(_) => Err(backend_unavailable()),
         }
     }
 
@@ -522,22 +525,30 @@ impl DarkFiLightWallet for LightWalletService {
         if let Some(hash) = tx_hash_for_clue {
             // Stored before broadcast: the tx can be mined (and the block
             // indexed) before broadcast_tx returns.
+            // A resend finds its own clue already stored. That counts as accepted.
+            let already_stored = |idx, clue: &[u8]| {
+                self.cache
+                    .omr_clue_hint_is(&hash, idx, clue)
+                    .unwrap_or(false)
+            };
             if !omr_clue.is_empty() {
-                clue_accepted = self.store_send_clue_hint(
-                    &hash,
-                    std::mem::take(&mut omr_clue),
-                    req.omr_clue_output_index,
-                );
-                if clue_accepted {
-                    added_clue_indices.push(req.omr_clue_output_index);
+                let idx = req.omr_clue_output_index;
+                let clue = std::mem::take(&mut omr_clue);
+                if already_stored(idx, &clue) {
+                    clue_accepted = true;
+                } else if self.store_send_clue_hint(&hash, clue, idx) {
+                    clue_accepted = true;
+                    added_clue_indices.push(idx);
                 }
             }
             for (idx, clue) in std::mem::take(&mut pending_extra_clues) {
-                if self.store_send_clue_hint(&hash, clue, idx) {
-                    added_clue_indices.push(idx);
-                    if !primary_clue_present {
-                        clue_accepted = true;
-                    }
+                let stored = already_stored(idx, &clue)
+                    || self.store_send_clue_hint(&hash, clue, idx) && {
+                        added_clue_indices.push(idx);
+                        true
+                    };
+                if stored && !primary_clue_present {
+                    clue_accepted = true;
                 }
             }
             if !pending_metadata_enc.is_empty() {
@@ -571,8 +582,9 @@ impl DarkFiLightWallet for LightWalletService {
         };
 
         let broadcast_timeout = self.rpc_client.timeout();
-        match tokio::time::timeout(broadcast_timeout, self.rpc_client.broadcast_tx(&tx_data)).await
-        {
+        let answer =
+            tokio::time::timeout(broadcast_timeout, self.rpc_client.broadcast_tx(&tx_data)).await;
+        let (tx_hash, followup) = match answer {
             Ok(Ok(tx_hash)) => {
                 let followup = match self.confirm_tx_in_mempool_or_chain(&tx_hash).await {
                     Ok(true) => PreBroadcastFollowup::Confirmed,
@@ -580,114 +592,26 @@ impl DarkFiLightWallet for LightWalletService {
                     Err(e) if e.is_connection() => PreBroadcastFollowup::ConfirmConnectionError,
                     Err(_) => PreBroadcastFollowup::ConfirmIndeterminate,
                 };
-                // Only a positive "not in mempool and not on chain" drops the clue.
-                // A lost confirm keeps it. The 24h TTL reaps the rows.
-                if drop_pre_broadcast_rows(followup)
-                    && let Some(hash) = tx_hash_for_clue
-                {
-                    cleanup_pre_broadcast(&hash);
-                }
-                if followup == PreBroadcastFollowup::ConfirmConnectionError
-                    || followup == PreBroadcastFollowup::ConfirmIndeterminate
-                {
-                    return Err(backend_unavailable());
-                }
-                if followup != PreBroadcastFollowup::Confirmed {
-                    return Ok(Response::new(proto::SendResponse {
-                        tx_hash: Vec::new(),
-                        error: "Transaction was not confirmed in lightwalletd mempool".to_string(),
-                        clue_accepted: false,
-                    }));
-                }
-
-                let tx_hash_bytes = hex::decode(&tx_hash).unwrap_or_else(|_| {
-                    tracing::warn!(
-                        target: "lightwalletd::server",
-                        "Darkfid returned non-hex tx_hash: redacted (len={})",
-                        tx_hash.len()
-                    );
-                    Vec::new()
-                });
-
-                let hash = tx_hash_for_clue.or_else(|| {
-                    if tx_hash_bytes.len() == 32 {
-                        let mut h = [0u8; 32];
-                        h.copy_from_slice(&tx_hash_bytes);
-                        Some(h)
-                    } else {
-                        None
-                    }
-                });
-
-                // Remember mempool raw tx bytes so GetTransaction can also confirm mempool presence.
-                if let Some(hash) = hash {
-                    self.remember_mempool_tx(hash, tx_data);
-                }
-
-                // S12: remember which peer submitted this tx so RegisterOmrClue
-                // can be bound to the same peer when clue arrives out-of-band.
-                if let Some(hash) = hash {
-                    self.remember_send_peer(hash, peer);
-                }
-
-                // Store any validated clues / metadata whose tx hash only darkfid could tell us
-                // (already taken above if `tx_hash_for_clue` was `Some`, so never stored twice).
-                if let Some(hash) = hash {
-                    if !omr_clue.is_empty() {
-                        clue_accepted =
-                            self.store_send_clue_hint(&hash, omr_clue, req.omr_clue_output_index);
-                    }
-                    for (idx, clue) in pending_extra_clues {
-                        if self.store_send_clue_hint(&hash, clue, idx) && !primary_clue_present {
-                            clue_accepted = true;
-                        }
-                    }
-                    if !pending_metadata_enc.is_empty() {
-                        let _ = self.store_send_metadata_enc(
-                            &hash,
-                            pending_metadata_enc,
-                            req.omr_clue_output_index,
-                        );
-                    }
-                }
-
-                Ok(Response::new(proto::SendResponse {
-                    tx_hash: tx_hash_bytes,
-                    error: String::new(),
-                    clue_accepted,
-                }))
+                (tx_hash, followup)
             }
             Ok(Err(e)) => {
+                use crate::error::LightWalletError;
                 tracing::error!(
                     target: "lightwalletd::server",
                     "Transaction broadcast failed: {e}"
                 );
-                // Rejected txs must not park clue hints or metadata for the full TTL.
-                // Only a JSON-RPC answer or a failed connect means that. A lost or
-                // unreadable answer may follow darkfid accepting the tx; a retry is then
-                // a duplicate, so dropping here would lose the clue for good.
-                let followup = match e {
-                    crate::error::LightWalletError::RpcError(_)
-                    | crate::error::LightWalletError::ConnectFailed(_) => {
-                        PreBroadcastFollowup::BroadcastFailed
+                match (e, tx_hash_for_clue) {
+                    (LightWalletError::RpcError(_), Some(hash)) => (
+                        hex::encode(hash),
+                        self.followup_broadcast_error(&hash).await,
+                    ),
+                    // Never sent, or not a transaction darkfid can parse either.
+                    (LightWalletError::ConnectFailed(_) | LightWalletError::RpcError(_), _) => {
+                        (String::new(), PreBroadcastFollowup::BroadcastFailed)
                     }
-                    _ => PreBroadcastFollowup::BroadcastIndeterminate,
-                };
-                if drop_pre_broadcast_rows(followup)
-                    && let Some(hash) = tx_hash_for_clue
-                {
-                    cleanup_pre_broadcast(&hash);
+                    // A lost or unreadable answer may follow darkfid accepting it.
+                    _ => (String::new(), PreBroadcastFollowup::BroadcastIndeterminate),
                 }
-                if followup == PreBroadcastFollowup::BroadcastIndeterminate {
-                    // An answer would read as a rejection, and the wallet would
-                    // spend the same coins again.
-                    return Err(backend_unavailable());
-                }
-                Ok(Response::new(proto::SendResponse {
-                    tx_hash: Vec::new(),
-                    error: "Transaction broadcast failed".to_string(),
-                    clue_accepted: false,
-                }))
             }
             Err(_elapsed) => {
                 let secs = broadcast_timeout.as_secs();
@@ -695,11 +619,92 @@ impl DarkFiLightWallet for LightWalletService {
                     target: "lightwalletd::server",
                     "Transaction broadcast timed out after {secs} seconds"
                 );
-                Err(Status::deadline_exceeded(format!(
+                return Err(Status::deadline_exceeded(format!(
                     "Transaction broadcast timeout after {secs}s"
-                )))
+                )));
+            }
+        };
+
+        // Anyone can resend a transaction they saw. Only its first sender may
+        // attach data to it, as in RegisterOmrClue.
+        let resent_by_other =
+            tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer));
+        if (drop_pre_broadcast_rows(followup) || resent_by_other)
+            && let Some(hash) = tx_hash_for_clue
+        {
+            cleanup_pre_broadcast(&hash);
+        }
+        if resent_by_other && !added_clue_indices.is_empty() {
+            clue_accepted = false;
+        }
+        if followup == PreBroadcastFollowup::BroadcastFailed {
+            return Ok(Response::new(proto::SendResponse {
+                tx_hash: Vec::new(),
+                error: "Transaction broadcast failed".to_string(),
+                clue_accepted: false,
+            }));
+        }
+        if followup == PreBroadcastFollowup::BroadcastIndeterminate {
+            // An answer would read as a rejection, and the wallet would
+            // spend the same coins again.
+            return Err(backend_unavailable());
+        }
+
+        // From here on darkfid has accepted the transaction.
+        let tx_hash_bytes = hex::decode(&tx_hash).unwrap_or_else(|_| {
+            tracing::warn!(
+                target: "lightwalletd::server",
+                "Darkfid returned non-hex tx_hash: redacted (len={})",
+                tx_hash.len()
+            );
+            Vec::new()
+        });
+        let hash = tx_hash_for_clue.or_else(|| <[u8; 32]>::try_from(tx_hash_bytes.as_slice()).ok());
+
+        // Remember the raw tx so GetTransaction can serve it while it is pending,
+        // and does not call it gone while an unconfirmed proposal holds it.
+        if let Some(hash) = hash {
+            self.remember_mempool_tx(hash, tx_data);
+        }
+
+        // S12: remember which peer submitted this tx so RegisterOmrClue
+        // can be bound to the same peer when clue arrives out-of-band.
+        if let Some(hash) = hash
+            && !resent_by_other
+        {
+            self.remember_send_peer(hash, peer);
+        }
+
+        // Store any validated clues / metadata whose tx hash only darkfid could tell us
+        // (already taken above if `tx_hash_for_clue` was `Some`, so never stored twice).
+        if let Some(hash) = hash {
+            if !omr_clue.is_empty() {
+                clue_accepted =
+                    self.store_send_clue_hint(&hash, omr_clue, req.omr_clue_output_index);
+            }
+            for (idx, clue) in pending_extra_clues {
+                if self.store_send_clue_hint(&hash, clue, idx) && !primary_clue_present {
+                    clue_accepted = true;
+                }
+            }
+            if !pending_metadata_enc.is_empty() {
+                let _ = self.store_send_metadata_enc(
+                    &hash,
+                    pending_metadata_enc,
+                    req.omr_clue_output_index,
+                );
             }
         }
+
+        if followup != PreBroadcastFollowup::Confirmed {
+            // It cannot be found just now. A proposal may have taken it.
+            return Err(backend_unavailable());
+        }
+        Ok(Response::new(proto::SendResponse {
+            tx_hash: tx_hash_bytes,
+            error: String::new(),
+            clue_accepted,
+        }))
     }
 
     type GetNoteCommitmentsStream =

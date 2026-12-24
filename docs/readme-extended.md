@@ -102,7 +102,7 @@ Defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `3.0.0
 | `GetCompactOutputsByFunc` / `GetCompactDaoCalls` | Outputs of one Money function, such as token mints / compact DAO calls |
 | `GetCompactBlocksAtHeights` | Sparse compact blocks |
 | `GetChainTip` / `SubscribeBlocks` | Tip height + hash / live block stream |
-| `GetTransaction` | A transaction by hash, from the chain or the mempool. Wallets use it to confirm a broadcast |
+| `GetTransaction` | A transaction by hash, from the chain or the mempool. Wallets use it to confirm a broadcast. `NOT_FOUND`: neither pending nor confirmed, and not accepted here in the last 30 minutes. In doubt: `UNAVAILABLE` |
 | `SendTransaction` | Broadcast + optional `omr_clue` / `extra_omr_clues` → `clue_accepted` |
 | `RegisterOmrClue` | Transitional peer-bound clue registration |
 | `RegisterDetectionKey` / `GetUnifOmrDigestFromPool` | UnifOMR Round 1: pool a detection key, then digest a padded window (scheme `0x05`). `window_end_hash` binds the digest to the chain |

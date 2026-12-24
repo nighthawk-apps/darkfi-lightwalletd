@@ -710,6 +710,25 @@ impl Cache {
             .any(|(idx, _)| idx == Some(output_index)))
     }
 
+    /// True when exactly `clue` is already stored for this tx and output index.
+    pub fn omr_clue_hint_is(
+        &self,
+        tx_hash: &[u8; 32],
+        output_index: u32,
+        clue: &[u8],
+    ) -> Result<bool> {
+        let _guard = self.lock_omr_tx(tx_hash.as_slice());
+        if self.drop_omr_clue_hint_if_expired_locked(tx_hash)? {
+            return Ok(false);
+        }
+        let Some(bytes) = self.omr_clue_hints.get(tx_hash.as_slice())? else {
+            return Ok(false);
+        };
+        Ok(decode_omr_clue_hints(&bytes)
+            .iter()
+            .any(|(idx, stored)| *idx == Some(output_index) && stored == clue))
+    }
+
     /// Drop a clue hint (e.g. its transaction was rejected by darkfid).
     pub fn remove_omr_clue_hint(&self, tx_hash: &[u8; 32]) -> Result<()> {
         self.delete_omr_clue_hint(tx_hash.as_slice())?;

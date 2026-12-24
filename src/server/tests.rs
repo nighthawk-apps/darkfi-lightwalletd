@@ -838,7 +838,7 @@ async fn send_transaction_confirms_mempool_and_get_transaction_serves_it() {
 }
 
 #[tokio::test]
-async fn send_transaction_fails_when_missing_from_mempool() {
+async fn send_transaction_is_unavailable_when_missing_from_mempool() {
     use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
@@ -859,7 +859,7 @@ async fn send_transaction_fails_when_missing_from_mempool() {
         rx,
         Vec::new(),
     );
-    let send_resp = svc
+    let status = svc
         .send_transaction(Request::new(proto::RawTransaction {
             data: vec![9u8, 8, 7],
             omr_clue: vec![],
@@ -868,10 +868,9 @@ async fn send_transaction_fails_when_missing_from_mempool() {
             extra_omr_clues: vec![],
         }))
         .await
-        .unwrap()
-        .into_inner();
-    assert!(!send_resp.error.is_empty());
-    assert!(send_resp.tx_hash.is_empty());
+        .unwrap_err();
+    // darkfid accepted it. A proposal may already hold it.
+    assert_eq!(status.code(), tonic::Code::Unavailable);
 }
 
 #[tokio::test]
@@ -1010,7 +1009,7 @@ async fn register_omr_clue_wires_and_bounds_metadata_enc() {
 }
 
 #[tokio::test]
-async fn send_transaction_cleans_up_pre_broadcast_metadata_on_rejection() {
+async fn send_transaction_keeps_pre_broadcast_metadata_when_accepted_but_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
     let tx = darkfi::tx::Transaction {
@@ -1037,23 +1036,22 @@ async fn send_transaction_cleans_up_pre_broadcast_metadata_on_rejection() {
         Vec::new(),
     );
 
-    let resp = DarkFiLightWallet::send_transaction(
+    let status = DarkFiLightWallet::send_transaction(
         &svc,
         Request::new(proto::RawTransaction {
             data: raw_tx,
             omr_clue: vec![],
             omr_clue_output_index: 0,
-            omr_metadata_enc: b"memo-for-rejected-tx".to_vec(),
+            omr_metadata_enc: b"memo-for-proposed-tx".to_vec(),
             extra_omr_clues: vec![],
         }),
     )
     .await
-    .unwrap()
-    .into_inner();
-    assert!(!resp.error.is_empty());
+    .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
     assert!(
-        !cache.has_omr_metadata_enc(&tx_hash).unwrap(),
-        "rejected tx must not retain pre-broadcast metadata_enc"
+        cache.has_omr_metadata_enc(&tx_hash).unwrap(),
+        "a proposal may hold an accepted tx, so its metadata_enc must stay"
     );
 }
 
@@ -1066,7 +1064,7 @@ fn confirm_connection_error_keeps_pre_broadcast_rows() {
         PreBroadcastFollowup::ConfirmIndeterminate
     ));
     assert!(!drop_pre_broadcast_rows(PreBroadcastFollowup::Confirmed));
-    assert!(drop_pre_broadcast_rows(PreBroadcastFollowup::NotConfirmed));
+    assert!(!drop_pre_broadcast_rows(PreBroadcastFollowup::NotConfirmed));
     assert!(drop_pre_broadcast_rows(
         PreBroadcastFollowup::BroadcastFailed
     ));
@@ -1178,19 +1176,12 @@ async fn send_transaction_keeps_pre_broadcast_metadata_when_broadcast_reply_is_l
 
 #[tokio::test]
 async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejection() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let Ok((stream, _)) = listener.accept().await else {
-            return;
-        };
-        let (r, mut w) = stream.into_split();
-        let mut line = String::new();
-        let _ = BufReader::new(r).read_line(&mut line).await;
-        let resp = r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"rejected"},"id":1}"#;
-        let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
-    });
+    let (url, _) = spawn_scripted_darkfid(
+        r#""error":{"code":-32603,"message":"rejected"}"#,
+        &[RPC_NO_PENDING],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
 
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
@@ -1202,7 +1193,7 @@ async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejectio
     let tx_hash = *tx.hash().inner();
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
     let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
-        url::Url::parse(&format!("http://{addr}")).unwrap(),
+        url::Url::parse(&url).unwrap(),
     ));
     let svc = LightWalletService::with_limits(
         Arc::clone(&cache),
@@ -3244,4 +3235,327 @@ async fn a_lost_broadcast_answer_is_not_reported_as_a_rejection() {
     // Nobody is listening now, so the transaction was certainly not sent.
     let refused = send(addr).await.unwrap().into_inner();
     assert_eq!(refused.error, "Transaction broadcast failed");
+}
+
+const RPC_NOT_FOUND: &str = r#""error":{"code":-32603,"message":"internal error"}"#;
+const RPC_NO_PENDING: &str = r#""result":[]"#;
+
+/// darkfid answering `tx.broadcast`, `tx.pending` and `blockchain.get_tx` with
+/// fixed JSON-RPC members (`"result":...` or `"error":...`). Each method takes
+/// its answers in order and repeats the last one. Returns the address and the
+/// methods called so far.
+async fn spawn_scripted_darkfid(
+    broadcast: &str,
+    pending: &[&str],
+    get_tx: &[&str],
+) -> (String, Arc<Mutex<Vec<&'static str>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let own = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let script = [
+        ("tx.broadcast", vec![broadcast.to_string()]),
+        ("tx.pending", own(pending)),
+        ("blockchain.get_tx", own(get_tx)),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            let _ = BufReader::new(r).read_line(&mut line).await;
+            let Some((method, answers)) = script
+                .iter()
+                .find(|(method, _)| line.contains(&format!("\"{method}\"")))
+            else {
+                continue;
+            };
+            let nth = {
+                let mut calls = calls_srv.lock().unwrap();
+                calls.push(*method);
+                calls.iter().filter(|m| *m == method).count() - 1
+            };
+            let answer = &answers[nth.min(answers.len() - 1)];
+            let resp = format!("{{\"jsonrpc\":\"2.0\",{answer},\"id\":1}}\n");
+            let _ = w.write_all(resp.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}"), calls)
+}
+
+fn service_for(cache: &Arc<Cache>, url: &str) -> LightWalletService {
+    let (_tx, rx) = tokio::sync::watch::channel(0u32);
+    LightWalletService::with_limits(
+        Arc::clone(cache),
+        Arc::new(DarkfidRpcClient::new_simple(url::Url::parse(url).unwrap())),
+        "test".into(),
+        0x01,
+        10_000,
+        10_000,
+        DEFAULT_MAX_TX_BYTES,
+        rx,
+        // tonic's default remote address, so `x-forwarded-for` sets the peer.
+        vec!["0.0.0.0".to_string()],
+    )
+}
+
+fn empty_tx() -> (Vec<u8>, [u8; 32]) {
+    let tx = darkfi::tx::Transaction {
+        calls: vec![],
+        proofs: vec![],
+        signatures: vec![],
+    };
+    (darkfi_serial::serialize(&tx), *tx.hash().inner())
+}
+
+fn send_from(
+    peer: &str,
+    clues: &(Vec<u8>, Vec<proto::OutputOmrClue>),
+) -> Request<proto::RawTransaction> {
+    let mut req = Request::new(proto::RawTransaction {
+        data: empty_tx().0,
+        omr_clue: clues.0.clone(),
+        omr_clue_output_index: 0,
+        omr_metadata_enc: b"memo".to_vec(),
+        extra_omr_clues: clues.1.clone(),
+    });
+    req.metadata_mut()
+        .insert("x-forwarded-for", peer.parse().unwrap());
+    req
+}
+
+/// darkfid stores a transaction before it can still answer with an error, and
+/// answers a resend with an error too. If it holds the transaction, the wallet
+/// must hear "accepted", or it spends the same coins again.
+#[tokio::test]
+async fn a_broadcast_error_for_a_transaction_darkfid_holds_is_an_acceptance() {
+    let (raw_tx, tx_hash) = empty_tx();
+    let in_mempool = format!(r#""result":["{}"]"#, hex::encode(tx_hash));
+    let on_chain = format!(
+        r#""result":"{}""#,
+        darkfi::util::encoding::base64::encode(&raw_tx)
+    );
+    let peer: IpAddr = "203.0.113.7".parse().unwrap();
+    for (pending, get_tx) in [
+        (in_mempool.as_str(), RPC_NOT_FOUND),
+        (RPC_NO_PENDING, on_chain.as_str()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+        let (url, _) = spawn_scripted_darkfid(
+            r#""error":{"code":-32603,"message":"internal error"}"#,
+            &[pending],
+            &[get_tx],
+        )
+        .await;
+        let svc = service_for(&cache, &url);
+        let resp = svc
+            .send_transaction(send_from("203.0.113.7", &send_clues()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.error, "");
+        assert_eq!(resp.tx_hash, tx_hash);
+        assert_eq!(resp.clue_accepted, cfg!(feature = "unifomr"));
+        assert!(cache.has_omr_metadata_enc(&tx_hash).unwrap());
+        assert_eq!(
+            send_clue_hints_stored(&cache, &tx_hash),
+            cfg!(feature = "unifomr")
+        );
+        assert_eq!(svc.cached_mempool_tx(&tx_hash), Some(raw_tx.clone()));
+        assert!(svc.send_peer_matches(&tx_hash, peer));
+    }
+}
+
+/// A failed check does not show that the transaction is gone.
+#[tokio::test]
+async fn a_broadcast_error_that_cannot_be_checked_is_unavailable() {
+    let (_, tx_hash) = empty_tx();
+    let busy = r#""error":{"code":-32120,"message":"Blockchain is not synced"}"#;
+    for (pending, get_tx) in [(busy, RPC_NOT_FOUND), (RPC_NO_PENDING, busy)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+        let (url, _) = spawn_scripted_darkfid(busy, &[pending], &[get_tx]).await;
+        let status = service_for(&cache, &url)
+            .send_transaction(send_from("203.0.113.7", &send_clues()))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(cache.has_omr_metadata_enc(&tx_hash).unwrap());
+        assert_eq!(
+            send_clue_hints_stored(&cache, &tx_hash),
+            cfg!(feature = "unifomr")
+        );
+    }
+}
+
+/// An ordinary rejection stays one, and costs one look at mempool and chain.
+#[tokio::test]
+async fn a_broadcast_error_for_an_absent_transaction_is_a_rejection() {
+    let (_, tx_hash) = empty_tx();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, calls) = spawn_scripted_darkfid(
+        r#""error":{"code":-32110,"message":"Failed simulating transaction state change"}"#,
+        &[RPC_NO_PENDING],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    let resp = service_for(&cache, &url)
+        .send_transaction(send_from("203.0.113.7", &send_clues()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.error, "Transaction broadcast failed");
+    assert!(resp.tx_hash.is_empty());
+    assert!(!cache.has_omr_metadata_enc(&tx_hash).unwrap());
+    assert!(!send_clue_hints_stored(&cache, &tx_hash));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["tx.broadcast", "tx.pending", "blockchain.get_tx"]
+    );
+}
+
+/// The sender may send again. Anyone else who has the transaction may not take
+/// over its peer binding or attach data to it.
+#[tokio::test]
+async fn a_resend_keeps_the_first_senders_binding_and_clues() {
+    let (_, tx_hash) = empty_tx();
+    let in_mempool = format!(r#""result":["{}"]"#, hex::encode(tx_hash));
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, _) = spawn_scripted_darkfid(
+        r#""error":{"code":-32110,"message":"Failed simulating transaction state change"}"#,
+        &[in_mempool.as_str()],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    let svc = service_for(&cache, &url);
+    let sender: IpAddr = "203.0.113.7".parse().unwrap();
+    svc.remember_send_peer(tx_hash, sender);
+
+    let resp = svc
+        .send_transaction(send_from("198.51.100.9", &send_clues()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.tx_hash, tx_hash);
+    assert!(!resp.clue_accepted);
+    assert!(svc.send_peer_matches(&tx_hash, sender));
+    assert!(!cache.has_omr_metadata_enc(&tx_hash).unwrap());
+    assert!(!send_clue_hints_stored(&cache, &tx_hash));
+
+    // The sender's own resend finds its clue already stored. That is not a
+    // refused clue.
+    let clues = send_clues();
+    for _ in 0..2 {
+        let resp = svc
+            .send_transaction(send_from("203.0.113.7", &clues))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.tx_hash, tx_hash);
+        assert_eq!(resp.clue_accepted, cfg!(feature = "unifomr"));
+        assert!(cache.has_omr_metadata_enc(&tx_hash).unwrap());
+    }
+}
+
+/// Wallets read NOT_FOUND as "this transaction is gone", so only darkfid
+/// saying so on both counts may produce it.
+#[tokio::test]
+async fn get_transaction_is_not_found_only_when_darkfid_says_so() {
+    let (raw_tx, tx_hash) = empty_tx();
+    let in_mempool = format!(r#""result":["{}"]"#, hex::encode(tx_hash));
+    let on_chain = format!(
+        r#""result":"{}""#,
+        darkfi::util::encoding::base64::encode(&raw_tx)
+    );
+    let busy = r#""error":{"code":-32120,"message":"Blockchain is not synced"}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let get = |pending: Vec<&str>, get_tx: Vec<&str>| {
+        let cache = Arc::clone(&cache);
+        let pending: Vec<String> = pending.into_iter().map(Into::into).collect();
+        let get_tx: Vec<String> = get_tx.into_iter().map(Into::into).collect();
+        async move {
+            let pending: Vec<&str> = pending.iter().map(String::as_str).collect();
+            let get_tx: Vec<&str> = get_tx.iter().map(String::as_str).collect();
+            let (url, _) = spawn_scripted_darkfid(busy, &pending, &get_tx).await;
+            service_for(&cache, &url)
+                .get_transaction(Request::new(proto::TxHash {
+                    hash: tx_hash.to_vec(),
+                }))
+                .await
+                .map(|r| r.into_inner().data)
+                .map_err(|s| s.code())
+        }
+    };
+    use tonic::Code::{NotFound, Unavailable};
+    assert_eq!(
+        get(vec![RPC_NO_PENDING], vec![RPC_NOT_FOUND]).await,
+        Err(NotFound)
+    );
+    // The mempool could not be read.
+    assert_eq!(get(vec![busy], vec![RPC_NOT_FOUND]).await, Err(Unavailable));
+    // Pending, but this server never saw the bytes (it restarted).
+    assert_eq!(
+        get(vec![&in_mempool], vec![RPC_NOT_FOUND]).await,
+        Err(Unavailable)
+    );
+    // The chain could not be read.
+    assert_eq!(
+        get(vec![RPC_NO_PENDING], vec![busy]).await,
+        Err(Unavailable)
+    );
+    // Confirmed between the two questions.
+    assert_eq!(
+        get(vec![RPC_NO_PENDING], vec![RPC_NOT_FOUND, &on_chain]).await,
+        Ok(raw_tx)
+    );
+}
+
+/// A block proposal takes a transaction out of darkfid's mempool, and the
+/// chain lookup shows it only once that block is confirmed. In between it is
+/// alive and in neither answer, so one we know was accepted is not "gone".
+#[tokio::test]
+async fn an_accepted_transaction_in_neither_answer_is_unavailable_not_gone() {
+    let (_, tx_hash) = empty_tx();
+    let accepted = format!(r#""result":"{}""#, hex::encode(tx_hash));
+    let rejected =
+        r#""error":{"code":-32110,"message":"Failed simulating transaction state change"}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, _) = spawn_scripted_darkfid(&accepted, &[RPC_NO_PENDING], &[RPC_NOT_FOUND]).await;
+    let mut svc = service_for(&cache, &url);
+    let assert_kept = || {
+        assert!(cache.has_omr_metadata_enc(&tx_hash).unwrap());
+        assert_eq!(
+            send_clue_hints_stored(&cache, &tx_hash),
+            cfg!(feature = "unifomr")
+        );
+    };
+
+    let status = svc
+        .send_transaction(send_from("203.0.113.7", &send_clues()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_kept();
+
+    let get = Request::new(proto::TxHash {
+        hash: tx_hash.to_vec(),
+    });
+    let status = svc.get_transaction(get).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+
+    // darkfid refuses the resend as already seen.
+    let (url, _) = spawn_scripted_darkfid(rejected, &[RPC_NO_PENDING], &[RPC_NOT_FOUND]).await;
+    svc.rpc_client = Arc::new(DarkfidRpcClient::new_simple(url::Url::parse(&url).unwrap()));
+    let status = svc
+        .send_transaction(send_from("203.0.113.7", &send_clues()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_kept();
 }

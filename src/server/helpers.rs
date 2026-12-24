@@ -513,15 +513,28 @@ pub(super) fn backend_unavailable() -> Status {
     Status::unavailable("backend unavailable")
 }
 
-/// Outcome of `broadcast_tx` plus the mempool/chain confirm that follows a success.
+/// Where darkfid has a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TxLookup {
+    /// In a confirmed block. Holds the raw transaction.
+    OnChain(Vec<u8>),
+    Pending,
+    /// In neither answer. darkfid takes a transaction out of its mempool when a
+    /// proposal includes it, and shows it on chain only once that block is
+    /// confirmed, so this alone does not mean the transaction is gone.
+    Absent,
+}
+
+/// Outcome of `broadcast_tx` plus the mempool/chain lookup that follows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PreBroadcastFollowup {
-    /// `broadcast_tx` itself failed. The transaction was not accepted.
+    /// `broadcast_tx` itself failed, and darkfid does not have the transaction.
     BroadcastFailed,
     /// `broadcast_tx` lost the connection or got an unreadable reply. darkfid
     /// may already hold the transaction. Keep the clue until the TTL.
     BroadcastIndeterminate,
-    /// The node answered, and the tx is not in the mempool or on chain.
+    /// darkfid accepted the tx, and it is not in the mempool or on chain. An
+    /// unconfirmed proposal may hold it ([`TxLookup::Absent`]). Keep the clue.
     NotConfirmed,
     /// The node answered, and the tx is in the mempool or on chain.
     Confirmed,
@@ -535,13 +548,10 @@ pub(super) enum PreBroadcastFollowup {
 
 /// Whether clue hints and encrypted metadata stored before broadcast should be deleted.
 ///
-/// A lost or indeterminate broadcast or confirm keeps the rows; the 24h TTL
-/// reaps them. A JSON-RPC broadcast rejection and a negative confirm drop them.
+/// Only a transaction darkfid refused and does not have loses them. Everything
+/// else keeps the rows, and the 24h TTL reaps them.
 pub(super) fn drop_pre_broadcast_rows(followup: PreBroadcastFollowup) -> bool {
-    matches!(
-        followup,
-        PreBroadcastFollowup::BroadcastFailed | PreBroadcastFollowup::NotConfirmed
-    )
+    followup == PreBroadcastFollowup::BroadcastFailed
 }
 
 /// Stream compact blocks one sled read at a time; abort on holes, mixed forks,

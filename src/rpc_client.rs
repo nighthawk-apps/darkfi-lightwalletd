@@ -215,12 +215,24 @@ impl DarkfidRpcClient {
         Ok(tx_hash)
     }
 
-    /// Fetch a transaction by its hash.
+    /// Fetch a confirmed transaction by its hash.
+    ///
+    /// [`LightWalletError::TxNotFound`] means darkfid says it is not in a
+    /// confirmed block. It may still be pending, or in an unconfirmed proposal.
     pub async fn get_tx(&self, tx_hash: &str) -> Result<Vec<u8>> {
         debug!(target: "lightwalletd::rpc_client", "Fetching transaction");
 
         let params = JsonValue::Array(vec![JsonValue::String(tx_hash.to_string())]);
-        let response = self.request("blockchain.get_tx", params).await?;
+        let response = match self.request_raw("blockchain.get_tx", params).await {
+            Ok(response) => response,
+            // darkfid's only answer for an unknown hash. It also gives it when
+            // its database fails, and the two cannot be told apart here.
+            Err(RpcCallError::JsonRpc { code, .. }) if code == Some(JSONRPC_INTERNAL_ERROR) => {
+                return Err(LightWalletError::TxNotFound(tx_hash.to_string()));
+            }
+            Err(RpcCallError::JsonRpc { raw, .. }) => return Err(LightWalletError::RpcError(raw)),
+            Err(RpcCallError::Other(e)) => return Err(e),
+        };
 
         let tx_b64 = response.get::<String>().ok_or_else(|| {
             LightWalletError::RpcError(format!("Expected string response for get_tx({tx_hash})"))
@@ -424,6 +436,9 @@ impl DarkfidRpcClient {
 
 /// `darkfid` JSON-RPC error code `RpcError::UnknownBlockHeight` ("Did not find block height").
 pub(crate) const DARKFID_ERR_UNKNOWN_BLOCK_HEIGHT: i64 = -32121;
+
+/// JSON-RPC "internal error".
+const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 
 enum RpcCallError {
     JsonRpc {
