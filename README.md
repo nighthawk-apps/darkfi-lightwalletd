@@ -1,5 +1,10 @@
 # darkfi-lightwalletd
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/lightwalletd-chalk.svg">
+  <img src="docs/images/lightwalletd-pencil.svg" width="160" height="160" alt="darkfi-lightwalletd logo">
+</picture>
+
 Privacy-preserving gRPC light-wallet server for the **DarkFi** network. Indexes blocks from `darkfid` into compact blocks in sled and serves light clients over gRPC.
 
 **0.3.25** · gRPC proto `3.0.0` · DarkFi pin `5d4ee050f` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.11` · Aligns with Nighthawk Android `3.3.05`, iOS `3.3.05`, Desktop `3.3.6`, and Moonshine `3.3.5`. Public testnet clients use `https://testnet.lightwalletd.com`.

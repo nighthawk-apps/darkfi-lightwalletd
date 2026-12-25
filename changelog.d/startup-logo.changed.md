@@ -1,0 +1,2 @@
+- The start screen shows the `darkfi-lightwalletd` logo in plain ASCII with the name under it. When stdout is not a terminal, such as a log file, journald or a container log, it is left out, so no color codes end up in logs.
+- The terminal window and tab are titled `darkfi-lightwalletd` while the server runs, and the old title comes back when it stops.
