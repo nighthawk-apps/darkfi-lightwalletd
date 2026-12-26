@@ -149,7 +149,10 @@ rollback() {
     if [[ "$had_prev_plist" == 1 && -f "$prev_plist" ]]; then
       mv -f "$prev_plist" "$PLIST"
     fi
-    stop_service || true
+    if ! stop_service; then
+      echo "rollback failed: ${PLIST_ID} did not unload within 30s; run manually: launchctl bootout ${service} && launchctl bootstrap gui/$(id -u) ${PLIST} && launchctl kickstart -k ${service}" >&2
+      return 1
+    fi
     launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
     if launchctl kickstart -k "$service"; then
       echo "restored the previous binary" >&2

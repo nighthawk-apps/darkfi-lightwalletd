@@ -522,7 +522,14 @@ impl DarkFiLightWallet for LightWalletService {
         let mut added_clue_indices: Vec<u32> = Vec::new();
         let mut stored_metadata_pre_broadcast = false;
 
-        if let Some(hash) = tx_hash_for_clue {
+        // Anyone can resend a transaction they saw. Only its first sender may
+        // attach data to it, as in RegisterOmrClue.
+        let resent_by_other_before =
+            tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer));
+
+        if let Some(hash) = tx_hash_for_clue
+            && !resent_by_other_before
+        {
             // Stored before broadcast: the tx can be mined (and the block
             // indexed) before broadcast_tx returns.
             // A resend finds its own clue already stored. That counts as accepted.
@@ -619,6 +626,12 @@ impl DarkFiLightWallet for LightWalletService {
                     target: "lightwalletd::server",
                     "Transaction broadcast timed out after {secs} seconds"
                 );
+                if (resent_by_other_before
+                    || tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer)))
+                    && let Some(hash) = tx_hash_for_clue
+                {
+                    cleanup_pre_broadcast(&hash);
+                }
                 return Err(Status::deadline_exceeded(format!(
                     "Transaction broadcast timeout after {secs}s"
                 )));
@@ -627,8 +640,8 @@ impl DarkFiLightWallet for LightWalletService {
 
         // Anyone can resend a transaction they saw. Only its first sender may
         // attach data to it, as in RegisterOmrClue.
-        let resent_by_other =
-            tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer));
+        let resent_by_other = resent_by_other_before
+            || tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer));
         if (drop_pre_broadcast_rows(followup) || resent_by_other)
             && let Some(hash) = tx_hash_for_clue
         {
@@ -677,7 +690,10 @@ impl DarkFiLightWallet for LightWalletService {
 
         // Store any validated clues / metadata whose tx hash only darkfid could tell us
         // (already taken above if `tx_hash_for_clue` was `Some`, so never stored twice).
-        if let Some(hash) = hash {
+        if let Some(hash) = hash
+            && !resent_by_other
+            && !self.sent_by_other_peer(&hash, peer)
+        {
             if !omr_clue.is_empty() {
                 clue_accepted =
                     self.store_send_clue_hint(&hash, omr_clue, req.omr_clue_output_index);
