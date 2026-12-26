@@ -53,6 +53,10 @@ ORIGIN
 {
   auto_https off
   admin off
+  # Caddy writes the address of every visitor whose stream breaks off. Keep no log at all.
+  log {
+    output discard
+  }
 }
 https://127.0.0.1:${port}, https://${LWD_PUBLIC_HOST}:${port} {
   bind 127.0.0.1

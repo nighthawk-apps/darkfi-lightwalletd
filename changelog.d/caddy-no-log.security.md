@@ -1,0 +1,1 @@
+- `scripts/setup-cloudflare-tunnel.sh --with-caddy` writes a Caddyfile that keeps no log. Caddy's default log recorded the IP address and headers of every client whose stream broke off. Servers set up before this need the `log { output discard }` block in `~/.cloudflared/Caddyfile-lwd` and a restart of Caddy.

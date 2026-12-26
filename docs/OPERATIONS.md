@@ -12,7 +12,7 @@ These run as user LaunchAgents under `~/Library/LaunchAgents/` (user `hawk`, rep
 |---|---|---|---|
 | `org.darkfi.darkfid` | DarkFi testnet full node (Tor P2P, RandomX validation, JSON-RPC, Stratum) | JSON-RPC `127.0.0.1:18345`<br>Stratum `127.0.0.1:18347` | `~/Library/Logs/darkfi/darkfid.*` |
 | `org.darkfi.lightwalletd` | Compact-block & OMR gRPC server | gRPC `127.0.0.1:9067` (h2c loopback) | `~/Library/Logs/darkfi/lightwalletd.*` |
-| `com.caddy.lightwalletd` | h2 TLS origin for cloudflared | `127.0.0.1:8443` → `9067` | `~/Library/Logs/darkfi/caddy.*` |
+| `com.caddy.lightwalletd` | h2 TLS origin for cloudflared | `127.0.0.1:8443` → `9067` | None. `caddy.*` gets only the lines from starting and stopping |
 | `com.cloudflare.lightwalletd` | Public HTTPS tunnel | `https://testnet.lightwalletd.com:443` → Caddy | `~/Library/Logs/darkfi/cloudflared.*` |
 | `org.darkfi.xmrig` | Testnet CPU miner, optional. Off when the machine is needed for other work | `127.0.0.1:18347` | `~/Library/Logs/darkfi/xmrig.*` |
 
@@ -41,6 +41,8 @@ Wallets hit **`https://testnet.lightwalletd.com:443`** with gRPC over HTTP/2. Th
 1. **Zone setting:** Cloudflare dashboard → **Network** → **gRPC** → **On** (for `lightwalletd.com`).
 2. **Connector transport:** `cloudflared` must use **HTTP/2 to the edge**, not QUIC (QUIC drops gRPC trailers → clients see `server closed the stream without sending trailers`). The repo script sets `protocol: http2` in `~/.cloudflared/nighthawk-lwd-testnet.yml` and `TUNNEL_TRANSPORT_PROTOCOL=http2` in `com.cloudflare.lightwalletd` LaunchAgent.
 3. **Origin hop:** Prefer `LWD_ORIGIN_TLS_PORT=8443 ./scripts/setup-cloudflare-tunnel.sh --with-caddy` so cloudflared → **Caddy TLS (h2)** → **lightwalletd h2c :9067**. Caddy template uses `flush_interval -1` and `transport http { versions h2c 2 }`.
+
+**Caddy keeps no log on purpose.** Its default log records the IP address and headers of every client whose stream breaks off, so the template sends it to `output discard`. Do not take that out on a public server. To look for a fault, run Caddy by hand with a copy of the file that has another `log` block, and delete the output afterwards. `admin off` disables `caddy reload`, so restart it after a change: `launchctl kickstart -k "gui/$(id -u)/com.caddy.lightwalletd"`.
 
 Regenerate tunnel + Caddy after pulling this repo:
 
