@@ -1,0 +1,1 @@
+- `scripts/setup-cloudflare-tunnel.sh --with-caddy` needs the Cloudflare Origin CA root as `~/.cloudflared/origin_ca_rsa_root.pem`, or the file that `CF_ORIGIN_CA_POOL` names, so cloudflared can check the certificate of Caddy. The scripts write their config files readable for the owner only.

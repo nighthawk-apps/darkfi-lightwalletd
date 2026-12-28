@@ -37,6 +37,7 @@ setup_caddy_origin() {
   fi
   local cert="${CF_DIR}/origin.pem"
   local key="${CF_DIR}/origin-key.pem"
+  local ca_pool="${CF_ORIGIN_CA_POOL:-$CF_DIR/origin_ca_rsa_root.pem}"
   if [[ ! -f "$cert" || ! -f "$key" ]]; then
     cat >&2 <<'ORIGIN'
 Missing Cloudflare Origin Certificate on the Studio.
@@ -48,11 +49,23 @@ Save as:
 ORIGIN
     exit 1
   fi
+  if [[ ! -f "$ca_pool" ]]; then
+    echo "Missing Cloudflare Origin CA root at $ca_pool (set CF_ORIGIN_CA_POOL to override)" >&2
+    exit 1
+  fi
   local caddyfile="$CF_DIR/Caddyfile-lwd"
-  cat >"$caddyfile" <<CADDY
+  (
+    umask 077
+    cat >"$caddyfile" <<CADDY
 {
   auto_https off
   admin off
+  servers {
+    # cloudflared connects from loopback. Without this Caddy drops its X-Forwarded-For,
+    # and lightwalletd counts every wallet as one client.
+    trusted_proxies static 127.0.0.1/32 ::1/128
+    trusted_proxies_strict
+  }
   # Caddy writes the address of every visitor whose stream breaks off. Keep no log at all.
   log {
     output discard
@@ -62,9 +75,6 @@ https://127.0.0.1:${port}, https://${LWD_PUBLIC_HOST}:${port} {
   bind 127.0.0.1
   tls ${cert} ${key}
   reverse_proxy h2c://127.0.0.1:${LWD_PORT} {
-    # cloudflared connects from loopback. Without this Caddy drops its X-Forwarded-For,
-    # and lightwalletd counts every wallet as one client.
-    trusted_proxies 127.0.0.1/32 ::1/128
     flush_interval -1
     transport http {
       versions h2c 2
@@ -72,6 +82,9 @@ https://127.0.0.1:${port}, https://${LWD_PUBLIC_HOST}:${port} {
   }
 }
 CADDY
+  )
+  chmod 600 "$caddyfile"
+  caddy validate --config "$caddyfile"
   echo "Caddy origin config: $caddyfile (start with: caddy run --config $caddyfile)"
   echo "Add a launchd agent for caddy if not already running."
 }
@@ -122,9 +135,11 @@ if [[ ! -f "$CREDS" ]]; then
 fi
 
 ORIGIN_URL="http://127.0.0.1:${LWD_PORT}"
+ORIGIN_CA_POOL_LINE=""
 if [[ "$WITH_CADDY" == 1 ]]; then
   ORIGIN_TLS_PORT="${LWD_ORIGIN_TLS_PORT:-8443}"
   ORIGIN_URL="https://127.0.0.1:${ORIGIN_TLS_PORT}"
+  ORIGIN_CA_POOL_LINE="      caPool: ${CF_ORIGIN_CA_POOL:-$CF_DIR/origin_ca_rsa_root.pem}"
   setup_caddy_origin "$ORIGIN_TLS_PORT"
 fi
 
@@ -133,7 +148,9 @@ cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$LWD_PUBLIC_HOST" 2
 
 CONFIG="$CF_DIR/${TUNNEL_NAME}.yml"
 # QUIC drops gRPC trailers on the edge↔connector hop; force HTTP/2 (cloudflared #491).
-cat >"$CONFIG" <<EOF
+(
+  umask 077
+  cat >"$CONFIG" <<EOF
 # Managed by darkfi-lightwalletd/scripts/setup-cloudflare-tunnel.sh
 protocol: http2
 tunnel: ${TUNNEL_ID}
@@ -149,12 +166,18 @@ ingress:
       connectTimeout: 30s
       keepAliveTimeout: 90s
       keepAliveConnections: 100
-  - service: http_status:404
 EOF
+  if [[ -n "$ORIGIN_CA_POOL_LINE" ]]; then
+    printf '%s\n' "$ORIGIN_CA_POOL_LINE" >>"$CONFIG"
+  fi
+  printf '  - service: http_status:404\n' >>"$CONFIG"
+)
 chmod 600 "$CONFIG"
 
 PLIST="$HOME/Library/LaunchAgents/${PLIST_ID}.plist"
-cat >"$PLIST" <<EOF
+(
+  umask 077
+  cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -185,15 +208,24 @@ cat >"$PLIST" <<EOF
 </dict>
 </plist>
 EOF
+)
 chmod 600 "$PLIST"
 
 launchctl bootout "gui/$(id -u)/${PLIST_ID}" 2>/dev/null || true
 # As in deploy-studio-lwd.sh: bootstrap fails while the old agent is still going away,
 # and the tunnel would then stay down.
+unloaded=0
 for _ in $(seq 1 60); do
-  launchctl print "gui/$(id -u)/${PLIST_ID}" >/dev/null 2>&1 || break
+  if ! launchctl print "gui/$(id -u)/${PLIST_ID}" >/dev/null 2>&1; then
+    unloaded=1
+    break
+  fi
   sleep 0.5
 done
+if [[ "$unloaded" != 1 ]]; then
+  echo "ERROR: ${PLIST_ID} did not unload within 30s; aborting before bootstrap" >&2
+  exit 1
+fi
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 launchctl kickstart -k "gui/$(id -u)/${PLIST_ID}"
 

@@ -1,0 +1,1 @@
+- The bytes of the transactions that wallets sent in the last 30 minutes take at most 32 MiB of memory. It was up to 10,000 transactions of any size. When the bytes had to go, the server still knows that it saw the transaction, so `GetTransaction` answers `UNAVAILABLE` and not `NOT_FOUND`.

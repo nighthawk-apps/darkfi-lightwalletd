@@ -3363,7 +3363,7 @@ async fn a_broadcast_error_for_a_transaction_darkfid_holds_is_an_acceptance() {
             send_clue_hints_stored(&cache, &tx_hash),
             cfg!(feature = "unifomr")
         );
-        assert_eq!(svc.cached_mempool_tx(&tx_hash), Some(raw_tx.clone()));
+        assert_eq!(svc.sent_tx_bytes(&tx_hash), Some(raw_tx.clone()));
         assert!(svc.send_peer_matches(&tx_hash, peer));
     }
 }
@@ -3629,4 +3629,138 @@ async fn an_accepted_transaction_in_neither_answer_is_unavailable_not_gone() {
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert_kept();
+}
+
+/// darkfid where every `tx.broadcast` waits until the test answers it. It has
+/// no transaction in its mempool or chain.
+async fn spawn_waiting_darkfid() -> (
+    String,
+    tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<String>>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (broadcasts, rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let broadcasts = broadcasts.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(r).read_line(&mut line).await;
+                let answer = if line.contains("\"tx.broadcast\"") {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    broadcasts.send(tx).await.unwrap();
+                    rx.await.unwrap()
+                } else if line.contains("\"tx.pending\"") {
+                    RPC_NO_PENDING.to_string()
+                } else {
+                    RPC_NOT_FOUND.to_string()
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",{answer},\"id\":1}}\n");
+                let _ = w.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+/// A wallet that retries has two broadcasts running. When darkfid refuses the
+/// first, the clues and the binding belong to the second. Only when that is
+/// refused too, both go away.
+#[tokio::test]
+async fn a_refused_send_leaves_the_data_to_the_one_still_running() {
+    let (_, tx_hash) = empty_tx();
+    let refused =
+        r#""error":{"code":-32110,"message":"Failed simulating transaction state change"}"#;
+    let accepted = format!(r#""result":"{}""#, hex::encode(tx_hash));
+    let peer: IpAddr = "203.0.113.7".parse().unwrap();
+    for (second, kept) in [(accepted.as_str(), true), (refused, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+        let (url, mut broadcasts) = spawn_waiting_darkfid().await;
+        let svc = Arc::new(service_for(&cache, &url));
+        let clues = send_clues();
+        let send = || {
+            let (svc, request) = (Arc::clone(&svc), send_from("203.0.113.7", &clues));
+            tokio::spawn(async move { svc.send_transaction(request).await })
+        };
+        let assert_kept = |kept: bool| {
+            assert_eq!(svc.send_peer_matches(&tx_hash, peer), kept);
+            assert_eq!(cache.has_omr_metadata_enc(&tx_hash).unwrap(), kept);
+            assert_eq!(
+                send_clue_hints_stored(&cache, &tx_hash),
+                kept && cfg!(feature = "unifomr")
+            );
+        };
+
+        let first_call = send();
+        let first_answer = broadcasts.recv().await.unwrap();
+        let second_call = send();
+        let second_answer = broadcasts.recv().await.unwrap();
+
+        first_answer.send(refused.into()).unwrap();
+        let resp = first_call.await.unwrap().unwrap().into_inner();
+        assert_eq!(resp.error, "Transaction broadcast failed");
+        assert_kept(true);
+
+        second_answer.send(second.into()).unwrap();
+        let _ = second_call.await.unwrap();
+        assert_kept(kept);
+    }
+}
+
+/// Without the table nobody can tell who sent the transaction first.
+#[tokio::test]
+async fn an_unreadable_peer_table_lets_nobody_attach_clues() {
+    let (_, tx_hash) = empty_tx();
+    let hash_hex = hex::encode(tx_hash);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, _) = spawn_scripted_darkfid(
+        &format!(r#""result":"{hash_hex}""#),
+        &[&format!(r#""result":["{hash_hex}"]"#)],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    let svc = service_for(&cache, &url);
+    let table = Arc::clone(&svc.recent_send_peers);
+    let _ = std::thread::spawn(move || {
+        let _guard = table.lock().unwrap();
+        panic!("poison recent_send_peers");
+    })
+    .join();
+
+    let resp = svc
+        .send_transaction(send_from("203.0.113.7", &send_clues()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.tx_hash, tx_hash);
+    assert!(!resp.clue_accepted);
+    assert!(!cache.has_omr_metadata_enc(&tx_hash).unwrap());
+    assert!(!send_clue_hints_stored(&cache, &tx_hash));
+}
+
+/// The bytes of old transactions make room for new ones. The server still has to
+/// know that it sent them, or `GetTransaction` calls a pending one gone.
+#[tokio::test]
+async fn a_sent_transaction_without_its_bytes_is_not_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, _) = spawn_scripted_darkfid(RPC_NOT_FOUND, &[RPC_NO_PENDING], &[RPC_NOT_FOUND]).await;
+    let svc = service_for(&cache, &url);
+    let hash = |n: u8| [n; 32];
+    for n in 0..=16 {
+        svc.remember_sent_tx(hash(n), vec![n; 2 * 1024 * 1024]);
+    }
+    assert!(svc.sent_tx_bytes(&hash(0)).is_none());
+    assert_eq!(svc.sent_tx_bytes(&hash(1)).unwrap().len(), 2 * 1024 * 1024);
+    let get = async |n: u8| {
+        let hash = hash(n).to_vec();
+        let request = Request::new(proto::TxHash { hash });
+        svc.get_transaction(request).await.unwrap_err().code()
+    };
+    assert_eq!(get(0).await, tonic::Code::Unavailable);
+    assert_eq!(get(99).await, tonic::Code::NotFound);
 }

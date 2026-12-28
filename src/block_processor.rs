@@ -50,6 +50,7 @@ use darkfi_money_contract::{
 };
 use darkfi_sdk::crypto::pasta_prelude::PrimeField;
 use darkfi_sdk::crypto::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
+use darkfi_sdk::pasta::{group::Group, pallas};
 use darkfi_serial::{deserialize, deserialize_async, deserialize_async_partial, serialize};
 use tracing::{debug, trace, warn};
 
@@ -386,9 +387,21 @@ fn compact_dao_call(tx_hash: &[u8; 32], data: &[u8]) -> Result<Option<CompactDao
                 .iter()
                 .map(|input| input.vote_nullifier)
                 .collect();
+            // The contract checks the note against the sum of the inputs too.
+            let all_vote_commit = params
+                .inputs
+                .iter()
+                .fold(pallas::Point::identity(), |sum, input| {
+                    sum + input.vote_commit
+                });
             (
                 params.proposal_bulla.to_bytes().to_vec(),
-                serialize(&(params.note, nullifiers)),
+                serialize(&(
+                    params.note,
+                    nullifiers,
+                    params.yes_vote_commit,
+                    all_vote_commit,
+                )),
             )
         }
         DaoFunction::Exec => {
@@ -671,6 +684,54 @@ mod tests {
                 .any(|window| window == raw.as_slice()),
             "proposal inputs are stripped"
         );
+    }
+
+    /// The wallet can check a vote only against the commitments, so both have to
+    /// arrive.
+    #[tokio::test]
+    async fn a_vote_carries_its_commitments() {
+        use darkfi_dao_contract::model::{DaoProposalBulla, DaoVoteParamsInput};
+        use darkfi_money_contract::model::Nullifier;
+        use darkfi_sdk::crypto::note::ElGamalEncryptedNote;
+        use darkfi_sdk::crypto::{PublicKey, SecretKey};
+
+        let point = |n: u64| pallas::Point::generator() * pallas::Scalar::from(n);
+        let public = PublicKey::from_secret(SecretKey::from(pallas::Base::from(6u64)));
+        let input = |n: u64| DaoVoteParamsInput {
+            vote_commit: point(n),
+            vote_nullifier: Nullifier::from(pallas::Base::from(n)),
+            signature_public: public,
+        };
+        let params = DaoVoteParams {
+            token_commit: pallas::Base::from(7u64),
+            proposal_bulla: DaoProposalBulla::from(pallas::Base::from(9u64)),
+            yes_vote_commit: point(5),
+            note: ElGamalEncryptedNote {
+                encrypted_values: [1u64, 2, 3, 4].map(pallas::Base::from),
+                ephem_public: public,
+            },
+            inputs: vec![input(20), input(22)],
+        };
+        let mut data = vec![DaoFunction::Vote as u8];
+        data.extend(serialize(&params));
+        let mut block = make_empty_block(11);
+        block.txs.push(tx_with_call(*DAO_CONTRACT_ID, data));
+
+        let compact = process_block(&block).await.unwrap();
+        let call = &compact.dao_calls[0];
+        assert_eq!(call.bulla, params.proposal_bulla.to_bytes());
+        let (note, nullifiers, yes, all): (
+            ElGamalEncryptedNote<4>,
+            Vec<Nullifier>,
+            pallas::Point,
+            pallas::Point,
+        ) = deserialize(&call.payload).unwrap();
+        assert_eq!(note.encrypted_values, params.note.encrypted_values);
+        assert_eq!(
+            nullifiers,
+            [20u64, 22].map(|n| Nullifier::from(pallas::Base::from(n)))
+        );
+        assert_eq!((yes, all), (point(5), point(42)));
     }
 
     #[tokio::test]

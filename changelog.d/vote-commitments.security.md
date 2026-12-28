@@ -1,0 +1,1 @@
+- `CompactDaoCall` payloads of votes carry the yes-vote commitment and the sum of the input vote commitments. Wallets check a decrypted vote against them, so a server cannot show votes that are not on the chain like this. Wallets of an earlier release cannot read the new vote payload, and new wallets do not read the old one: update the server and the wallets together.

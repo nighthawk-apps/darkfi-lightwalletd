@@ -135,6 +135,7 @@ impl Cache {
                         "Cache format {found} != {CACHE_FORMAT_VERSION}; clearing derived \
                          compact blocks so they rebuild from darkfid"
                     );
+                    self.keep_clues_of_blocks()?;
                     self.clear_derived_block_cache()?;
                     self.meta
                         .insert(META_CACHE_FORMAT, &CACHE_FORMAT_VERSION.to_be_bytes())?;
@@ -142,6 +143,36 @@ impl Cache {
                 Ok(())
             }
         }
+    }
+
+    /// Put the clues of the stored blocks back into the hint trees. darkfid does
+    /// not have them, so clearing the blocks would lose them, and with them the
+    /// payments of wallets that sync with UnifOMR. A rebuild merges them again if
+    /// it reaches the block within [`OMR_CLUE_HINT_TTL_SECS`].
+    fn keep_clues_of_blocks(&self) -> Result<()> {
+        for item in self.compact_blocks.iter() {
+            let (_, bytes) = item?;
+            let Ok(block) = bincode::deserialize::<CompactBlock>(&bytes) else {
+                continue;
+            };
+            for tx in block.txs {
+                for (index, output) in (0u32..).zip(tx.outputs) {
+                    let kept = self
+                        .store_omr_clue_hint(&tx.tx_hash, output.omr_clue, Some(index))
+                        .and_then(|()| {
+                            let metadata = output.omr_metadata_enc;
+                            self.store_omr_metadata_enc(&tx.tx_hash, metadata, Some(index))
+                        });
+                    if let Err(e) = kept {
+                        warn!(
+                            target: "lightwalletd::cache",
+                            "Could not keep the clue of an output of block {}: {e}", block.height
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn verify_tip_readable(&self) -> Result<()> {
@@ -1032,8 +1063,8 @@ impl Cache {
             let block_keys: Vec<sled::IVec> = self
                 .compact_blocks
                 .range(delete_from..)
-                .filter_map(|r| r.ok().map(|(k, _)| k))
-                .collect();
+                .map(|r| r.map(|(k, _)| k))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             deleted_blocks = block_keys.len();
             for key in &block_keys {
                 self.compact_blocks.remove(key)?;
@@ -1042,8 +1073,7 @@ impl Cache {
             let hash_entries: Vec<(sled::IVec, sled::IVec)> = self
                 .block_hashes
                 .range(delete_from..)
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             for (key, hash) in &hash_entries {
                 if self
                     .hash_to_height
@@ -1058,8 +1088,8 @@ impl Cache {
             let nullifier_keys: Vec<sled::IVec> = self
                 .nullifiers
                 .range(delete_from..)
-                .filter_map(|r| r.ok().map(|(k, _)| k))
-                .collect();
+                .map(|r| r.map(|(k, _)| k))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             for key in &nullifier_keys {
                 self.nullifiers.remove(key)?;
             }
@@ -1067,8 +1097,8 @@ impl Cache {
             let coin_keys: Vec<sled::IVec> = self
                 .coins
                 .range(delete_from..)
-                .filter_map(|r| r.ok().map(|(k, _)| k))
-                .collect();
+                .map(|r| r.map(|(k, _)| k))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             for key in &coin_keys {
                 self.coins.remove(key)?;
             }
@@ -1243,8 +1273,8 @@ impl Cache {
         let keys: Vec<sled::IVec> = self
             .merkle_snapshots
             .range(height.to_be_bytes()..)
-            .filter_map(|item| item.ok().map(|(key, _)| key))
-            .collect();
+            .map(|item| item.map(|(key, _)| key))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         for key in keys {
             self.merkle_snapshots.remove(key)?;
         }
@@ -1255,8 +1285,8 @@ impl Cache {
         let keys: Vec<sled::IVec> = self
             .merkle_snapshots
             .iter()
-            .filter_map(|item| item.ok().map(|(key, _)| key))
-            .collect();
+            .map(|item| item.map(|(key, _)| key))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         for key in keys {
             self.merkle_snapshots.remove(key)?;
         }
@@ -1560,8 +1590,8 @@ impl Cache {
         let to_delete: Vec<sled::IVec> = self
             .compact_blocks
             .range(..=end_key)
-            .filter_map(|r| r.ok().map(|(k, _)| k))
-            .collect();
+            .map(|r| r.map(|(k, _)| k))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         for key in &to_delete {
             self.compact_blocks.remove(key)?;

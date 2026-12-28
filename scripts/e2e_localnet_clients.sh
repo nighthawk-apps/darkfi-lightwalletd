@@ -254,7 +254,7 @@ for _ in $(seq 1 180); do
   fi
   sleep 5
 done
-if ! echo "$(cat "$WORK/faucet-balance.txt")" | awk 'NF && $NF+0 > 45 { found=1 } END { exit found ? 0 : 1 }'; then
+if ! awk 'NF && $NF+0 > 45 { found=1 } END { exit found ? 0 : 1 }' "$WORK/faucet-balance.txt"; then
   echo "faucet never received rewards"
   tail -30 "$WORK/xmrig.log" || true
   tail -30 "$WORK/darkfid.log" || true

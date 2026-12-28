@@ -29,9 +29,8 @@ pub struct LightWalletService {
     pub(super) max_tx_bytes: usize,
     /// Recent SendTransaction peers keyed by tx hash (S12 peer bind).
     pub(super) recent_send_peers: Arc<Mutex<SendPeerTable>>,
-    /// Recently broadcast raw tx bytes held briefly while the tx is in darkfid's mempool.
-    #[allow(clippy::type_complexity)]
-    pub(super) recent_mempool_txs: Arc<Mutex<HashMap<[u8; 32], (Vec<u8>, Instant)>>>,
+    /// Transactions darkfid took or may have taken in the last [`RECENT_TX_TTL`].
+    pub(super) recent_txs: Arc<Mutex<HashMap<[u8; 32], RecentTx>>>,
     /// Tip height watch from the chain poller (wakes SubscribeBlocks).
     pub(super) tip_notify: tokio::sync::watch::Receiver<u32>,
     /// In-flight block-range streams across every connection.
@@ -178,7 +177,7 @@ impl LightWalletService {
             )),
             max_tx_bytes,
             recent_send_peers: Arc::new(Mutex::new(SendPeerTable::new())),
-            recent_mempool_txs: Arc::new(Mutex::new(HashMap::new())),
+            recent_txs: Arc::new(Mutex::new(HashMap::new())),
             tip_notify,
             block_range_permits: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCK_RANGE_STREAMS)),
             subscribe_permits: Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBE_STREAMS)),
@@ -375,114 +374,154 @@ impl LightWalletService {
 
     fn bind_send_peer(&self, table: &mut SendPeerTable, tx_hash: [u8; 32], peer: IpAddr) {
         let now = Instant::now();
+        if let Some(entry) = table.entries.get_mut(&tx_hash) {
+            entry.peer = peer;
+            entry.at = now;
+            return;
+        }
         if now.duration_since(table.last_gc) >= SEND_PEER_GC_INTERVAL
             || table.entries.len() >= self.max_send_peer_entries
         {
             table
                 .entries
-                .retain(|_, (_, t)| now.duration_since(*t) < SEND_PEER_BIND_TTL);
+                .retain(|_, entry| now.duration_since(entry.at) < SEND_PEER_BIND_TTL);
             table.last_gc = now;
         }
         // M2: hard-cap to prevent unbounded growth under sustained traffic.
         if table.entries.len() >= self.max_send_peer_entries {
-            // Evict oldest entries to make room.
-            let mut entries: Vec<_> = table.entries.iter().map(|(k, (_, t))| (*k, *t)).collect();
-            entries.sort_by_key(|(_, t)| *t);
-            let evict_count = table
-                .entries
-                .len()
-                .saturating_sub(self.max_send_peer_entries)
-                + 1;
-            for (k, _) in entries.into_iter().take(evict_count) {
-                table.entries.remove(&k);
+            let evict_count = table.entries.len() - self.max_send_peer_entries + 1;
+            for hash in oldest(table.entries.iter().map(|(k, e)| (*k, e.at)), evict_count) {
+                table.entries.remove(&hash);
             }
         }
-        table.entries.insert(tx_hash, (peer, now));
+        table.entries.insert(
+            tx_hash,
+            SendPeer {
+                peer,
+                at: now,
+                running: 0,
+                clue_rows: Vec::new(),
+                metadata_row: false,
+            },
+        );
     }
 
     /// Bind a transaction that is about to be broadcast to `peer`, unless it is
-    /// bound already. Returns whether this call bound it. Once darkfid has the
-    /// transaction others can see and resend it, so the binding cannot wait for
-    /// its answer, which may be late or never come.
-    pub(super) fn claim_send_peer(&self, tx_hash: [u8; 32], peer: IpAddr) -> bool {
+    /// bound already. Once darkfid has the transaction others can see and resend
+    /// it, so the binding cannot wait for its answer, which may be late or never
+    /// come.
+    ///
+    /// `None` means that `peer` may not attach data to it: another peer sent it
+    /// first, or the table cannot be read.
+    pub(super) fn claim_send_peer(
+        &self,
+        tx_hash: [u8; 32],
+        peer: IpAddr,
+    ) -> Option<SendAttempt<'_>> {
+        let mut table = self.recent_send_peers.lock().ok()?;
+        match table.bound(&tx_hash) {
+            Some(bound) if bound != peer => return None,
+            Some(_) => {}
+            None => self.bind_send_peer(&mut table, tx_hash, peer),
+        }
+        table.entries.get_mut(&tx_hash)?.running += 1;
+        Some(SendAttempt { svc: self, tx_hash })
+    }
+
+    /// darkfid refused this broadcast and does not have the transaction. Delete
+    /// what was stored for it and free the binding, unless another broadcast of
+    /// the same transaction still runs or got through: both belong to that one
+    /// then.
+    pub(super) fn drop_refused_send(
+        &self,
+        attempt: SendAttempt<'_>,
+        clue_rows: Vec<u32>,
+        metadata_row: bool,
+    ) {
+        let hash = attempt.tx_hash;
+        let sent = self.was_sent(&hash);
+        // Held until the rows are gone, so that no new broadcast adds its own.
         let Ok(mut table) = self.recent_send_peers.lock() else {
-            return false;
+            return;
         };
-        let bound = table
-            .entries
-            .get(&tx_hash)
-            .is_some_and(|(_, at)| at.elapsed() < SEND_PEER_BIND_TTL);
-        if !bound {
-            self.bind_send_peer(&mut table, tx_hash, peer);
+        let Some(entry) = table.entries.get_mut(&hash) else {
+            return;
+        };
+        entry.clue_rows.extend(clue_rows);
+        entry.metadata_row |= metadata_row;
+        if sent || entry.running > 1 {
+            return;
         }
-        !bound
-    }
-
-    /// Undo [`Self::claim_send_peer`] for a transaction darkfid does not have.
-    pub(super) fn release_send_peer(&self, tx_hash: &[u8; 32]) {
-        if let Ok(mut table) = self.recent_send_peers.lock() {
-            table.entries.remove(tx_hash);
+        let Some(entry) = table.entries.remove(&hash) else {
+            return;
+        };
+        // Its drop would count down the next broadcast of this transaction.
+        std::mem::forget(attempt);
+        let mut dropped = Ok(());
+        if !entry.clue_rows.is_empty() {
+            dropped = self
+                .cache
+                .remove_omr_clue_hint_indices(&hash, &entry.clue_rows);
         }
-    }
-
-    /// Whether another peer than `peer` sent this transaction first.
-    pub(super) fn sent_by_other_peer(&self, tx_hash: &[u8; 32], peer: IpAddr) -> bool {
-        self.recent_send_peers.lock().is_ok_and(|table| {
-            table
-                .entries
-                .get(tx_hash)
-                .is_some_and(|(bound, at)| *bound != peer && at.elapsed() < SEND_PEER_BIND_TTL)
-        })
+        if entry.metadata_row {
+            dropped = dropped.and(self.cache.remove_omr_metadata_enc(&hash));
+        }
+        if let Err(e) = dropped {
+            tracing::warn!(
+                target: "lightwalletd::server",
+                "Failed to drop the OMR data of a rejected tx: {e}"
+            );
+        }
     }
 
     pub(super) fn send_peer_matches(&self, tx_hash: &[u8; 32], peer: IpAddr) -> bool {
-        let Ok(mut table) = self.recent_send_peers.lock() else {
-            return false;
+        self.recent_send_peers
+            .lock()
+            .is_ok_and(|table| table.bound(tx_hash) == Some(peer))
+    }
+
+    /// Remember a transaction that darkfid took or may have taken.
+    pub(super) fn remember_sent_tx(&self, tx_hash: [u8; 32], raw: Vec<u8>) {
+        let Ok(mut txs) = self.recent_txs.lock() else {
+            return;
         };
-        let now = Instant::now();
-        if now.duration_since(table.last_gc) >= SEND_PEER_GC_INTERVAL {
-            table
-                .entries
-                .retain(|_, (_, t)| now.duration_since(*t) < SEND_PEER_BIND_TTL);
-            table.last_gc = now;
+        let at = Instant::now();
+        txs.retain(|_, tx| tx.at.elapsed() < RECENT_TX_TTL);
+        txs.remove(&tx_hash);
+        if txs.len() >= MAX_RECENT_TXS {
+            let evict_count = txs.len() - MAX_RECENT_TXS + 1;
+            for hash in oldest(txs.iter().map(|(k, tx)| (*k, tx.at)), evict_count) {
+                txs.remove(&hash);
+            }
         }
-        match table.entries.get(tx_hash).copied() {
-            Some((bound, ts)) => {
-                if now.duration_since(ts) >= SEND_PEER_BIND_TTL {
-                    table.entries.remove(tx_hash);
-                    false
-                } else {
-                    bound == peer
+        txs.insert(tx_hash, RecentTx { raw, at });
+        // The hash alone still shows that the transaction is not gone.
+        let mut bytes: usize = txs.values().map(|tx| tx.raw.len()).sum();
+        if bytes > MAX_RECENT_TX_BYTES {
+            for hash in oldest(txs.iter().map(|(k, tx)| (*k, tx.at)), usize::MAX) {
+                if bytes <= MAX_RECENT_TX_BYTES {
+                    break;
+                }
+                if let Some(tx) = txs.get_mut(&hash) {
+                    bytes -= std::mem::take(&mut tx.raw).len();
                 }
             }
-            None => false,
         }
     }
 
-    pub(super) fn remember_mempool_tx(&self, tx_hash: [u8; 32], raw_tx: Vec<u8>) {
-        if let Ok(mut map) = self.recent_mempool_txs.lock() {
-            let now = Instant::now();
-            map.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(1800));
-            const MAX_MEMPOOL_TX_CACHE: usize = 512;
-            if map.len() >= MAX_MEMPOOL_TX_CACHE {
-                let mut entries: Vec<_> = map.iter().map(|(k, (_, t))| (*k, *t)).collect();
-                entries.sort_by_key(|(_, t)| *t);
-                let evict_count = map.len().saturating_sub(MAX_MEMPOOL_TX_CACHE) + 1;
-                for (k, _) in entries.into_iter().take(evict_count) {
-                    map.remove(&k);
-                }
-            }
-            map.insert(tx_hash, (raw_tx, now));
-        }
+    /// Whether darkfid took this transaction, or may have, a short time ago.
+    pub(super) fn was_sent(&self, tx_hash: &[u8; 32]) -> bool {
+        self.recent_txs.lock().is_ok_and(|txs| {
+            txs.get(tx_hash)
+                .is_some_and(|tx| tx.at.elapsed() < RECENT_TX_TTL)
+        })
     }
 
-    pub(super) fn cached_mempool_tx(&self, tx_hash: &[u8; 32]) -> Option<Vec<u8>> {
-        let Ok(mut map) = self.recent_mempool_txs.lock() else {
-            return None;
-        };
-        let now = Instant::now();
-        map.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(1800));
-        map.get(tx_hash).map(|(bytes, _)| bytes.clone())
+    /// The bytes of a transaction sent here, if they are still kept.
+    pub(super) fn sent_tx_bytes(&self, tx_hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let txs = self.recent_txs.lock().ok()?;
+        let tx = txs.get(tx_hash)?;
+        (tx.at.elapsed() < RECENT_TX_TTL && !tx.raw.is_empty()).then(|| tx.raw.clone())
     }
 
     /// Ask darkfid once where a transaction is. An error means it could not say.
@@ -537,7 +576,7 @@ impl LightWalletService {
         tx_hash: &[u8; 32],
     ) -> PreBroadcastFollowup {
         match self.lookup_tx(&hex::encode(tx_hash)).await {
-            Ok(TxLookup::Absent) if self.cached_mempool_tx(tx_hash).is_none() => {
+            Ok(TxLookup::Absent) if !self.was_sent(tx_hash) => {
                 PreBroadcastFollowup::BroadcastFailed
             }
             // Accepted here before, so an unconfirmed proposal may hold it.

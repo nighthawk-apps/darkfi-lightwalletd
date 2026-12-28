@@ -81,6 +81,18 @@ EOF
 chmod 600 "$PLIST"
 
 launchctl bootout "gui/$(id -u)/${PLIST_ID}" 2>/dev/null || true
+unloaded=0
+for _ in $(seq 1 60); do
+  if ! launchctl print "gui/$(id -u)/${PLIST_ID}" >/dev/null 2>&1; then
+    unloaded=1
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$unloaded" != 1 ]]; then
+  echo "ERROR: ${PLIST_ID} did not unload within 30s; aborting before bootstrap" >&2
+  exit 1
+fi
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 launchctl kickstart -k "gui/$(id -u)/${PLIST_ID}"
 

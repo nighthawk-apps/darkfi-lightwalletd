@@ -86,7 +86,10 @@ pub struct CompactFuncEvent {
 /// fields the phone can use:
 /// - mint: `PublicKey` (notes public key); `bulla` is the DAO bulla
 /// - propose: `(pallas::Base, AeadEncryptedNote)`; `bulla` is the proposal bulla
-/// - vote: `(ElGamalEncryptedNote<4>, Vec<Nullifier>)`; `bulla` is the proposal bulla
+/// - vote: `(ElGamalEncryptedNote<4>, Vec<Nullifier>, pallas::Point, pallas::Point)`;
+///   `bulla` is the proposal bulla. The note has no authentication of its own, so the
+///   points let the wallet check it: the yes vote commitment and the sum of the
+///   vote commitments of the inputs
 /// - exec: `u8` early-exec flag; `bulla` is the proposal bulla
 /// - auth transfer: `(Vec<ElGamalEncryptedNote<5>>, ElGamalEncryptedNote<3>)`; `bulla` is empty
 #[derive(Debug, Clone, Serialize, Deserialize)]

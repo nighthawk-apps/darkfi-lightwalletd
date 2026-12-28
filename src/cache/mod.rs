@@ -25,13 +25,12 @@
 //!   1024 blocks, plus the current tip. Prune does not delete these.
 //! - Server metadata (chain tip, version)
 //!
-//! All data in this cache is derived from the darkfid full node and can
-//! be rebuilt from scratch if corrupted or deleted.
+//! Blocks are derived from the darkfid full node and can be rebuilt from
+//! scratch if corrupted or deleted. Clues and clue keys come from wallets.
 //!
-//! sled is unmaintained. A store swap (redb / kvdb-overlay) is a
-//! `CACHE_FORMAT_VERSION` bump that wipes on-disk caches — operators
-//! resync from darkfid. Keep sled for 0.2.1 so existing deployments
-//! do not rebuild on this pin bump.
+//! A new `CACHE_FORMAT_VERSION` deletes the cached blocks at the next start, and
+//! they are read from darkfid again. Clues of recent blocks came from wallets, so
+//! they are kept. sled is unmaintained; another store would need the same step.
 
 // Using bincode for compact block serialization (serde-based) to avoid
 // lifetime issues with darkfi_serial's async derive macros.
@@ -145,11 +144,11 @@ pub(super) struct ClueBucketState {
 /// full; an existing hash may still be replaced.
 pub const MAX_OMR_METADATA_ENC_ENTRIES: usize = 100_000;
 
-/// On-disk cache layout version. Bump when compact-block bincode or tree
-/// names change incompatibly. A new store is stamped with it; a mismatch
+/// On-disk cache layout version. Bump when compact-block bincode, a stored DAO
+/// payload or tree names change incompatibly. A new store is stamped with it; a mismatch
 /// clears derived block rows so the poller rebuilds them from darkfid (clue
 /// keys are kept).
-pub(super) const CACHE_FORMAT_VERSION: u32 = 2;
+pub(super) const CACHE_FORMAT_VERSION: u32 = 3;
 
 /// OMR clue hints expire this many seconds after they were stored (S21).
 ///

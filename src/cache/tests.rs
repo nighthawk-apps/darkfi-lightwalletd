@@ -743,6 +743,32 @@ fn cache_format_stamped_on_open() {
     let _reopen = reopen_cache(path);
 }
 
+/// darkfid sends blocks without clues. A rebuild for a new format has to take
+/// them from the blocks it deletes.
+#[test]
+fn a_new_cache_format_keeps_the_clues_of_the_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let cache = Cache::new(path).unwrap();
+    let from_darkfid = make_multi_output_block(0, 2);
+    let mut block = from_darkfid.clone();
+    block.txs[0].outputs[1].omr_clue = vec![0x5A; 16];
+    block.txs[0].outputs[1].omr_metadata_enc = vec![0x5B; 16];
+    cache.insert_compact_block(&block).unwrap();
+    let old = (CACHE_FORMAT_VERSION - 1).to_be_bytes();
+    cache.meta.insert(META_CACHE_FORMAT, &old).unwrap();
+    drop(cache);
+
+    let cache = reopen_cache(path);
+    assert!(cache.get_tip().unwrap().is_none());
+    assert!(cache.get_compact_block(0).unwrap().is_none());
+    cache.insert_compact_block(&from_darkfid).unwrap();
+    let outputs = &cache.get_compact_block(0).unwrap().unwrap().txs[0].outputs;
+    assert!(outputs[0].omr_clue.is_empty());
+    assert_eq!(outputs[1].omr_clue, [0x5A; 16]);
+    assert_eq!(outputs[1].omr_metadata_enc, [0x5B; 16]);
+}
+
 #[test]
 fn clue_key_version_one_replaces_proof_and_rejects_conflicts() {
     let dir = tempfile::tempdir().unwrap();

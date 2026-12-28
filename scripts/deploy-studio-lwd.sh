@@ -153,11 +153,14 @@ rollback() {
       echo "rollback failed: ${PLIST_ID} did not unload within 30s; run manually: launchctl bootout ${service} && launchctl bootstrap gui/$(id -u) ${PLIST} && launchctl kickstart -k ${service}" >&2
       return 1
     fi
-    launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+    if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+      echo "rollback warning: launchctl bootstrap failed for ${PLIST_ID}" >&2
+    fi
     if launchctl kickstart -k "$service"; then
       echo "restored the previous binary" >&2
     else
       echo "restored the previous binary, but ${PLIST_ID} is NOT running: start it by hand" >&2
+      return 1
     fi
   else
     launchctl bootout "$service" 2>/dev/null || true
@@ -169,7 +172,10 @@ rollback() {
 mv -f "$tmp_bin" "$INSTALL_BIN"
 tmp_bin=""
 
-cat >"$PLIST" <<EOF
+tmp_plist="$(mktemp "${PLIST}.tmp.XXXXXX")"
+if ! (
+  umask 077
+  cat >"$tmp_plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -198,6 +204,11 @@ cat >"$PLIST" <<EOF
 </dict>
 </plist>
 EOF
+) || ! mv -f "$tmp_plist" "$PLIST"; then
+  rm -f "$tmp_plist"
+  rollback "failed to write ${PLIST}"
+  exit 1
+fi
 
 if ! stop_service; then
   rollback "old ${PLIST_ID} did not unload within 30s"

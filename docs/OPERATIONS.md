@@ -40,7 +40,7 @@ Wallets hit **`https://testnet.lightwalletd.com:443`** with gRPC over HTTP/2. Th
 
 1. **Zone setting:** Cloudflare dashboard → **Network** → **gRPC** → **On** (for `lightwalletd.com`).
 2. **Connector transport:** `cloudflared` must use **HTTP/2 to the edge**, not QUIC (QUIC drops gRPC trailers → clients see `server closed the stream without sending trailers`). The repo script sets `protocol: http2` in `~/.cloudflared/nighthawk-lwd-testnet.yml` and `TUNNEL_TRANSPORT_PROTOCOL=http2` in `com.cloudflare.lightwalletd` LaunchAgent.
-3. **Origin hop:** Prefer `LWD_ORIGIN_TLS_PORT=8443 ./scripts/setup-cloudflare-tunnel.sh --with-caddy` so cloudflared → **Caddy TLS (h2)** → **lightwalletd h2c :9067**. Caddy template uses `flush_interval -1` and `transport http { versions h2c 2 }`.
+3. **Origin hop:** Prefer `LWD_ORIGIN_TLS_PORT=8443 ./scripts/setup-cloudflare-tunnel.sh --with-caddy` so cloudflared → **Caddy TLS (h2)** → **lightwalletd h2c :9067**. Caddy template uses `flush_interval -1` and `transport http { versions h2c 2 }`. It needs the Origin Certificate (`origin.pem`, `origin-key.pem`) and the Cloudflare Origin CA root (`origin_ca_rsa_root.pem`, or the file in `CF_ORIGIN_CA_POOL`) in `~/.cloudflared`.
 
 **Caddy keeps no log on purpose.** Its default log records the IP address and headers of every client whose stream breaks off, so the template sends it to `output discard`. Do not take that out on a public server. To look for a fault, run Caddy by hand with a copy of the file that has another `log` block, and delete the output afterwards. `admin off` disables `caddy reload`, so restart it after a change: `launchctl kickstart -k "gui/$(id -u)/com.caddy.lightwalletd"`.
 
@@ -103,7 +103,7 @@ max_streams_per_conn = 256
 - When the TCP source IP matches `trusted_proxies` (including IPv4-mapped IPv6 `::ffff:127.0.0.1`), `darkfi-lightwalletd` walks **all** `x-forwarded-for` HTTP/2 metadata headers and comma-separated hops **right-to-left**, skipping trusted proxy entries and selecting the **rightmost untrusted IP**.
 - Client-spoofed leftmost hops or prepended HTTP/2 `x-forwarded-for` headers are ignored, preventing attackers from bypassing per-IP rate limits behind the tunnel.
 - Direct connections from untrusted peers ignore `x-forwarded-for` completely and use the TCP peer address.
-- Caddy has its own `trusted_proxies`, and by default it drops the `x-forwarded-for` that cloudflared sends. The template sets it to loopback. In a `~/.cloudflared/Caddyfile-lwd` without that line, every wallet counts as `127.0.0.1`: they share one rate limit, and `RegisterOmrClue` cannot tell a sender from anyone else. Add the line and restart Caddy.
+- Caddy has its own `trusted_proxies`, and by default it drops the `x-forwarded-for` that cloudflared sends. The template sets `servers { trusted_proxies static 127.0.0.1/32 ::1/128; trusted_proxies_strict }`. In a `~/.cloudflared/Caddyfile-lwd` without that block, every wallet counts as `127.0.0.1`: they share one rate limit, and `RegisterOmrClue` cannot tell a sender from anyone else. Add the block and restart Caddy.
 - Without `trusted_proxies = ["127.0.0.1", "::1"]`, every external tester behind the tunnel would share one `127.0.0.1` bucket and lock each other out during initial sync.
 
 ### Observability (`lightwalletd::metrics`)
@@ -148,6 +148,7 @@ Safe cleanup targets when reclaiming space:
 - Stale Rust debug build directories (`~/GitHub/*/target/debug`) and old Xcode `DerivedData`.
 - Rotated / stale log files under `~/Library/Logs/darkfi/`.
 - **Never** delete live `darkfid` data or `~/.local/share/darkfi/lightwalletd_cache/testnet` while the service is running. If `lightwalletd_cache` must be rebuilt from scratch, stop `org.darkfi.lightwalletd` first, remove the cache directory, and restart (compact blocks rebuild automatically from `darkfid`; registered clue public keys are lost, and wallets register them again on their next session).
+- An update that changes the cache format rebuilds the blocks by itself at the first start, and keeps the clue keys and recent clues. Wallets see an old tip until it is done, so do not stop the service during the rebuild. The changelog names such updates.
 
 ---
 

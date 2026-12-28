@@ -1,0 +1,1 @@
+- The block cache has a new format. The first start after this update deletes the cached blocks and reads them from darkfid again. Registered clue keys, and the clues of blocks from the last 24 hours, are kept.

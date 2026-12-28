@@ -25,4 +25,6 @@ Thumbs.db
 # Project specific
 lightwalletd.toml
 scripts/certs/
+__pycache__/
+*.pyc
 ~

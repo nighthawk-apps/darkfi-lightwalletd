@@ -65,7 +65,7 @@ listening_on() {
 
 # Only the local default is checked for a listen socket.
 case "$LWD_URL" in
-  http://127.0.0.1:9067|http://localhost:9067|http://[::1]:9067)
+  http://127.0.0.1:9067|http://localhost:9067|'http://[::1]:9067')
     if ! listening_on 9067; then
       echo "lightwalletd not listening on :9067 — start it first"
       exit 1

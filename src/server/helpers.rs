@@ -149,6 +149,27 @@ pub(super) const SEND_PEER_GC_INTERVAL: Duration = Duration::from_secs(60);
 /// Hard cap on `recent_send_peers` entries to prevent unbounded memory growth (M2).
 pub(super) const MAX_SEND_PEER_ENTRIES: usize = 100_000;
 
+/// How long a sent transaction counts as possibly pending.
+pub(super) const RECENT_TX_TTL: Duration = Duration::from_secs(1800);
+/// Most transactions remembered as sent.
+pub(super) const MAX_RECENT_TXS: usize = 10_000;
+/// Most bytes kept of them. A single one can have `max_tx_bytes`.
+pub(super) const MAX_RECENT_TX_BYTES: usize = 32 * 1024 * 1024;
+
+/// The `count` oldest keys, oldest first.
+pub(super) fn oldest(
+    entries: impl Iterator<Item = ([u8; 32], Instant)>,
+    count: usize,
+) -> Vec<[u8; 32]> {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_key(|(_, at)| *at);
+    entries
+        .into_iter()
+        .take(count)
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// Lock-free atomic metrics counters for periodic INFO summaries.
 #[derive(Default)]
 pub struct ServiceMetrics {
@@ -319,8 +340,20 @@ impl Drop for SendTxBudgetGuard {
     }
 }
 
+/// The first sender of a transaction.
+pub(super) struct SendPeer {
+    pub(super) peer: IpAddr,
+    pub(super) at: Instant,
+    /// Broadcasts of this sender that have no answer yet.
+    pub(super) running: usize,
+    /// Clue rows stored for broadcasts that darkfid refused while another ran.
+    pub(super) clue_rows: Vec<u32>,
+    /// The same for the metadata row.
+    pub(super) metadata_row: bool,
+}
+
 pub(super) struct SendPeerTable {
-    pub(super) entries: HashMap<[u8; 32], (IpAddr, Instant)>,
+    pub(super) entries: HashMap<[u8; 32], SendPeer>,
     pub(super) last_gc: Instant,
 }
 
@@ -331,6 +364,35 @@ impl SendPeerTable {
             last_gc: Instant::now(),
         }
     }
+
+    /// The sender this transaction is bound to.
+    pub(super) fn bound(&self, tx_hash: &[u8; 32]) -> Option<IpAddr> {
+        let entry = self.entries.get(tx_hash)?;
+        (entry.at.elapsed() < SEND_PEER_BIND_TTL).then_some(entry.peer)
+    }
+}
+
+/// A running broadcast of the peer that sent the transaction first.
+pub(super) struct SendAttempt<'a> {
+    pub(super) svc: &'a LightWalletService,
+    pub(super) tx_hash: [u8; 32],
+}
+
+impl Drop for SendAttempt<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.svc.recent_send_peers.lock()
+            && let Some(entry) = table.entries.get_mut(&self.tx_hash)
+        {
+            entry.running = entry.running.saturating_sub(1);
+        }
+    }
+}
+
+/// A transaction this server sent, for as long as it can be pending.
+pub(super) struct RecentTx {
+    /// Empty when it had to make room for others.
+    pub(super) raw: Vec<u8>,
+    pub(super) at: Instant,
 }
 
 /// Inclusive height span as `u64` so `end = u32::MAX` cannot wrap the cap.

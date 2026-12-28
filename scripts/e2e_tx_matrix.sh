@@ -53,7 +53,7 @@ for h in $E2E_TX_HASHES; do
   echo "tx:    $EXPLORER/tx/$h"
   echo "block: $EXPLORER/block/62369  # 685d3b0f confirmed here (scan LWD GetBlock if hash differs)"
   resp=$(printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.get_tx\",\"params\":[\"$h\"],\"id\":1}" | nc -w3 127.0.0.1 18345)
-  if echo "$resp" | grep -q '"result"'; then
+  if grep -q '"result"' <<<"$resp"; then
     echo "darkfid blockchain.get_tx: present ($(echo -n "$resp" | wc -c) bytes)"
   else
     echo "darkfid blockchain.get_tx: $resp"
