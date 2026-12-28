@@ -17,6 +17,9 @@ UnifOMR v3 is an **experimental opt-in**. Wallets sync by padded trial decryptio
 
 In UnifOMR mode a wallet never calls `GetCompactOutputBodies` and never falls back to trial decryption. After five failures in a row it stops and shows an error. A rescan with UnifOMR off finds what it missed; in Moonshine, `moonshine sync --force-trial` does the same.
 
+- **A rescan with UnifOMR on** finds only the payments of the table's UnifOMR column. Payments that trial decryption had found before are missing until you rescan with UnifOMR off.
+- **Additional addresses:** a wallet registers and asks for its first 16 addresses. Payments to further ones are not seen. A wallet restored from its phrase learns how many addresses it had from trial decryption only, so restore with UnifOMR off.
+
 ## Cryptographic parameters
 
 Paper Table 1 **Param2** (ePrint 2026/910), defined in `blackhawk-unifomr/src/params.rs`:
@@ -54,7 +57,7 @@ If a window holds more messages than the limit, the server stops at a whole heig
 ## Differences from the paper
 
 - **Two rounds.** The paper puts the payload in the digest. Here a second round fetches messages by multi-hot SealPIR, about 18.6 MB for each stripe of a window.
-- **Clue-key directory.** A DarkFi address has no room for a 2.6 KB key, so the server keeps a directory. Each entry has a Schnorr proof by the recipient's payment key over `domain ‖ network ‖ key_version ‖ payment_key ‖ clue_key`. Senders check it, so the server cannot swap a key. A lookup returns a whole bucket of 256, so the server learns the bucket, not the recipient. There are no decoys: an unregistered recipient is absent, and the sender sends without a clue.
+- **Clue-key directory.** A DarkFi address has no room for a 2.6 KB key, so the server keeps a directory. Each entry has a Schnorr proof by the recipient's payment key over `domain ‖ network ‖ key_version ‖ payment_key ‖ clue_key`. Senders check it, so the server cannot swap a key. A lookup returns a whole bucket of 256, so the server learns the bucket, not the recipient. There are no decoys: an unregistered recipient is absent. The Nighthawk apps then stop a transfer with an error, as long as UnifOMR is on; Moonshine and DAO payments go out without a clue.
 - **Clues are off-chain.** They stay for 24 hours on the server that relayed the transaction. This is why trial decryption is the default.
 
 ## Server limits
