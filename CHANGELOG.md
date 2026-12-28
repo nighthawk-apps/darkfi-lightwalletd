@@ -6,6 +6,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Unreleased changes are added as fragments under [`changelog.d/`](changelog.d/README.md).
 
+## [0.3.27] - 2026-12-28
+
+### Security
+
+- `scripts/setup-cloudflare-tunnel.sh --with-caddy` writes a Caddyfile that keeps the client address via global `servers { trusted_proxies static 127.0.0.1/32 ::1/128; trusted_proxies_strict }` and sets `caPool` on the Cloudflare tunnel origin request. Caddy dropped the `X-Forwarded-For` header from cloudflared, so every wallet behind the tunnel counted as one client: they shared one rate limit, and the check that only the sender may attach clues to a transaction let everyone through. Servers set up before this need that global `servers` block in `~/.cloudflared/Caddyfile-lwd` and a restart of Caddy.
+- `scripts/setup-cloudflare-tunnel.sh --with-caddy` writes a Caddyfile that keeps no log. Caddy's default log recorded the IP address and headers of every client whose stream broke off. Servers set up before this need the `log { output discard }` block in `~/.cloudflared/Caddyfile-lwd` and a restart of Caddy.
+- `scripts/setup-cloudflare-tunnel.sh --with-caddy` needs the Cloudflare Origin CA root as `~/.cloudflared/origin_ca_rsa_root.pem`, or the file that `CF_ORIGIN_CA_POOL` names, so cloudflared can check the certificate of Caddy. The scripts write their config files readable for the owner only.
+- UnifOMR gives no slot to an output whose note is larger than a PIR entry. Anyone could send such a note to a registered wallet, which then failed on the same window until UnifOMR was switched off. The payment is still found by trial decryption.
+- `SendTransaction` binds a transaction to its sender before the broadcast, not after darkfid answers. Someone who saw the transaction on the network could resend it while the sender's request was still waiting, or after its answer got lost. They then took over the binding and the sender's clues were deleted. The binding is released when darkfid refuses the transaction.
+- `SendTransaction` no longer reports a refused resend as failed when the answer to the first broadcast got lost in the last 30 minutes. darkfid may hold the transaction in an unconfirmed proposal, so the answer is `UNAVAILABLE`.
+- Two requests that send the same transaction at once no longer undo each other. A refusal of one deleted the binding and the clues of the other that was still waiting for darkfid. When the table of senders cannot be read, no clues are attached.
+- `CompactDaoCall` payloads of votes carry the yes-vote commitment and the sum of the input vote commitments. Wallets check a decrypted vote against them, so a server cannot show votes that are not on the chain like this. Wallets of an earlier release cannot read the new vote payload, and new wallets do not read the old one: update the server and the wallets together.
+
+### Changed
+
+- The block cache has a new format. The first start after this update deletes the cached blocks and reads them from darkfid again. Registered clue keys, and the clues of blocks from the last 24 hours, are kept.
+- Rewrote the documentation against the code, removed finished audits and plans, and added `scripts/check-docs.py` to CI. It fails when a linked file is missing, or when a version, protocol number, DarkFi pin or removed feature in the docs is out of date.
+- The start screen shows the `darkfi-lightwalletd` logo in plain ASCII with the name under it. When stdout is not a terminal, such as a log file, journald or a container log, it is left out, so no color codes end up in logs.
+- The terminal window and tab are titled `darkfi-lightwalletd` while the server runs, and the old title comes back when it stops.
+
+### Fixed
+
+- A build after `git pull` now picks up a changed `lightwallet.proto` and reports the new commit. The build script only watched the name of the current branch.
+- `SendTransaction` looks for the transaction in darkfid's mempool and chain when `tx.broadcast` answers with an error. darkfid can store a transaction and then fail to relay it, and it refuses one it already has. A transaction it holds is now reported as accepted, with its clues kept. Wallets were told the broadcast failed and could spend the same coins again. A lookup that fails answers `UNAVAILABLE`.
+- `SendTransaction` answers `UNAVAILABLE` and keeps the clues when darkfid accepted a transaction that is then in neither the mempool nor a confirmed block. An unconfirmed proposal may hold it. This was reported as a failure.
+- `GetTransaction` answers `NOT_FOUND` only when darkfid says the transaction is neither pending nor confirmed, and this server did not see it accepted in the last 30 minutes. A failed lookup, or a pending transaction whose bytes this server does not have, is `UNAVAILABLE`.
+- A resent transaction whose clue is already stored reports `clue_accepted`. A resend from another address cannot take over the peer binding or attach clues.
+- `GetCompactOutputBodies` and `GetCompactOutputsByFunc` send the block time with every output (`timestamp`, field 10). Wallets sync from these streams, so without it they could not show a date for any transaction. Older wallets ignore the field.
+- The bytes of the transactions that wallets sent in the last 30 minutes take at most 32 MiB of memory. It was up to 10,000 transactions of any size. When the bytes had to go, the server still knows that it saw the transaction, so `GetTransaction` answers `UNAVAILABLE` and not `NOT_FOUND`.
+- `scripts/setup-cloudflare-tunnel.sh` and `scripts/install-cloudflare-tunnel-token.sh` wait until the old tunnel agent is unloaded before they start the new one. launchd can refuse the start in between, and the tunnel then stayed down. After 30 seconds they stop with an error.
+
 ## [0.3.24] - 2026-12-22
 
 ### Security
