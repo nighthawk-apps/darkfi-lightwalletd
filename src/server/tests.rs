@@ -3461,6 +3461,77 @@ async fn a_resend_keeps_the_first_senders_binding_and_clues() {
     }
 }
 
+/// darkfid may have taken the transaction although its answer got lost. Others
+/// can see it then, but it stays bound to the one who sent it.
+#[tokio::test]
+async fn a_lost_answer_leaves_the_transaction_bound_to_its_sender() {
+    let (_, tx_hash) = empty_tx();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let url = spawn_mock_darkfid_broadcast_no_reply().await;
+    let mut svc = service_for(&cache, &url);
+    let status = svc
+        .send_transaction(send_from("203.0.113.7", &send_clues()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(svc.send_peer_matches(&tx_hash, "203.0.113.7".parse().unwrap()));
+
+    // darkfid refuses the resend as already seen, and an unconfirmed proposal
+    // holds the transaction. That is not a failed broadcast.
+    let (url, _) = spawn_scripted_darkfid(
+        r#""error":{"code":-32110,"message":"Failed simulating transaction state change"}"#,
+        &[RPC_NO_PENDING],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    svc.rpc_client = Arc::new(DarkfidRpcClient::new_simple(url::Url::parse(&url).unwrap()));
+    let status = svc
+        .send_transaction(send_from("203.0.113.7", &send_clues()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+
+    // Someone else resends it, and this time the answer arrives.
+    let hash_hex = hex::encode(tx_hash);
+    let (url, _) = spawn_scripted_darkfid(
+        &format!(r#""result":"{hash_hex}""#),
+        &[&format!(r#""result":["{hash_hex}"]"#)],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    svc.rpc_client = Arc::new(DarkfidRpcClient::new_simple(url::Url::parse(&url).unwrap()));
+    let resp = svc
+        .send_transaction(send_from("198.51.100.9", &send_clues()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!resp.clue_accepted);
+    assert!(svc.send_peer_matches(&tx_hash, "203.0.113.7".parse().unwrap()));
+}
+
+/// A transaction darkfid refused is nobody's: the next sender may bind it.
+#[tokio::test]
+async fn a_refused_transaction_is_not_bound() {
+    let (_, tx_hash) = empty_tx();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, _) = spawn_scripted_darkfid(
+        r#""error":{"code":-32603,"message":"rejected"}"#,
+        &[RPC_NO_PENDING],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    let svc = service_for(&cache, &url);
+    let resp = svc
+        .send_transaction(send_from("203.0.113.7", &send_clues()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.error, "Transaction broadcast failed");
+    assert!(!svc.send_peer_matches(&tx_hash, "203.0.113.7".parse().unwrap()));
+}
+
 /// Wallets read NOT_FOUND as "this transaction is gone", so only darkfid
 /// saying so on both counts may produce it.
 #[tokio::test]

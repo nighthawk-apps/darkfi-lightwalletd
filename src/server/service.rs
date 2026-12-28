@@ -369,31 +369,59 @@ impl LightWalletService {
 
     pub(super) fn remember_send_peer(&self, tx_hash: [u8; 32], peer: IpAddr) {
         if let Ok(mut table) = self.recent_send_peers.lock() {
-            let now = Instant::now();
-            if now.duration_since(table.last_gc) >= SEND_PEER_GC_INTERVAL
-                || table.entries.len() >= self.max_send_peer_entries
-            {
-                table
-                    .entries
-                    .retain(|_, (_, t)| now.duration_since(*t) < SEND_PEER_BIND_TTL);
-                table.last_gc = now;
+            self.bind_send_peer(&mut table, tx_hash, peer);
+        }
+    }
+
+    fn bind_send_peer(&self, table: &mut SendPeerTable, tx_hash: [u8; 32], peer: IpAddr) {
+        let now = Instant::now();
+        if now.duration_since(table.last_gc) >= SEND_PEER_GC_INTERVAL
+            || table.entries.len() >= self.max_send_peer_entries
+        {
+            table
+                .entries
+                .retain(|_, (_, t)| now.duration_since(*t) < SEND_PEER_BIND_TTL);
+            table.last_gc = now;
+        }
+        // M2: hard-cap to prevent unbounded growth under sustained traffic.
+        if table.entries.len() >= self.max_send_peer_entries {
+            // Evict oldest entries to make room.
+            let mut entries: Vec<_> = table.entries.iter().map(|(k, (_, t))| (*k, *t)).collect();
+            entries.sort_by_key(|(_, t)| *t);
+            let evict_count = table
+                .entries
+                .len()
+                .saturating_sub(self.max_send_peer_entries)
+                + 1;
+            for (k, _) in entries.into_iter().take(evict_count) {
+                table.entries.remove(&k);
             }
-            // M2: hard-cap to prevent unbounded growth under sustained traffic.
-            if table.entries.len() >= self.max_send_peer_entries {
-                // Evict oldest entries to make room.
-                let mut entries: Vec<_> =
-                    table.entries.iter().map(|(k, (_, t))| (*k, *t)).collect();
-                entries.sort_by_key(|(_, t)| *t);
-                let evict_count = table
-                    .entries
-                    .len()
-                    .saturating_sub(self.max_send_peer_entries)
-                    + 1;
-                for (k, _) in entries.into_iter().take(evict_count) {
-                    table.entries.remove(&k);
-                }
-            }
-            table.entries.insert(tx_hash, (peer, now));
+        }
+        table.entries.insert(tx_hash, (peer, now));
+    }
+
+    /// Bind a transaction that is about to be broadcast to `peer`, unless it is
+    /// bound already. Returns whether this call bound it. Once darkfid has the
+    /// transaction others can see and resend it, so the binding cannot wait for
+    /// its answer, which may be late or never come.
+    pub(super) fn claim_send_peer(&self, tx_hash: [u8; 32], peer: IpAddr) -> bool {
+        let Ok(mut table) = self.recent_send_peers.lock() else {
+            return false;
+        };
+        let bound = table
+            .entries
+            .get(&tx_hash)
+            .is_some_and(|(_, at)| at.elapsed() < SEND_PEER_BIND_TTL);
+        if !bound {
+            self.bind_send_peer(&mut table, tx_hash, peer);
+        }
+        !bound
+    }
+
+    /// Undo [`Self::claim_send_peer`] for a transaction darkfid does not have.
+    pub(super) fn release_send_peer(&self, tx_hash: &[u8; 32]) {
+        if let Ok(mut table) = self.recent_send_peers.lock() {
+            table.entries.remove(tx_hash);
         }
     }
 

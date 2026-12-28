@@ -524,11 +524,12 @@ impl DarkFiLightWallet for LightWalletService {
 
         // Anyone can resend a transaction they saw. Only its first sender may
         // attach data to it, as in RegisterOmrClue.
-        let resent_by_other_before =
+        let claimed = tx_hash_for_clue.is_some_and(|hash| self.claim_send_peer(hash, peer));
+        let resent_by_other =
             tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer));
 
         if let Some(hash) = tx_hash_for_clue
-            && !resent_by_other_before
+            && !resent_by_other
         {
             // Stored before broadcast: the tx can be mined (and the block
             // indexed) before broadcast_tx returns.
@@ -626,11 +627,9 @@ impl DarkFiLightWallet for LightWalletService {
                     target: "lightwalletd::server",
                     "Transaction broadcast timed out after {secs} seconds"
                 );
-                if (resent_by_other_before
-                    || tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer)))
-                    && let Some(hash) = tx_hash_for_clue
-                {
-                    cleanup_pre_broadcast(&hash);
+                // darkfid may have it, so a refused resend is not "failed".
+                if let Some(hash) = tx_hash_for_clue {
+                    self.remember_mempool_tx(hash, tx_data);
                 }
                 return Err(Status::deadline_exceeded(format!(
                     "Transaction broadcast timeout after {secs}s"
@@ -638,17 +637,13 @@ impl DarkFiLightWallet for LightWalletService {
             }
         };
 
-        // Anyone can resend a transaction they saw. Only its first sender may
-        // attach data to it, as in RegisterOmrClue.
-        let resent_by_other = resent_by_other_before
-            || tx_hash_for_clue.is_some_and(|hash| self.sent_by_other_peer(&hash, peer));
-        if (drop_pre_broadcast_rows(followup) || resent_by_other)
+        if drop_pre_broadcast_rows(followup)
             && let Some(hash) = tx_hash_for_clue
         {
             cleanup_pre_broadcast(&hash);
-        }
-        if resent_by_other && !added_clue_indices.is_empty() {
-            clue_accepted = false;
+            if claimed {
+                self.release_send_peer(&hash);
+            }
         }
         if followup == PreBroadcastFollowup::BroadcastFailed {
             return Ok(Response::new(proto::SendResponse {
@@ -659,7 +654,10 @@ impl DarkFiLightWallet for LightWalletService {
         }
         if followup == PreBroadcastFollowup::BroadcastIndeterminate {
             // An answer would read as a rejection, and the wallet would
-            // spend the same coins again.
+            // spend the same coins again. The same goes for a refused resend.
+            if let Some(hash) = tx_hash_for_clue {
+                self.remember_mempool_tx(hash, tx_data);
+            }
             return Err(backend_unavailable());
         }
 
