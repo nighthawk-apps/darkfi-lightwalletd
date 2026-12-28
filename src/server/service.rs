@@ -939,15 +939,17 @@ impl LightWalletService {
         Ok((blocks, end_hash))
     }
 
-    /// Round-2 PIR entry for output `index` of `tx`. An oversized entry is
-    /// stored empty and reported to a client that selects it.
+    /// Round-2 PIR entry for output `index` of `tx`, or `None` when it is larger
+    /// than an entry can be. Such an output gets no slot in either round, as if it
+    /// had no clue: a client that selected it could never finish the window, and
+    /// anyone can send one.
     #[cfg(feature = "unifomr")]
     fn pir_entry(
         block: &CompactBlock,
         tx: &crate::compact_block::CompactTx,
         index: usize,
         output: &crate::compact_block::CompactOutput,
-    ) -> Vec<u8> {
+    ) -> Option<Vec<u8>> {
         crate::unifomr::PirMessage {
             height: block.height,
             block_hash: block.hash,
@@ -960,7 +962,6 @@ impl LightWalletService {
             omr_metadata_enc: output.omr_metadata_enc.clone(),
         }
         .encode()
-        .unwrap_or_default()
     }
 
     /// Round 1: the prepared BFV-NTT clue window for `start..=end` and the
@@ -986,13 +987,11 @@ impl LightWalletService {
                 .txs
                 .iter()
                 .flat_map(|tx| {
-                    tx.outputs.iter().enumerate().map(move |(idx, o)| {
-                        (
-                            crate::unifomr::ClueNote {
-                                omr_clue: o.omr_clue.clone(),
-                            },
-                            Self::pir_entry(block, tx, idx, o),
-                        )
+                    tx.outputs.iter().enumerate().filter_map(move |(idx, o)| {
+                        let clue = crate::unifomr::ClueNote {
+                            omr_clue: o.omr_clue.clone(),
+                        };
+                        Some((clue, Self::pir_entry(block, tx, idx, o)?))
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1060,8 +1059,8 @@ impl LightWalletService {
         {
             return Ok(hit);
         }
-        // The same slot rule as flatten_messages_with: one slot per output
-        // whose clue parses and validates.
+        // The same slot rule as in Round 1: one slot per output that fits an
+        // entry and whose clue parses and validates.
         let (entries, read_hash) = Self::read_clue_window(cache, start, end, |block| {
             block
                 .txs
@@ -1074,7 +1073,7 @@ impl LightWalletService {
                             !o.omr_clue.is_empty()
                                 && crate::unifomr::validate_unifomr_clue(&o.omr_clue).is_ok()
                         })
-                        .map(move |(idx, o)| Self::pir_entry(block, tx, idx, o))
+                        .filter_map(move |(idx, o)| Self::pir_entry(block, tx, idx, o))
                 })
                 .collect::<Vec<_>>()
         })?;

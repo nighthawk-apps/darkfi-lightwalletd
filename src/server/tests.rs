@@ -2540,6 +2540,17 @@ async fn sendtx_byte_budget_bounds_concurrent_in_flight_sends() {
 /// coin starts with the height (LE).
 #[cfg(feature = "unifomr")]
 fn insert_clue_chain(cache: &Cache, tip: u32, clue_heights: &[u32]) {
+    insert_clue_chain_with(cache, tip, clue_heights, |_| 320);
+}
+
+/// [`insert_clue_chain`] with the note size of each height.
+#[cfg(feature = "unifomr")]
+fn insert_clue_chain_with(
+    cache: &Cache,
+    tip: u32,
+    clue_heights: &[u32],
+    note_len: impl Fn(u32) -> usize,
+) {
     let (_, pk) = crate::unifomr::clue_keypair_from_wallet(&[0x42u8; 32], 0x01).unwrap();
     let mut rng = rand::rng();
     let mut prev_hash = [0u8; 32];
@@ -2553,7 +2564,7 @@ fn insert_clue_chain(cache: &Cache, tip: u32, clue_heights: &[u32]) {
                 tx_hash: [height as u8; 32],
                 outputs: vec![crate::compact_block::CompactOutput {
                     coin,
-                    encrypted_note: vec![0x01; 320],
+                    encrypted_note: vec![0x01; note_len(height)],
                     value_commit: vec![0x33; 33],
                     token_commit: [0x44; 32],
                     omr_clue: crate::unifomr::serialize_clue(&pk.encrypt_zeros(&mut rng)),
@@ -2874,6 +2885,44 @@ async fn fetch_pir_messages_keeps_and_reuses_round1_windows() {
     );
     assert_eq!(svc.pir_windows.lock().unwrap().len(), 0);
     assert_eq!(svc.clue_windows.lock().unwrap().len(), 1);
+}
+
+/// Anyone can send a wallet a note that fits no PIR entry. With a slot in the
+/// window, the wallet would select it and never finish that window.
+#[cfg(feature = "unifomr")]
+#[test]
+fn an_oversized_note_gets_no_slot_in_either_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    let largest = crate::unifomr::MAX_PIR_NOTE_BYTES;
+    insert_clue_chain_with(&cache, 1023, &[100, 512, 900], |height| match height {
+        512 => largest + 1,
+        _ => largest,
+    });
+    let (window, end_hash) = LightWalletService::prepared_clue_window(
+        &cache,
+        &Mutex::new(ClueWindowCache::new()),
+        &crate::unifomr::UnifOmrDetector::new(0x01).unwrap(),
+        &rayon::ThreadPoolBuilder::new().build().unwrap(),
+        0,
+        1023,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::unifomr::unpack_slot_heights(&window.slot_heights_wire).unwrap(),
+        [100, 900]
+    );
+    let payloads = LightWalletService::pir_window_payloads(
+        &cache,
+        &Mutex::new(ClueWindowCache::new()),
+        &Mutex::new(PirPayloadCache::new()),
+        0,
+        1023,
+        end_hash,
+    )
+    .unwrap();
+    assert_eq!(payloads, window.pir_payloads);
+    assert!(payloads.iter().all(|entry| !entry.is_empty()));
 }
 
 /// Round 1 and Round 2 share `whole_height_cut`; it keeps the slots that

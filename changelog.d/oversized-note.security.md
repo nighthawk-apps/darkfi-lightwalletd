@@ -1,0 +1,1 @@
+- UnifOMR gives no slot to an output whose note is larger than a PIR entry. Anyone could send such a note to a registered wallet, which then failed on the same window until UnifOMR was switched off. The payment is still found by trial decryption.

@@ -13,6 +13,7 @@ UnifOMR v3 is an **experimental opt-in**. Wallets sync by padded trial decryptio
 | Sent with a clue, through the lightwalletd you use | Received | Received |
 | Sent without a clue (`drk`, or the recipient never registered) | Received | **Not seen** |
 | Sent through another lightwalletd | Received | **Not seen** |
+| Sent with a note larger than 544 bytes. No Nighthawk wallet makes one: their memos end at 255 bytes | Received | **Not seen** |
 
 In UnifOMR mode a wallet never calls `GetCompactOutputBodies` and never falls back to trial decryption. After five failures in a row it stops and shows an error. A rescan with UnifOMR off finds what it missed; in Moonshine, `moonshine sync --force-trial` does the same.
 
