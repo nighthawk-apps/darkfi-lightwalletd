@@ -3710,6 +3710,30 @@ async fn a_refused_send_leaves_the_data_to_the_one_still_running() {
     }
 }
 
+/// The other broadcast gets through while the refused one waits for the table.
+#[tokio::test]
+async fn a_send_accepted_at_the_last_moment_keeps_its_data() {
+    let (_, tx_hash) = empty_tx();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let svc = service_for(&cache, "http://127.0.0.1:1");
+    let peer: IpAddr = "203.0.113.7".parse().unwrap();
+    let refused = svc.claim_send_peer(tx_hash, peer).unwrap();
+
+    std::thread::scope(|scope| {
+        let mut table = svc.recent_send_peers.lock().unwrap();
+        table.entries.get_mut(&tx_hash).unwrap().running += 1;
+        let dropping = scope.spawn(|| svc.drop_refused_send(refused, Vec::new(), false));
+        // Long enough for the thread to reach the lock.
+        std::thread::sleep(Duration::from_millis(200));
+        svc.remember_sent_tx(tx_hash, vec![1]);
+        table.entries.get_mut(&tx_hash).unwrap().running -= 1;
+        drop(table);
+        dropping.join().unwrap();
+    });
+    assert!(svc.send_peer_matches(&tx_hash, peer));
+}
+
 /// Without the table nobody can tell who sent the transaction first.
 #[tokio::test]
 async fn an_unreadable_peer_table_lets_nobody_attach_clues() {

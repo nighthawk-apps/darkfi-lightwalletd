@@ -439,11 +439,13 @@ impl LightWalletService {
         metadata_row: bool,
     ) {
         let hash = attempt.tx_hash;
-        let sent = self.was_sent(&hash);
         // Held until the rows are gone, so that no new broadcast adds its own.
         let Ok(mut table) = self.recent_send_peers.lock() else {
             return;
         };
+        // Read under the lock: a broadcast that got through is remembered before
+        // it stops counting as running.
+        let sent = self.was_sent(&hash);
         let Some(entry) = table.entries.get_mut(&hash) else {
             return;
         };

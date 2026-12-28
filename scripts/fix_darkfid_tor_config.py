@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-from pathlib import Path
 import re
+from pathlib import Path
 
 p = Path.home() / ".config/darkfi/darkfid_config.toml"
 bak = Path(str(p) + ".bak-tor")
@@ -33,7 +33,7 @@ peers = []
 \3''',
     text2,
     count=1,
-    flags=re.S,
+    flags=re.DOTALL,
 )
 
 # socks5+tls peers via local tor
@@ -52,7 +52,7 @@ peers = [
 \3''',
     text2,
     count=1,
-    flags=re.S,
+    flags=re.DOTALL,
 )
 print("socks5+tls replacements:", n)
 if n != 1:
