@@ -23,6 +23,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: darkfi-lightwalletd
+          # The changelog check compares the last two commits.
+          fetch-depth: 2
 
       - name: Checkout blackhawk (blackhawk-unifomr)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,8 +97,8 @@ jobs:
             if echo "$LABELS_JSON" | grep -qE '"(skip-changelog|release)"'; then
               SKIP_CHANGELOG_CHECK=1 python3 scripts/check-changelog.py
             else
-              git fetch origin "$BASE_REF" --depth=1
-              python3 scripts/check-changelog.py --pr-base "origin/$BASE_REF"
+              # HEAD is the merge of the pull request into its base branch.
+              python3 scripts/check-changelog.py --pr-base HEAD^1
             fi
           else
             python3 scripts/check-changelog.py
