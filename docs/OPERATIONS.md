@@ -103,6 +103,7 @@ max_streams_per_conn = 256
 - When the TCP source IP matches `trusted_proxies` (including IPv4-mapped IPv6 `::ffff:127.0.0.1`), `darkfi-lightwalletd` walks **all** `x-forwarded-for` HTTP/2 metadata headers and comma-separated hops **right-to-left**, skipping trusted proxy entries and selecting the **rightmost untrusted IP**.
 - Client-spoofed leftmost hops or prepended HTTP/2 `x-forwarded-for` headers are ignored, preventing attackers from bypassing per-IP rate limits behind the tunnel.
 - Direct connections from untrusted peers ignore `x-forwarded-for` completely and use the TCP peer address.
+- Caddy has its own `trusted_proxies`, and by default it drops the `x-forwarded-for` that cloudflared sends. The template sets it to loopback. In a `~/.cloudflared/Caddyfile-lwd` without that line, every wallet counts as `127.0.0.1`: they share one rate limit, and `RegisterOmrClue` cannot tell a sender from anyone else. Add the line and restart Caddy.
 - Without `trusted_proxies = ["127.0.0.1", "::1"]`, every external tester behind the tunnel would share one `127.0.0.1` bucket and lock each other out during initial sync.
 
 ### Observability (`lightwalletd::metrics`)

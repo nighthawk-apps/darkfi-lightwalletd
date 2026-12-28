@@ -1,0 +1,1 @@
+- `scripts/setup-cloudflare-tunnel.sh` waits until the old tunnel agent is unloaded before it starts the new one. launchd can refuse the start in between, and the tunnel then stayed down.

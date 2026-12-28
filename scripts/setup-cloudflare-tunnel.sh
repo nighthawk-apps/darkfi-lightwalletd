@@ -62,6 +62,9 @@ https://127.0.0.1:${port}, https://${LWD_PUBLIC_HOST}:${port} {
   bind 127.0.0.1
   tls ${cert} ${key}
   reverse_proxy h2c://127.0.0.1:${LWD_PORT} {
+    # cloudflared connects from loopback. Without this Caddy drops its X-Forwarded-For,
+    # and lightwalletd counts every wallet as one client.
+    trusted_proxies 127.0.0.1/32 ::1/128
     flush_interval -1
     transport http {
       versions h2c 2
@@ -185,6 +188,12 @@ EOF
 chmod 600 "$PLIST"
 
 launchctl bootout "gui/$(id -u)/${PLIST_ID}" 2>/dev/null || true
+# As in deploy-studio-lwd.sh: bootstrap fails while the old agent is still going away,
+# and the tunnel would then stay down.
+for _ in $(seq 1 60); do
+  launchctl print "gui/$(id -u)/${PLIST_ID}" >/dev/null 2>&1 || break
+  sleep 0.5
+done
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 launchctl kickstart -k "gui/$(id -u)/${PLIST_ID}"
 
