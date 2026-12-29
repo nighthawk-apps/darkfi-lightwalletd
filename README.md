@@ -9,6 +9,8 @@ Privacy-preserving gRPC light-wallet server for the **DarkFi** network. Indexes 
 
 **0.3.27** · gRPC proto `3.0.0` · DarkFi pin `5d4ee050f` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.13` · Aligns with Nighthawk Android `3.4.01`, iOS `3.4.01`, Desktop `3.4.1`, and Moonshine `3.4.1`. Public testnet clients use `https://testnet.lightwalletd.com`.
 
+**Current status (2026-12-29):** GitHub release [`v0.3.27`](https://github.com/nighthawk-apps/darkfi-lightwalletd/releases/tag/v0.3.27) is the current server. Public testnet `https://testnet.lightwalletd.com` answered HTTP 200. DAO vote format changed in this train: update wallets and this server together. `mainnet.lightwalletd.com` is not in DNS.
+
 ## Overview
 
 - **Default binary:** Compact-block sync for wallet trial decryption (`omit_omr_clues` strips unused OMR clues on `GetCompactOutputBodies`), nullifiers, note commitments, checkpoints, and mempool-verified broadcast.
