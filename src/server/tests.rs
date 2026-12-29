@@ -2073,6 +2073,7 @@ async fn unifomr_pooled_digest_and_fixed_shape_pir_e2e() {
         .unwrap()
         .into_inner();
     assert_eq!(info.proto_version, "3.0.0");
+    assert!(info.dao_vote_commitments);
     let caps = client
         .get_omr_capabilities(proto::Empty {})
         .await
@@ -3836,4 +3837,41 @@ async fn a_sent_transaction_without_its_bytes_is_not_gone() {
     };
     assert_eq!(get(0).await, tonic::Code::Unavailable);
     assert_eq!(get(99).await, tonic::Code::NotFound);
+}
+
+/// LightInfo advertises 4-part DAO vote commitment support so clients can reject
+/// pre-0.3.27 servers (whose omitted field decodes as false) instead of silently
+/// dropping votes.
+#[tokio::test]
+async fn get_light_info_advertises_dao_vote_commitments() {
+    assert!(!proto::LightInfo::default().dao_vote_commitments);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server_handle = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(proto::dark_fi_light_wallet_server::DarkFiLightWalletServer::new(svc))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    let mut client = proto::dark_fi_light_wallet_client::DarkFiLightWalletClient::connect(format!(
+        "http://{addr}"
+    ))
+    .await
+    .unwrap();
+    let info = client
+        .get_light_info(proto::Empty {})
+        .await
+        .unwrap()
+        .into_inner();
+    server_handle.abort();
+
+    assert_eq!(info.proto_version, LIGHTWALLET_PROTO_VERSION);
+    assert!(info.dao_vote_commitments);
 }

@@ -976,6 +976,7 @@ impl DarkFiLightWallet for LightWalletService {
             ),
             proto_version: LIGHTWALLET_PROTO_VERSION.to_string(),
             tip_fetched_unix: self.cache.tip_fetched_unix().map_err(cache_status)?,
+            dao_vote_commitments: true,
         }))
     }
 
