@@ -10,3 +10,6 @@ updates:
     labels:
       - "dependencies"
       - "ci"
+    # Leaves time for a bad release to be found and pulled. Security updates do not wait.
+    cooldown:
+      default-days: 7
