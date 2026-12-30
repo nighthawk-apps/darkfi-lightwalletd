@@ -1,1 +1,0 @@
-- `GetLightInfo` advertises `dao_vote_commitments` (field 12). Wallets use this flag to require a server that sends 4-part DAO vote payloads with yes and weight commitments. A missing flag means an older server.

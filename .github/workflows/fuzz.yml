@@ -11,7 +11,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # Keep in step with ci.yml.
-  BLACKHAWK_PIN: 066f0614c6c3d5582bc69daa7ffcbe9da0cdd190
+  BLACKHAWK_PIN: 77aa6fe9fd5131e538a58924ece456139b6426bb
 
 jobs:
   fuzz:

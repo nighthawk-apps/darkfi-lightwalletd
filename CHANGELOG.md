@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Unreleased changes are added as fragments under [`changelog.d/`](changelog.d/README.md).
 
+## [0.3.28] - 2026-12-30
+
+### Security
+
+- One source address can add 16 new payment addresses a day to the clue-key directory, so a single host cannot fill it.
+- A block range that ends at the largest possible height is padded to 1,024 blocks, not 1,025.
+
+### Added
+
+- `GetLightInfo` advertises `dao_vote_commitments` (field 12). Wallets use this flag to require a server that sends 4-part DAO vote payloads with yes and weight commitments. A missing flag means an older server.
+- UnifOMR v4 (`--features unifomr`, scheme `unifomr-v4`), specified in `docs/unifomr-v4.md`. A wallet uploads its detection and evaluation keys once a day with `RegisterOmrSession` (31.1 MiB), reads a digest with `GetOmrDigest` and up to 20 messages per window with `FetchCompactPir`. The answer always has 24 ciphertexts, 885,504 bytes, also when nothing matched. It is meant for busy chains: on a quiet chain it costs more total traffic than normal sync.
+- `GetOmrRangeCounts` publishes the message count of every closed range of 1,024 blocks. Server and wallets derive the same UnifOMR windows from it. Quiet ranges are downloaded in full.
+- `GetClueDirectoryInfo` and `GetClueDirectorySnapshot`: senders download the whole clue-key directory, so the server does not learn whom they pay. It holds at most 512 addresses for now and refuses new ones with `FAILED_PRECONDITION` when it is full.
+- Settings `omr_window_cache_mib` (default 1152) and `clue_dir_new_keys_per_day` (default 16).
+- Fuzz targets for requests, session uploads, UnifOMR windows, clue-key registrations, block ranges and proxy headers (`fuzz/README.md`). CI runs them on every pull request and longer each night.
+
+### Changed
+
+- The gRPC protocol is `4.0.0`. Update the server and the wallets together: they refuse each other's versions.
+- The cache has a new format. The first start after this update deletes the cached blocks and reads them from darkfid again. It also drops the clues and clue keys of the old scheme. Wallets register again with their next UnifOMR session.
+- Pruning keeps whole groups of 4,096 blocks, because a UnifOMR window needs all of its blocks.
+- `upload_budget_mib` must be at least 32 and `detection_pool_mib` at least 72, the size of one session.
+
+### Removed
+
+- The UnifOMR v3 calls `RegisterDetectionKey`, `GetUnifOmrDigestFromPool`, `FetchPirMessages`, `GetClueKeyBucket` and `RegisterOmrClue`. Clues travel only in `SendTransaction`.
+- The setting `max_detection_key_bytes`. A session upload has exactly one valid size.
+
 ## [0.3.27] - 2026-12-28
 
 ### Security

@@ -1,2 +1,0 @@
-- One source address can add 16 new payment addresses a day to the clue-key directory, so a single host cannot fill it.
-- A block range that ends at the largest possible height is padded to 1,024 blocks, not 1,025.
