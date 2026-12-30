@@ -14,31 +14,30 @@ use tonic::Status;
 use tonic::codec::{Codec, DecodeBuf, Decoder};
 use tonic_prost::{ProstCodec, ProstDecoder};
 
-use crate::omr_envelope::MAX_FHE_CLUE_BYTES;
 use crate::proto;
 use crate::server::{
-    MAX_CLUE_PUBLIC_KEY_BYTES, MAX_EXTRA_OMR_CLUES, MAX_OMR_METADATA_ENC_BYTES,
-    MAX_OWNERSHIP_PROOF_BYTES, MAX_PIR_QUERY_CT_BYTES, MAX_PIR_STRIPES, MAX_SPARSE_HEIGHTS,
+    MAX_CLUE_PUBLIC_KEY_BYTES, MAX_EXTRA_OMR_CLUES, MAX_OMR_CLUE_BYTES, MAX_OMR_METADATA_ENC_BYTES,
+    MAX_OMR_QUERY_CIPHERTEXTS, MAX_OWNERSHIP_PROOF_BYTES, MAX_SPARSE_HEIGHTS,
+    OMR_QUERY_CIPHERTEXT_BYTES,
 };
 
 /// Max wire size for tiny scalar/empty requests (`Empty`, `BlockHeight`,
 /// `BlockRange`, `FuncBlockRange`, `CheckpointRequest`).
 pub const MAX_SCALAR_REQUEST_WIRE_BYTES: usize = 64;
 /// Max wire size for 32-byte key/hash lookup requests (`TxHash`,
-/// `PoolDigestRequest`).
+/// `OmrDigestRequest`).
 pub const MAX_HASH_REQUEST_WIRE_BYTES: usize = 128;
 /// Max wire size for `ContractId` (`LookupZkas`).
 pub const MAX_CONTRACT_ID_WIRE_BYTES: usize = 512;
 /// Max wire size for `HeightList` (`GetCompactBlocksAtHeights`, max 512 uint32s).
 pub const MAX_HEIGHT_LIST_WIRE_BYTES: usize = 8 * 1024;
-/// Max wire size for `PirMessagesRequest` (up to `MAX_PIR_STRIPES` query CTs).
-pub const MAX_BATCH_PIR_WIRE_BYTES: usize = MAX_PIR_STRIPES * (MAX_PIR_QUERY_CT_BYTES + 16) + 512;
-/// Max wire size for `OmrClueRegistration`.
-pub const MAX_OMR_CLUE_REG_WIRE_BYTES: usize = 128 * 1024;
+/// Max wire size for `CompactPirRequest`.
+pub const MAX_COMPACT_PIR_WIRE_BYTES: usize =
+    MAX_OMR_QUERY_CIPHERTEXTS * (OMR_QUERY_CIPHERTEXT_BYTES + 8) + 128;
 /// Max wire size for `CluePublicKeyRegistration`.
-pub const MAX_CLUE_PK_REG_WIRE_BYTES: usize = 32 * 1024;
-/// Max wire size for each streamed `DetectionKeyChunk`.
-pub const MAX_DETECTION_KEY_CHUNK_WIRE_BYTES: usize = 4 * 1024 * 1024 + 4096;
+pub const MAX_CLUE_PK_REG_WIRE_BYTES: usize = 4 * 1024;
+/// Max wire size for each streamed `OmrSessionKeyChunk`.
+pub const MAX_SESSION_KEY_CHUNK_WIRE_BYTES: usize = 4 * 1024 * 1024 + 4096;
 
 #[derive(Clone, Copy)]
 struct RepeatedCap {
@@ -79,13 +78,13 @@ const RAW_TX_REPEATED: &[RepeatedCap] = &[RepeatedCap {
     field_number: 5,
     kind: RepeatedKind::LenDelimited,
     max_count: MAX_EXTRA_OMR_CLUES,
-    max_elem_bytes: MAX_FHE_CLUE_BYTES + 32,
+    max_elem_bytes: MAX_OMR_CLUE_BYTES + 32,
 }];
 
 const RAW_TX_FIELDS: &[FieldByteCap] = &[
     FieldByteCap {
         field_number: 2,
-        max_bytes: MAX_FHE_CLUE_BYTES,
+        max_bytes: MAX_OMR_CLUE_BYTES,
     },
     FieldByteCap {
         field_number: 4,
@@ -93,32 +92,23 @@ const RAW_TX_FIELDS: &[FieldByteCap] = &[
     },
 ];
 
-/// `PirMessagesRequest.query_ciphertexts` (field 3).
-const BATCH_PIR_REPEATED: &[RepeatedCap] = &[RepeatedCap {
-    field_number: 3,
+/// `CompactPirRequest.query_ciphertexts`.
+const COMPACT_PIR_REPEATED: &[RepeatedCap] = &[RepeatedCap {
+    field_number: 5,
     kind: RepeatedKind::LenDelimited,
-    max_count: MAX_PIR_STRIPES,
-    max_elem_bytes: MAX_PIR_QUERY_CT_BYTES,
+    max_count: MAX_OMR_QUERY_CIPHERTEXTS,
+    max_elem_bytes: OMR_QUERY_CIPHERTEXT_BYTES,
 }];
 
-/// `PirMessagesRequest.expected_end_hash` (field 4): empty or one block hash.
-const PIR_MESSAGES_FIELDS: &[FieldByteCap] = &[FieldByteCap {
-    field_number: 4,
-    max_bytes: 32,
-}];
-
-const OMR_CLUE_REG_FIELDS: &[FieldByteCap] = &[
+/// `CompactPirRequest.handle` and `expected_end_hash`.
+const COMPACT_PIR_FIELDS: &[FieldByteCap] = &[
     FieldByteCap {
         field_number: 1,
-        max_bytes: 128,
-    },
-    FieldByteCap {
-        field_number: 2,
-        max_bytes: MAX_FHE_CLUE_BYTES,
+        max_bytes: 32,
     },
     FieldByteCap {
         field_number: 4,
-        max_bytes: MAX_OMR_METADATA_ENC_BYTES,
+        max_bytes: 32,
     },
 ];
 
@@ -181,16 +171,16 @@ fn policy_for<U: 'static>() -> Option<WirePolicy> {
             repeated_caps: &[],
             field_caps: &[],
         })
-    } else if tid == TypeId::of::<proto::ClueKeyBucketRequest>() {
+    } else if tid == TypeId::of::<proto::OmrRangeCountsRequest>() {
         Some(WirePolicy {
-            name: "ClueKeyBucketRequest",
-            max_wire_bytes: MAX_HASH_REQUEST_WIRE_BYTES,
+            name: "OmrRangeCountsRequest",
+            max_wire_bytes: MAX_SCALAR_REQUEST_WIRE_BYTES,
             repeated_caps: &[],
             field_caps: &[],
         })
-    } else if tid == TypeId::of::<proto::PoolDigestRequest>() {
+    } else if tid == TypeId::of::<proto::OmrDigestRequest>() {
         Some(WirePolicy {
-            name: "PoolDigestRequest",
+            name: "OmrDigestRequest",
             max_wire_bytes: MAX_HASH_REQUEST_WIRE_BYTES,
             repeated_caps: &[],
             field_caps: &[],
@@ -209,12 +199,12 @@ fn policy_for<U: 'static>() -> Option<WirePolicy> {
             repeated_caps: HEIGHT_LIST_RULES,
             field_caps: &[],
         })
-    } else if tid == TypeId::of::<proto::PirMessagesRequest>() {
+    } else if tid == TypeId::of::<proto::CompactPirRequest>() {
         Some(WirePolicy {
-            name: "PirMessagesRequest",
-            max_wire_bytes: MAX_BATCH_PIR_WIRE_BYTES,
-            repeated_caps: BATCH_PIR_REPEATED,
-            field_caps: PIR_MESSAGES_FIELDS,
+            name: "CompactPirRequest",
+            max_wire_bytes: MAX_COMPACT_PIR_WIRE_BYTES,
+            repeated_caps: COMPACT_PIR_REPEATED,
+            field_caps: COMPACT_PIR_FIELDS,
         })
     } else if tid == TypeId::of::<proto::RawTransaction>() {
         // Total wire cap for `RawTransaction` stays governed by server-level
@@ -226,13 +216,6 @@ fn policy_for<U: 'static>() -> Option<WirePolicy> {
             repeated_caps: RAW_TX_REPEATED,
             field_caps: RAW_TX_FIELDS,
         })
-    } else if tid == TypeId::of::<proto::OmrClueRegistration>() {
-        Some(WirePolicy {
-            name: "OmrClueRegistration",
-            max_wire_bytes: MAX_OMR_CLUE_REG_WIRE_BYTES,
-            repeated_caps: &[],
-            field_caps: OMR_CLUE_REG_FIELDS,
-        })
     } else if tid == TypeId::of::<proto::CluePublicKeyRegistration>() {
         Some(WirePolicy {
             name: "CluePublicKeyRegistration",
@@ -240,10 +223,10 @@ fn policy_for<U: 'static>() -> Option<WirePolicy> {
             repeated_caps: &[],
             field_caps: CLUE_PK_REG_FIELDS,
         })
-    } else if tid == TypeId::of::<proto::DetectionKeyChunk>() {
+    } else if tid == TypeId::of::<proto::OmrSessionKeyChunk>() {
         Some(WirePolicy {
-            name: "DetectionKeyChunk",
-            max_wire_bytes: MAX_DETECTION_KEY_CHUNK_WIRE_BYTES,
+            name: "OmrSessionKeyChunk",
+            max_wire_bytes: MAX_SESSION_KEY_CHUNK_WIRE_BYTES,
             repeated_caps: &[],
             field_caps: &[],
         })
@@ -499,22 +482,21 @@ fn scan_proto_wire(data: &[u8], policy: WirePolicy) -> Result<(), Status> {
     Ok(())
 }
 
+/// The checks of [`BoundedProstDecoder`], then `prost`, for tests and fuzzing.
+#[cfg(any(test, fuzzing))]
+#[allow(clippy::result_large_err)]
+pub(crate) fn decode_bounded<U: Message + Default + 'static>(wire: &[u8]) -> Result<U, Status> {
+    let policy = policy_for::<U>().expect("request type has a policy");
+    if wire.len() > policy.max_wire_bytes {
+        return Err(Status::invalid_argument("request is too large"));
+    }
+    scan_proto_wire(wire, policy)?;
+    U::decode(wire).map_err(|e| Status::internal(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn validate_bytes<U: 'static>(wire: &[u8]) -> Result<(), Status> {
-        let policy = policy_for::<U>().expect("message policy registered");
-        if wire.len() > policy.max_wire_bytes {
-            return Err(Status::invalid_argument(format!(
-                "{} request wire size {} exceeds limit {}",
-                policy.name,
-                wire.len(),
-                policy.max_wire_bytes
-            )));
-        }
-        scan_proto_wire(wire, policy)
-    }
 
     #[test]
     fn wire_scan_rejects_packed_height_list_amplification() {
@@ -580,7 +562,7 @@ mod tests {
     fn wire_scan_rejects_raw_transaction_oversized_clue_before_alloc() {
         let msg = proto::RawTransaction {
             data: vec![1, 2, 3],
-            omr_clue: vec![0u8; MAX_FHE_CLUE_BYTES + 1],
+            omr_clue: vec![0u8; MAX_OMR_CLUE_BYTES + 1],
             omr_clue_output_index: 0,
             omr_metadata_enc: vec![],
             extra_omr_clues: vec![],
@@ -592,13 +574,13 @@ mod tests {
     }
 
     #[test]
-    fn wire_scan_rejects_batch_pir_query_amplification() {
+    fn wire_scan_rejects_compact_pir_query_amplification() {
         let mut wire = Vec::new();
-        for _ in 0..=MAX_PIR_STRIPES {
-            wire.push((3 << 3) | 2);
+        for _ in 0..=MAX_OMR_QUERY_CIPHERTEXTS {
+            wire.push((5 << 3) | 2);
             wire.push(0);
         }
-        let policy = policy_for::<proto::PirMessagesRequest>().unwrap();
+        let policy = policy_for::<proto::CompactPirRequest>().unwrap();
         let err = scan_proto_wire(&wire, policy).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
@@ -615,19 +597,19 @@ mod tests {
     fn scalar_and_hash_requests_enforce_wire_byte_caps() {
         let oversized_scalar = vec![0x08u8; MAX_SCALAR_REQUEST_WIRE_BYTES + 1];
         assert_eq!(
-            validate_bytes::<proto::Empty>(&oversized_scalar)
+            decode_bounded::<proto::Empty>(&oversized_scalar)
                 .unwrap_err()
                 .code(),
             tonic::Code::InvalidArgument
         );
         assert_eq!(
-            validate_bytes::<proto::BlockRange>(&oversized_scalar)
+            decode_bounded::<proto::BlockRange>(&oversized_scalar)
                 .unwrap_err()
                 .code(),
             tonic::Code::InvalidArgument
         );
         assert_eq!(
-            validate_bytes::<proto::TxHash>(&[0x0au8; MAX_HASH_REQUEST_WIRE_BYTES + 1])
+            decode_bounded::<proto::TxHash>(&[0x0au8; MAX_HASH_REQUEST_WIRE_BYTES + 1])
                 .unwrap_err()
                 .code(),
             tonic::Code::InvalidArgument
@@ -635,9 +617,9 @@ mod tests {
         // Response-only types are unrestricted by request wire policy.
         assert!(policy_for::<proto::CompactBlock>().is_none());
         assert!(
-            validate_bytes::<proto::DetectionKeyChunk>(&vec![
+            decode_bounded::<proto::OmrSessionKeyChunk>(&vec![
                 0u8;
-                MAX_DETECTION_KEY_CHUNK_WIRE_BYTES + 1
+                MAX_SESSION_KEY_CHUNK_WIRE_BYTES + 1
             ])
             .is_err()
         );

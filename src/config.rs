@@ -22,6 +22,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// One session upload (32,606,986 bytes), rounded up.
+const MIN_UPLOAD_BUDGET_MIB: usize = 32;
+/// One session in memory, rounded up.
+const MIN_SESSION_POOL_MIB: u64 = 72;
+
 /// Configuration file structure, loaded from TOML.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -66,7 +71,7 @@ pub struct Config {
     #[serde(default = "default_max_streams_per_conn")]
     pub max_streams_per_conn: u32,
 
-    /// Max raw transaction bytes accepted by SendTransaction (after envelope strip).
+    /// Max raw transaction bytes accepted by SendTransaction.
     #[serde(default = "default_max_tx_bytes")]
     pub max_tx_bytes: usize,
 
@@ -104,41 +109,48 @@ pub struct Config {
     #[serde(default = "default_max_send_peer_entries")]
     pub max_send_peer_entries: usize,
 
-    /// Max bytes for a single UnifOMR detection key (default 40 MiB).
-    #[serde(default = "default_max_detection_key_bytes")]
-    pub max_detection_key_bytes: usize,
-
-    /// Total in-flight detection-key upload budget, in MiB (default 512).
+    /// Bytes of all UnifOMR session uploads in progress, in MiB (default 512). One takes 32.
     #[serde(default = "default_upload_budget_mib")]
     pub upload_budget_mib: usize,
 
-    /// Concurrent detection-key uploads accepted from one IP (default 2).
+    /// Concurrent session uploads accepted from one IP (default 2).
     #[serde(default = "default_max_uploads_per_ip")]
     pub max_uploads_per_ip: usize,
 
-    /// Concurrent FHE digest worker slots (default 2; scale with CPU cores for UnifOMR).
+    /// Digests computed at once, and Round-2 answers computed at once (default 2 each).
     #[serde(default = "default_fhe_workers")]
     pub fhe_workers: usize,
 
-    /// Max concurrent detection-key handles retained in memory (default 4096).
+    /// Most UnifOMR sessions in memory (default 4096).
     #[serde(default = "default_detection_pool_handles")]
     pub detection_pool_handles: usize,
 
-    /// RAM budget for the in-memory detection-key pool, in MiB (default 8192 = 8 GiB).
+    /// RAM for UnifOMR sessions, in MiB (default 8192 = 8 GiB). One takes about 72.
     #[serde(default = "default_detection_pool_mib")]
     pub detection_pool_mib: u64,
 
-    /// Whole detection-key upload deadline in seconds (default 300).
+    /// Deadline of a whole session upload in seconds (default 300).
     #[serde(default = "default_upload_deadline_s")]
     pub upload_deadline_s: u64,
 
-    /// Pooled detection-key TTL in seconds (default 86400 = 24h).
+    /// Lifetime of a UnifOMR session in seconds (default 86400 = 24h).
     #[serde(default = "default_detection_key_ttl_secs")]
     pub detection_key_ttl_secs: u64,
 
     /// Max Rayon worker threads dedicated to FHE OMR/PIR compute (0 = auto <= 16).
     #[serde(default = "default_omr_rayon_threads")]
     pub omr_rayon_threads: usize,
+
+    /// RAM for prepared UnifOMR windows, in MiB (default 1152). One takes 64 per
+    /// 4,096 messages, so 512 at most. A window that does not fit is prepared
+    /// again for every digest.
+    #[serde(default = "default_omr_window_cache_mib")]
+    pub omr_window_cache_mib: usize,
+
+    /// New payment addresses one source (IPv4, or IPv6 `/64`) may add to the
+    /// clue-key directory per day (default 16, 0 = no limit).
+    #[serde(default = "default_clue_dir_new_keys_per_day")]
+    pub clue_dir_new_keys_per_day: u32,
 
     /// Process-wide cap on concurrent active streaming RPCs across all connections (0 = disabled).
     #[serde(default = "default_max_concurrent_stream_rpcs")]
@@ -219,7 +231,7 @@ fn default_max_tx_bytes() -> usize {
 }
 
 fn default_request_timeout_s() -> u64 {
-    // 5 minutes leaves plenty of headroom for UnifOMR key uploads and message PIR over Tor.
+    // 5 minutes leaves plenty of headroom for UnifOMR session uploads over Tor.
     300
 }
 
@@ -239,10 +251,6 @@ fn default_max_send_peer_entries() -> usize {
     100_000
 }
 
-fn default_max_detection_key_bytes() -> usize {
-    40 * 1024 * 1024
-}
-
 fn default_upload_budget_mib() -> usize {
     512
 }
@@ -256,11 +264,11 @@ fn default_fhe_workers() -> usize {
 }
 
 fn default_detection_pool_handles() -> usize {
-    crate::detection_pool::MAX_DETECTION_KEY_HANDLES
+    4096
 }
 
 fn default_detection_pool_mib() -> u64 {
-    crate::detection_pool::MAX_DETECTION_POOL_BYTES >> 20
+    8192
 }
 
 fn default_upload_deadline_s() -> u64 {
@@ -268,11 +276,19 @@ fn default_upload_deadline_s() -> u64 {
 }
 
 fn default_detection_key_ttl_secs() -> u64 {
-    crate::detection_pool::DETECTION_KEY_TTL_SECS
+    86_400
 }
 
 fn default_omr_rayon_threads() -> usize {
     0
+}
+
+fn default_omr_window_cache_mib() -> usize {
+    1152
+}
+
+fn default_clue_dir_new_keys_per_day() -> u32 {
+    16
 }
 
 fn default_max_concurrent_stream_rpcs() -> usize {
@@ -347,7 +363,6 @@ impl Default for Config {
             trusted_proxies: Vec::new(),
             rate_limit_gc_threshold: default_rate_limit_gc_threshold(),
             max_send_peer_entries: default_max_send_peer_entries(),
-            max_detection_key_bytes: default_max_detection_key_bytes(),
             upload_budget_mib: default_upload_budget_mib(),
             max_uploads_per_ip: default_max_uploads_per_ip(),
             fhe_workers: default_fhe_workers(),
@@ -356,6 +371,8 @@ impl Default for Config {
             upload_deadline_s: default_upload_deadline_s(),
             detection_key_ttl_secs: default_detection_key_ttl_secs(),
             omr_rayon_threads: default_omr_rayon_threads(),
+            omr_window_cache_mib: default_omr_window_cache_mib(),
+            clue_dir_new_keys_per_day: default_clue_dir_new_keys_per_day(),
             max_concurrent_stream_rpcs: default_max_concurrent_stream_rpcs(),
             max_concurrent_sendtx_mib: default_max_concurrent_sendtx_mib(),
             limits: LimitsConfig::default(),
@@ -459,11 +476,10 @@ impl Config {
         if self.max_send_peer_entries == 0 {
             return Err("max_send_peer_entries must be >= 1".into());
         }
-        if self.max_detection_key_bytes == 0 {
-            return Err("max_detection_key_bytes must be >= 1".into());
-        }
-        if self.upload_budget_mib == 0 {
-            return Err("upload_budget_mib must be >= 1".into());
+        if self.upload_budget_mib < MIN_UPLOAD_BUDGET_MIB {
+            return Err(format!(
+                "upload_budget_mib must be >= {MIN_UPLOAD_BUDGET_MIB} (one session upload)"
+            ));
         }
         if self.max_uploads_per_ip == 0 {
             return Err("max_uploads_per_ip must be >= 1".into());
@@ -474,8 +490,10 @@ impl Config {
         if self.detection_pool_handles == 0 {
             return Err("detection_pool_handles must be >= 1".into());
         }
-        if self.detection_pool_mib == 0 {
-            return Err("detection_pool_mib must be >= 1".into());
+        if self.detection_pool_mib < MIN_SESSION_POOL_MIB {
+            return Err(format!(
+                "detection_pool_mib must be >= {MIN_SESSION_POOL_MIB} (one session)"
+            ));
         }
         if self.upload_deadline_s == 0 {
             return Err("upload_deadline_s must be >= 1".into());
@@ -551,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn finalize_rejects_zero_fhe_pool_knobs() {
+    fn finalize_rejects_fhe_pool_knobs_too_small_for_one_session() {
         for bad in [
             Config {
                 fhe_workers: 0,
@@ -562,7 +580,11 @@ mod tests {
                 ..Config::default()
             },
             Config {
-                detection_pool_mib: 0,
+                upload_budget_mib: MIN_UPLOAD_BUDGET_MIB - 1,
+                ..Config::default()
+            },
+            Config {
+                detection_pool_mib: MIN_SESSION_POOL_MIB - 1,
                 ..Config::default()
             },
             Config {

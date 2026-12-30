@@ -32,4 +32,4 @@ Security fixes are applied to `main` and cut as the latest `0.3.x` release. Earl
 - [Security Threat Model](docs/security-threat-model.md)
 - [Deploy Hardening](docs/deploy-hardening.md)
 - [TLS Certificate Pinning](docs/TLS_PINNING.md)
-- [UnifOMR: parameters, limits and guarantees](docs/unifomr_mvp_limits.md)
+- [UnifOMR v4: protocol, limits and guarantees](docs/unifomr-v4.md)

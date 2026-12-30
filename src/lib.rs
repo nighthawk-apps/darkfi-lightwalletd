@@ -39,21 +39,20 @@ pub mod block_processor;
 pub mod bounded_codec;
 pub mod cache;
 pub mod chain_poller;
+#[cfg(feature = "unifomr")]
 pub mod clue_ownership;
 pub mod compact_block;
 pub mod config;
 pub mod continuity;
-mod detection_pool;
 pub mod error;
+#[cfg(all(fuzzing, feature = "unifomr"))]
+pub mod fuzzing;
 pub mod limited_incoming;
-pub mod omr_detector;
-pub mod omr_envelope;
-pub mod omr_traits;
-#[cfg(feature = "unifomr")]
-pub mod pir_server;
 pub mod rate_limit;
 pub mod rpc_client;
 pub mod server;
+#[cfg(feature = "unifomr")]
+mod session_pool;
 #[cfg(feature = "unifomr")]
 pub mod unifomr;
 /// Generated protobuf types

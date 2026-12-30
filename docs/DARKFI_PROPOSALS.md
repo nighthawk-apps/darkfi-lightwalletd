@@ -38,7 +38,7 @@ recoverable by resync if lost.
 ## 4. Address / payment-key ownership proofs as a reusable primitive
 
 **Problem.** Nighthawk LWD now requires Schnorr ownership proofs for UnifOMR
-clue-PK directory registration (`DarkFi-UnifOMR-CluePK`). Similar patterns
+clue-PK directory registration (`DarkFi-UnifOMR-v4-CluePK`). Similar patterns
 will recur for any off-chain directory keyed by payment pubkey.
 
 **Recommended fix.** Export a small SDK helper:

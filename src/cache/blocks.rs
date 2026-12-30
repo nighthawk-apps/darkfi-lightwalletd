@@ -17,20 +17,23 @@ impl Cache {
         let merkle_snapshots = db.open_tree(MERKLE_SNAPSHOTS_TREE)?;
         let omr_clue_hints = db.open_tree(OMR_CLUE_HINTS_TREE)?;
         let omr_clue_hint_meta = db.open_tree(OMR_CLUE_HINT_META_TREE)?;
-        // Pre-v2 directory rows have another layout. Drop them before the v2
-        // tree is opened and counted. Wallets must register their keys again.
-        match db.drop_tree(LEGACY_OMR_CLUE_PUBKEYS_TREE) {
-            Ok(true) => info!(
-                target: "lightwalletd::cache",
-                "Dropped legacy clue-key directory tree {LEGACY_OMR_CLUE_PUBKEYS_TREE}"
-            ),
-            Ok(false) => {}
-            Err(e) => warn!(
-                target: "lightwalletd::cache",
-                "Failed to drop legacy clue-key directory tree {LEGACY_OMR_CLUE_PUBKEYS_TREE}: {e}"
-            ),
+        for tree in OLD_CLUE_DIRECTORY_TREES {
+            match db.drop_tree(tree) {
+                Ok(true) => info!(
+                    target: "lightwalletd::cache",
+                    "Dropped the clue-key directory of an earlier protocol ({tree})"
+                ),
+                Ok(false) => {}
+                Err(e) => warn!(
+                    target: "lightwalletd::cache",
+                    "Failed to drop the old clue-key directory {tree}: {e}"
+                ),
+            }
         }
-        let omr_clue_pubkeys = db.open_tree(OMR_CLUE_PUBKEYS_TREE)?;
+        #[cfg(feature = "unifomr")]
+        let clue_directory = directory::ClueDirectory::open(&db)?;
+        #[cfg(feature = "unifomr")]
+        let omr_range_counts = db.open_tree(range_counts::RANGE_COUNTS_TREE)?;
         let omr_metadata_enc = db.open_tree(OMR_METADATA_ENC_TREE)?;
         let omr_metadata_enc_meta = db.open_tree(OMR_METADATA_ENC_META_TREE)?;
         let meta = db.open_tree(META_TREE)?;
@@ -45,7 +48,10 @@ impl Cache {
             merkle_snapshots,
             omr_clue_hints,
             omr_clue_hint_meta,
-            omr_clue_pubkeys,
+            #[cfg(feature = "unifomr")]
+            clue_directory,
+            #[cfg(feature = "unifomr")]
+            omr_range_counts,
             omr_metadata_enc,
             omr_metadata_enc_meta,
             meta,
@@ -55,20 +61,11 @@ impl Cache {
                 load_failed: false,
             }),
             omr_hint_sweep_unix: AtomicU64::new(0),
-            clue_pubkey_sweep_unix: AtomicU64::new(0),
-            clue_pubkey_count: AtomicUsize::new(0),
-            clue_buckets: (0..crate::clue_ownership::CLUE_BUCKET_COUNT)
-                .map(|_| Mutex::new(ClueBucketState::default()))
-                .collect(),
             omr_tx_locks: (0..OMR_TX_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
-            max_clue_pubkey_entries: AtomicUsize::new(MAX_CLUE_PUBKEY_ENTRIES),
             omr_metadata_enc_count: AtomicUsize::new(0),
             max_omr_metadata_enc_entries: AtomicUsize::new(MAX_OMR_METADATA_ENC_ENTRIES),
             omr_clue_hints_count: AtomicUsize::new(0),
         };
-        cache
-            .clue_pubkey_count
-            .store(cache.omr_clue_pubkeys.len(), Ordering::Relaxed);
         cache.ensure_cache_format()?;
         cache.verify_tip_readable()?;
         cache.reconcile_tip_merkle()?;
@@ -100,6 +97,8 @@ impl Cache {
         self.nullifiers.clear().map_err(io)?;
         self.coins.clear().map_err(io)?;
         self.merkle_snapshots.clear().map_err(io)?;
+        #[cfg(feature = "unifomr")]
+        self.omr_range_counts.clear().map_err(io)?;
         self.meta.remove(META_TIP_HEIGHT).map_err(io)?;
         self.meta.remove(META_TIP_HASH).map_err(io)?;
         self.meta.remove(META_TIP_MERKLE_TREE).map_err(io)?;
@@ -135,7 +134,11 @@ impl Cache {
                         "Cache format {found} != {CACHE_FORMAT_VERSION}; clearing derived \
                          compact blocks so they rebuild from darkfid"
                     );
-                    self.keep_clues_of_blocks()?;
+                    if found >= FIRST_V4_CLUE_FORMAT {
+                        self.keep_clues_of_blocks()?;
+                    } else {
+                        self.clear_clue_hints()?;
+                    }
                     self.clear_derived_block_cache()?;
                     self.meta
                         .insert(META_CACHE_FORMAT, &CACHE_FORMAT_VERSION.to_be_bytes())?;
@@ -143,6 +146,15 @@ impl Cache {
                 Ok(())
             }
         }
+    }
+
+    /// Drop the pending clues and metadata of an earlier protocol.
+    fn clear_clue_hints(&self) -> Result<()> {
+        self.omr_clue_hints.clear()?;
+        self.omr_clue_hint_meta.clear()?;
+        self.omr_metadata_enc.clear()?;
+        self.omr_metadata_enc_meta.clear()?;
+        Ok(())
     }
 
     /// Put the clues of the stored blocks back into the hint trees. darkfid does
@@ -326,6 +338,10 @@ impl Cache {
                 ))
             })?,
         )?;
+
+        // The same block may come back without clues that expired since.
+        #[cfg(feature = "unifomr")]
+        self.forget_omr_range_count(block.height)?;
 
         // Store height → hash, cleaning stale reverse index when overwriting a different hash
         if let Some(old_hash) = self.block_hashes.insert(height_key, &block.hash)?
@@ -1486,79 +1502,6 @@ impl Cache {
         Ok(())
     }
 
-    /// Get notes for OMR detection in a range of heights [start, end] inclusive.
-    ///
-    /// Returns `(height, Vec<NoteForDetection>)` for **every** height in
-    /// `[start, end]`, including heights with no cached block or empty
-    /// outputs (empty `Vec`). Clients map FHE SIMD slots as `start + i`, so
-    /// omitting empty heights would desynchronize slot index from height (S19).
-    ///
-    /// PRIVACY: This method returns ALL notes in the range,
-    /// not filtered by any key. The filtering is done by the OMR detector
-    /// using the client's detection key.
-    pub fn get_encrypted_notes_range(
-        &self,
-        start: u32,
-        end: u32,
-    ) -> Result<Vec<(u32, Vec<crate::omr_detector::NoteForDetection>)>> {
-        use crate::omr_detector::NoteForDetection;
-
-        if start > end {
-            return Err(LightWalletError::InvalidBlockRange(start, end));
-        }
-        if (end as u64).saturating_sub(start as u64).saturating_add(1) > 10_000 {
-            return Err(LightWalletError::InvalidBlockRange(start, end));
-        }
-
-        let mut by_height: std::collections::BTreeMap<u32, Vec<NoteForDetection>> =
-            std::collections::BTreeMap::new();
-        let start_key = start.to_be_bytes();
-        let end_key = end.to_be_bytes();
-
-        for item in self.compact_blocks.range(start_key..=end_key) {
-            let (key, value) = item?;
-            let key_bytes: [u8; 4] = key.as_ref().try_into().map_err(|_| {
-                LightWalletError::CacheError(
-                    "Invalid key length in compact_blocks tree".to_string(),
-                )
-            })?;
-            let height = u32::from_be_bytes(key_bytes);
-            let block: CompactBlock = bincode::deserialize(&value).map_err(|e| {
-                LightWalletError::SerializationError(format!(
-                    "Failed to deserialize compact block at {height}: {e}"
-                ))
-            })?;
-
-            let notes: Vec<NoteForDetection> = block
-                .txs
-                .iter()
-                .flat_map(|tx| {
-                    tx.outputs.iter().map(|o| NoteForDetection {
-                        // Prefer omr_clue when present; skip cloning ciphertext
-                        // for UnifOMR evaluation when the clue alone is enough.
-                        encrypted_note: if o.omr_clue.is_empty() {
-                            o.encrypted_note.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        omr_clue: o.omr_clue.clone(),
-                    })
-                })
-                .collect();
-
-            by_height.insert(height, notes);
-        }
-
-        // S19: emit a slot for every height so SIMD index == height - start.
-        let span = ((end as u64).saturating_sub(start as u64).saturating_add(1)).min(10_000);
-        let mut result = Vec::with_capacity(span as usize);
-        for height in start..=end {
-            result.push((height, by_height.remove(&height).unwrap_or_default()));
-        }
-
-        Ok(result)
-    }
-
     /// Prune compact blocks, hashes, nullifiers, and coins below `min_height`.
     ///
     /// Does **not** delete Money-tree snapshots. A pruned server can still hand
@@ -1641,7 +1584,9 @@ impl Cache {
             return Ok(0);
         }
 
-        let min_height = tip_height - retention_window;
+        // Whole groups of 4,096 blocks: UnifOMR windows are chosen per group from
+        // the counts of all its ranges, so a group is kept or pruned as one.
+        let min_height = (tip_height - retention_window) / PRUNE_ALIGNMENT * PRUNE_ALIGNMENT;
         self.prune_below_height(min_height)?;
         Ok(min_height as u64) // approximate
     }

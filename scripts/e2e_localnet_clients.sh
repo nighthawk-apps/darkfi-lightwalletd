@@ -300,8 +300,9 @@ EOF
 fi
 
 export E2E_LWD="$LWD_URL"
-# Sender change notes are not in the recipient UnifOMR clue. The FFI
-# runners trial-decrypt between sends when this is set.
+# A localnet has far fewer than 2,560 messages in 4,096 blocks, so UnifOMR v4
+# has no window here and wallets read every block in full. The FFI runners
+# trial-decrypt between sends when this is set.
 export E2E_FORCE_TRIAL=1
 
 init_ffi() {
@@ -453,8 +454,7 @@ send_pair() {
     moonshine)
       local ok=0 fail=0
       for ((i=0; i<COUNT; i++)); do
-        # Own change notes are not addressed by the recipient clue, so strict
-        # UnifOMR sync never credits them. Trial-decrypt keeps the next input.
+        # Trial-decrypt, so that the change is there as the next input.
         local sent=0 out=""
         if out="$(moon_send --to "$dst_addr" --amount "$AMOUNT" --fee "$FEE" --memo "e2e-$src-$dst-$i")"; then
           sent=1
@@ -494,8 +494,8 @@ if [[ "${SKIP_IOS:-0}" != 1 ]]; then
   send_pair ios android "$AND_ADDR" || echo "PAIR_FAIL ios->android"
 fi
 
-# Notes with no UnifOMR clue are invisible to strict OMR. Moonshine --no-omr
-# sends them; Android and desktop sync with strict_omr_only false.
+# Notes with no UnifOMR clue are invisible in a UnifOMR window. Moonshine
+# --no-omr sends them; Android and desktop sync with unifomr_v4_enabled false.
 FALLBACK_COUNT="${FALLBACK_COUNT:-10}"
 echo "=== trial fallback --no-omr moonshine -> android, desktop x$FALLBACK_COUNT ==="
 no_omr_send() {

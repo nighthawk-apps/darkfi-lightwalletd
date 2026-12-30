@@ -2,7 +2,7 @@
 
 ## Why `darkfi-lightwalletd` Stays gRPC-Only (And Uses `blackhawk-mcp` on the Client Side)
 
-`darkfi-lightwalletd` exposes **only** the stateless `DarkFiLightWallet` gRPC service defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `3.0.0`) — it intentionally does **not** run a public HTTP MCP endpoint:
+`darkfi-lightwalletd` exposes **only** the stateless `DarkFiLightWallet` gRPC service defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `4.0.0`) — it intentionally does **not** run a public HTTP MCP endpoint:
 
 1. **Shielded-only privacy boundary:** `darkfi-lightwalletd` holds zero mnemonics, zero spending/viewing keys, zero decrypted balances, and zero Halo2 proof keys. All trial decryption, note state, Merkle verification, and transaction proving stay client-side inside `blackhawk`.
 2. **Tight public attack surface & Cloudflare compatibility:** Keeping the server strictly HTTP/2 gRPC preserves leaf-certificate TLS pinning, per-IP OMR/PIR/RPC rate limits, stream caps, and Cloudflare HTTP/2 gRPC proxying without opening an extra unauthenticated HTTP/SSE surface on the server.
@@ -52,7 +52,7 @@ MCP host JSON snippet (walletless network-query mode):
 
 ### Sync method
 
-Wallets opened by `blackhawk-mcp` sync by **trial decryption**, the standard method and the default: they request padded ranges of compact outputs and decrypt them locally, so this server does not learn which notes match. No server feature or registration is needed. UnifOMR is experimental, opt-in on the client (`--strict-omr-only`), and needs a server built with `--features unifomr`.
+Wallets opened by `blackhawk-mcp` sync by **trial decryption**, the standard method and the default: they request padded ranges of compact outputs and decrypt them locally, so this server does not learn which notes match. No server feature or registration is needed. UnifOMR is experimental, opt-in on the client (`--unifomr-v4`), and needs a server built with `--features unifomr`.
 
 ### Local Development Node (`http://127.0.0.1:9067`)
 
@@ -80,13 +80,13 @@ See `blackhawk`'s [`crates/blackhawk-mcp/README.md`](https://github.com/nighthaw
 
 If an agent or tool calls `DarkFiLightWallet` (`proto/lightwallet.proto`) directly instead of going through `blackhawk-mcp`:
 
-1. **Proto `3.0.0` major-version check:** Call `GetLightInfo` first and require `proto_version` major `3` (`proto_major_mismatch(server, "3.0.0") == false`). Check that `network` is `"testnet"` or `"mainnet"` (a localnet server answers `"testnet"`), and that it agrees with `chain_name` (`darkfi-testnet`, `darkfi-localnet`, `darkfi-mainnet`).
+1. **Proto `4.0.0` major-version check:** Call `GetLightInfo` first and require `proto_version` major `4` (`proto_major_mismatch(server, "4.0.0") == false`). Check `chain_name` (`darkfi-testnet`, `darkfi-localnet`, `darkfi-mainnet`); `LightInfo` has no `network` field.
 2. **Cloudflare `application/grpc` content-type rule:** Behind Cloudflare (`testnet.lightwalletd.com:443`), send `content-type: application/grpc` (not `application/grpc; charset=utf-8`, which causes Cloudflare to drop `grpc-status` trailers).
 3. **Mandatory leaf TLS pinning:** Non-loopback `https://` endpoints require 32-byte leaf DER SHA-256 pinning (supporting 1–4 concatenated pins across certificate rotations).
 4. **Core public `DarkFiLightWallet` RPCs (the 7 network tools above wrap the first subset; sync/OMR RPCs are called internally by `blackhawk`):**
    - `GetLightInfo`, `GetChainTip`, `SubscribeBlocks`
    - `GetBlock`, `GetBlockRange`, `GetCompactOutputBodies` (`omit_omr_clues: true` supported), `GetCompactOutputsByFunc`, `GetCompactDaoCalls`, `GetCompactBlocksAtHeights`
-   - `GetTransaction`, `SendTransaction`, `RegisterOmrClue` (transitional peer-bound fallback; prefer attaching `omr_clue` on `SendTransaction`)
+   - `GetTransaction`, `SendTransaction` (clues travel in `omr_clue` and `extra_omr_clues`)
    - `GetNoteCommitments`, `GetNullifiers` (padded bucket ranges), `GetTreeState` (`state_root = blake3(tree_data)`), `GetCheckpointSnapshot`
    - `LookupZkas`
-   - Optional UnifOMR (`--features unifomr`): `GetOmrCapabilities` (`"unifomr-v2"`), `RegisterDetectionKey`, `GetUnifOmrDigestFromPool`, `FetchPirMessages`, `RegisterCluePublicKey`, `GetClueKeyBucket`
+   - Optional UnifOMR (`--features unifomr`): `GetOmrCapabilities` (`"unifomr-v4"`), `GetOmrRangeCounts`, `RegisterOmrSession`, `GetOmrDigest`, `FetchCompactPir`, `RegisterCluePublicKey`, `GetClueDirectoryInfo`, `GetClueDirectorySnapshot` ([specification](unifomr-v4.md))

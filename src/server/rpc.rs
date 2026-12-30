@@ -1,5 +1,24 @@
 use super::*;
 
+/// Hand a request to the UnifOMR module, or answer UNIMPLEMENTED in a build
+/// without it.
+macro_rules! omr {
+    ($svc:ident . $method:ident ( $request:ident )) => {{
+        $svc.metrics.record_request();
+        #[cfg(feature = "unifomr")]
+        {
+            $svc.$method($request).await
+        }
+        #[cfg(not(feature = "unifomr"))]
+        {
+            let _ = $request;
+            Err(Status::unimplemented(
+                "this server was built without UnifOMR",
+            ))
+        }
+    }};
+}
+
 #[tonic::async_trait]
 impl DarkFiLightWallet for LightWalletService {
     type GetBlockRangeStream =
@@ -16,8 +35,7 @@ impl DarkFiLightWallet for LightWalletService {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
         let range = request.into_inner();
-        let (start, end) =
-            require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
+        let (start, end) = self.output_bodies_range(range.start_height, range.end_height)?;
         let stream_guard = self.acquire_stream_guard()?;
         let permit = self.acquire_block_range().await?;
         Ok(Response::new(spawn_output_bodies(
@@ -401,7 +419,7 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<proto::SendResponse>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
-        // Exact canonical peer IP for SendTransaction↔RegisterOmrClue binding
+        // Exact canonical peer IP for the first-sender binding
         // (rate limiting above uses `/64`-grouped `peer_rate_ip`).
         let peer = self.peer_ip(&request);
         let mut req = request.into_inner();
@@ -420,9 +438,7 @@ impl DarkFiLightWallet for LightWalletService {
             )));
         }
         if req.omr_clue_output_index == u32::MAX
-            && (!req.omr_clue.is_empty()
-                || !req.omr_metadata_enc.is_empty()
-                || req.data.starts_with(crate::omr_envelope::OMR_ENVELOPE_TAG))
+            && (!req.omr_clue.is_empty() || !req.omr_metadata_enc.is_empty())
         {
             return Err(Status::invalid_argument("invalid output_index"));
         }
@@ -433,29 +449,9 @@ impl DarkFiLightWallet for LightWalletService {
         {
             return Err(Status::invalid_argument("invalid output_index"));
         }
-        let (tx_data, mut omr_clue, mut metadata_enc) =
-            if req.data.starts_with(crate::omr_envelope::OMR_ENVELOPE_TAG) {
-                let env = crate::omr_envelope::parse_envelope(&req.data).ok_or_else(|| {
-                    Status::invalid_argument("malformed OMR envelope on SendTransaction")
-                })?;
-                let clue = if req.omr_clue.is_empty() && !env.fhe_clue.is_empty() {
-                    env.fhe_clue.to_vec()
-                } else {
-                    std::mem::take(&mut req.omr_clue)
-                };
-                let memo = if req.omr_metadata_enc.is_empty() && !env.omr_memo.is_empty() {
-                    env.omr_memo.to_vec()
-                } else {
-                    std::mem::take(&mut req.omr_metadata_enc)
-                };
-                (env.raw_tx.to_vec(), clue, memo)
-            } else {
-                (
-                    std::mem::take(&mut req.data),
-                    std::mem::take(&mut req.omr_clue),
-                    std::mem::take(&mut req.omr_metadata_enc),
-                )
-            };
+        let tx_data = std::mem::take(&mut req.data);
+        let mut omr_clue = std::mem::take(&mut req.omr_clue);
+        let mut metadata_enc = std::mem::take(&mut req.omr_metadata_enc);
 
         if tx_data.is_empty() {
             return Err(Status::invalid_argument("transaction data cannot be empty"));
@@ -479,7 +475,7 @@ impl DarkFiLightWallet for LightWalletService {
         // Validate primary clue, extra clues (even if primary is empty), and metadata up front.
         let primary_clue_present = !omr_clue.is_empty();
         if primary_clue_present {
-            // S12: validate on SendTransaction the same as RegisterOmrClue.
+            // S12: a clue that does not parse is never stored.
             if let Err(e) = Self::validate_omr_clue(&omr_clue) {
                 tracing::warn!(
                     target: "lightwalletd::server",
@@ -521,7 +517,7 @@ impl DarkFiLightWallet for LightWalletService {
         let mut stored_metadata_pre_broadcast = false;
 
         // Anyone can resend a transaction they saw. Only its first sender may
-        // attach data to it, as in RegisterOmrClue.
+        // attach data to it.
         let attempt = tx_hash_for_clue.and_then(|hash| self.claim_send_peer(hash, peer));
         let resent_by_other = tx_hash_for_clue.is_some() && attempt.is_none();
 
@@ -653,8 +649,8 @@ impl DarkFiLightWallet for LightWalletService {
             self.remember_sent_tx(hash, tx_data);
         }
 
-        // S12: remember which peer submitted this tx so RegisterOmrClue
-        // can be bound to the same peer when clue arrives out-of-band.
+        // S12: remember which peer submitted this tx, so that nobody else can
+        // attach clues by sending it again.
         if let Some(hash) = hash
             && !resent_by_other
         {
@@ -995,8 +991,6 @@ impl DarkFiLightWallet for LightWalletService {
             Ok(Response::new(proto::OmrCapabilities {
                 enabled: true,
                 scheme: crate::unifomr::UNIFOMR_SCHEME_NAME.to_string(),
-                false_positive_rate: 1e-7,
-                max_range_per_request: 10_000,
             }))
         }
         #[cfg(not(feature = "unifomr"))]
@@ -1004,559 +998,79 @@ impl DarkFiLightWallet for LightWalletService {
             Ok(Response::new(proto::OmrCapabilities {
                 enabled: false,
                 scheme: String::new(),
-                false_positive_rate: 0.0,
-                max_range_per_request: 0,
             }))
         }
     }
 
-    /// Register a sender-supplied UnifOMR clue for a pending transaction.
-    ///
-    /// Transitional until consensus-native `CompactOutput.omr_clue`. Validates
-    /// clue size/structure via `validate_unifomr_clue` before storing (S12). When
-    /// the tx was previously submitted via SendTransaction, Register must come
-    /// from the same peer within the bind TTL.
-    async fn register_omr_clue(
+    /// Published message counts of closed 1,024-block ranges.
+    async fn get_omr_range_counts(
         &self,
-        request: Request<proto::OmrClueRegistration>,
-    ) -> Result<Response<proto::Empty>, Status> {
-        self.metrics.record_request();
-        // Prefer clue-on-SendTransaction; standalone Register is transitional and rate-limited.
-        self.check_clue_rate_limit(&request)?;
-        let peer = self.peer_ip(&request);
-
-        let req = request.into_inner();
-        if req.tx_hash.len() != 32 {
-            return Err(Status::invalid_argument(format!(
-                "tx_hash must be 32 bytes, got {}",
-                req.tx_hash.len()
-            )));
-        }
-        if req.omr_clue.is_empty() && req.omr_metadata_enc.is_empty() {
-            return Err(Status::invalid_argument(
-                "omr_clue and omr_metadata_enc cannot both be empty",
-            ));
-        }
-        if req.omr_clue_output_index == u32::MAX {
-            return Err(Status::invalid_argument("invalid output_index"));
-        }
-        if req.omr_metadata_enc.len() > MAX_OMR_METADATA_ENC_BYTES {
-            return Err(Status::invalid_argument(format!(
-                "omr_metadata_enc too large: {} bytes (max {MAX_OMR_METADATA_ENC_BYTES})",
-                req.omr_metadata_enc.len()
-            )));
-        }
-
-        // Reject poison / oversized clues before they enter the sled hint cache (S12).
-        if !req.omr_clue.is_empty()
-            && let Err(e) = Self::validate_omr_clue(&req.omr_clue)
-        {
-            return Err(Status::invalid_argument(format!("omr_clue rejected: {e}")));
-        }
-
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&req.tx_hash);
-
-        // S12: RegisterOmrClue must follow SendTransaction from the same peer.
-        // Unbound Register (no prior Send binding) is rejected — prefer attaching
-        // the clue on SendTransaction. Mobile darkfid-broadcast fallback will
-        // warn if Register fails; SendTransaction remains the primary path.
-        if !self.send_peer_matches(&hash, peer) {
-            return Err(Status::failed_precondition(
-                "RegisterOmrClue requires a prior SendTransaction from this peer; \
-                 attach omr_clue on SendTransaction instead",
-            ));
-        }
-
-        if !req.omr_clue.is_empty() {
-            let stored = self
-                .cache
-                .store_omr_clue_hint_if_absent(&hash, req.omr_clue, Some(req.omr_clue_output_index))
-                .map_err(|e| Status::internal(format!("Failed to store OMR clue: {e}")))?;
-            if !stored {
-                // S3: first-writer-wins per output index — do not overwrite.
-                tracing::info!(
-                    target: "lightwalletd::server",
-                    "OMR clue already present for RegisterOmrClue output {}; first-writer-wins",
-                    req.omr_clue_output_index
-                );
-            }
-        }
-
-        if !req.omr_metadata_enc.is_empty() {
-            let stored = self
-                .cache
-                .store_omr_metadata_enc_if_absent(
-                    &hash,
-                    req.omr_metadata_enc,
-                    Some(req.omr_clue_output_index),
-                )
-                .map_err(|e| Status::internal(format!("Failed to store OMR metadata_enc: {e}")))?;
-            if !stored {
-                tracing::info!(
-                    target: "lightwalletd::server",
-                    "OMR metadata_enc already present for RegisterOmrClue; first-writer-wins"
-                );
-            }
-        }
-
-        Ok(Response::new(proto::Empty {}))
+        request: Request<proto::OmrRangeCountsRequest>,
+    ) -> Result<Response<proto::OmrRangeCounts>, Status> {
+        omr!(self.omr_range_counts(request))
     }
 
-    async fn register_detection_key(
+    /// Store the uploaded detection and evaluation keys under a new handle.
+    async fn register_omr_session(
         &self,
-        request: Request<tonic::Streaming<proto::DetectionKeyChunk>>,
-    ) -> Result<Response<proto::DetectionKeyHandle>, Status> {
-        self.metrics.record_request();
-        #[cfg(not(feature = "unifomr"))]
-        {
-            let _ = request;
-            return Err(Status::unimplemented(
-                "UnifOMR requires the unifomr feature",
-            ));
-        }
-        #[cfg(feature = "unifomr")]
-        {
-            let peer = self.peer_rate_ip(&request);
-            let slot = self.begin_detection_key_upload(peer)?;
-            let _stream_guard = self.acquire_stream_guard()?;
-            let upload = self
-                .read_detection_key_upload(request.into_inner(), peer, slot)
-                .await?;
-            let _reservation = upload.reservation;
-            let network_byte = self.network_byte;
-            let max_key_bytes = self.max_detection_key_bytes;
-            let max_total_bytes = self.max_detection_keys_total_bytes;
-            if upload.keys.iter().any(|k| k.len() > max_key_bytes) {
-                return Err(Status::invalid_argument(
-                    "detection key exceeds the per-key size cap",
-                ));
-            }
-            let raw_bytes: usize = upload.keys.iter().map(|k| k.len()).sum();
-            let estimated_parsed_bytes = (upload.keys.len() as u64)
-                .saturating_mul(detection_pool::ESTIMATED_PARSED_KEY_BYTES);
-            self.pool_lock()?
-                .can_accept_parsed_bytes(
-                    raw_bytes,
-                    estimated_parsed_bytes,
-                    max_total_bytes,
-                    detection_pool::unix_now(),
-                )
-                .map_err(|e| match e {
-                    PoolReject::Full => Status::resource_exhausted("detection key pool is full"),
-                    PoolReject::TooLarge => {
-                        Status::invalid_argument("detection key exceeds the size cap")
-                    }
-                    PoolReject::Empty => Status::invalid_argument("empty detection key"),
-                })?;
-            let permit = self.acquire_fhe_permit().await?;
-            let keys = upload.keys;
-            let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
-            // Parse once off the async runtime and retain parsed NTT polynomials
-            // so GetUnifOmrDigestFromPool skips parsing (~64 MiB parsed RAM vs 30 MiB wire repeat).
-            let parsed_keys = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let detector = crate::unifomr::UnifOmrDetector::new(network_byte)
-                    .map_err(|e| e.to_string())?;
-                fhe_pool.install(|| {
-                    let mut out = Vec::with_capacity(keys.len());
-                    for key in &keys {
-                        let (net, parsed) =
-                            crate::unifomr::parse_detection_key(key, &detector.params)?;
-                        if net != network_byte {
-                            return Err(
-                                "detection key network does not match this server".to_string()
-                            );
-                        }
-                        out.push(Arc::new(parsed));
-                    }
-                    Ok::<_, String>(out)
-                })
-            })
-            .await
-            .map_err(|e| Status::internal(format!("UnifOMR worker join error: {e}")))?
-            .map_err(|e| Status::invalid_argument(format!("detection key: {e}")))?;
-
-            let now = detection_pool::unix_now();
-            let expires_unix = detection_pool::expiry_from_ttl(now, self.detection_key_ttl_secs);
-            let pooled = PooledDetectionKey {
-                keys: Vec::new(),
-                parsed_keys,
-                network_byte,
-                expires_unix,
-                byte_length: raw_bytes,
-            };
-            let handle = self
-                .pool_lock()?
-                .insert_for_peer(peer, pooled, max_total_bytes, now)
-                .map_err(|e| match e {
-                    PoolReject::Full => Status::resource_exhausted("detection key pool is full"),
-                    PoolReject::TooLarge => {
-                        Status::invalid_argument("detection key exceeds the size cap")
-                    }
-                    PoolReject::Empty => Status::invalid_argument("empty detection key"),
-                })?;
-            Ok(Response::new(proto::DetectionKeyHandle {
-                handle: handle.to_vec(),
-                expires_unix,
-            }))
-        }
+        request: Request<tonic::Streaming<proto::OmrSessionKeyChunk>>,
+    ) -> Result<Response<proto::OmrSessionHandle>, Status> {
+        omr!(self.omr_register_session(request))
     }
 
-    async fn get_unif_omr_digest_from_pool(
+    /// Round 1: the encrypted digest of one published window.
+    async fn get_omr_digest(
         &self,
-        request: Request<proto::PoolDigestRequest>,
+        request: Request<proto::OmrDigestRequest>,
     ) -> Result<Response<proto::OmrDigestResponse>, Status> {
-        self.metrics.record_request();
-        #[cfg(not(feature = "unifomr"))]
-        {
-            let _ = request;
-            return Err(Status::unimplemented(
-                "UnifOMR requires the unifomr feature",
-            ));
-        }
-        #[cfg(feature = "unifomr")]
-        {
-            let peer = self.peer_rate_ip(&request);
-            // Rate-limit before handle validation or sled reads (tip/range check).
-            self.check_omr_rate_limit(peer, 1)?;
-            let req = request.into_inner();
-            if req.handle.len() != 32 {
-                return Err(Status::invalid_argument(
-                    "detection key handle must be 32 bytes",
-                ));
-            }
-            let mut handle = [0u8; 32];
-            handle.copy_from_slice(&req.handle);
-            // An unpadded range would publish the scan cursor. Refuse it
-            // before any pool lookup or FHE work.
-            require_padded_block_range(&self.cache, req.start_height, req.end_height)?;
-            let pooled = {
-                let mut pool = self.pool_lock()?;
-                pool.lookup(&handle, detection_pool::unix_now())
-            };
-            let Some(pooled) = pooled else {
-                return Err(Status::not_found(
-                    "detection key handle not found or expired",
-                ));
-            };
-            if pooled.network_byte != self.network_byte {
-                return Err(Status::invalid_argument(
-                    "detection key network does not match this server",
-                ));
-            }
-            let extra = (pooled.parsed_keys.len() as u32).saturating_sub(1);
-            if extra > 0 {
-                self.check_omr_rate_limit(peer, extra)?;
-            }
-            let permit = self.acquire_fhe_permit().await?;
-            let response = self
-                .evaluate_parsed_keys(pooled.parsed_keys, req.start_height, req.end_height, permit)
-                .await?;
-            Ok(Response::new(response))
-        }
+        omr!(self.omr_digest(request))
     }
 
-    type FetchPirMessagesStream =
-        tokio_stream::wrappers::ReceiverStream<Result<proto::PirMessagesChunk, Status>>;
-
-    /// Round 2: fixed-shape PIR over the digest window's messages. Always
-    /// streams exactly `PIR_MESSAGE_LIMBS` limbs, so the response does not
-    /// depend on what (or whether) the client selected.
-    ///
-    /// The range must be the padded bucket Round 1 evaluated. Queries are
-    /// shape-checked and parsed before any block is read, and the window is
-    /// read as PIR entries only: Round 2 never BFV-prepares clues and never
-    /// inserts into the Round-1 clue-window cache. A non-empty
-    /// `expected_end_hash` must match the window's end block, else ABORTED.
-    async fn fetch_pir_messages(
+    /// Round 2: 24 bucket ciphertexts, whatever the request selects.
+    async fn fetch_compact_pir(
         &self,
-        request: Request<proto::PirMessagesRequest>,
-    ) -> Result<Response<Self::FetchPirMessagesStream>, Status> {
-        self.metrics.record_request();
-        #[cfg(not(feature = "unifomr"))]
-        {
-            let _ = request;
-            return Err(Status::unimplemented(
-                "UnifOMR PIR requires the unifomr feature",
-            ));
-        }
-        #[cfg(feature = "unifomr")]
-        {
-            const STREAM_BATCH_LIMBS: usize = 32;
-            const MAX_PIR_STREAM_DURATION: Duration = Duration::from_secs(300);
-            let limbs = crate::unifomr::PIR_MESSAGE_LIMBS;
-
-            let peer = self.peer_rate_ip(&request);
-            self.check_pir_rate_limit(peer)?;
-            let req = request.into_inner();
-            let (start, end) =
-                require_padded_block_range(&self.cache, req.start_height, req.end_height)?;
-            let expected_end_hash = parse_expected_end_hash(&req.expected_end_hash)?;
-            check_pir_query_shape(&req.query_ciphertexts)?;
-            let stripes = req.query_ciphertexts.len();
-            // Charge the whole fixed-size retrieval up front.
-            let rate_cost = ((limbs * stripes) as u32).div_ceil(8).max(1);
-            if rate_cost > 1 {
-                self.check_pir_rate_limit_n(peer, rate_cost - 1)?;
-            }
-            let stream_guard = self.acquire_stream_guard()?;
-            let pir_slot = self.begin_pir(peer)?;
-
-            let parse_permit = self.acquire_pir_permit().await?;
-            let cache = Arc::clone(&self.cache);
-            let clue_windows = Arc::clone(&self.clue_windows);
-            let pir_windows = Arc::clone(&self.pir_windows);
-            let fhe_pool = Arc::clone(&self.fhe_rayon_pool);
-            let metrics = Arc::clone(&self.metrics);
-            let pir_permits = Arc::clone(&self.pir_permits);
-            let queries = req.query_ciphertexts;
-
-            let (payloads, server, parsed) = tokio::task::spawn_blocking({
-                let fhe_pool = Arc::clone(&fhe_pool);
-                move || {
-                    let _permit = parse_permit;
-                    // Parse first: a malformed query costs no block reads and
-                    // no cache slot.
-                    let server = crate::pir_server::BatchPirServer::with_unifomr_params()
-                        .map_err(|e| Box::new(Status::internal(format!("PIR init error: {e}"))))?;
-                    let parsed = fhe_pool
-                        .install(|| server.parse_queries(&queries))
-                        .map_err(|e| {
-                            Box::new(Status::invalid_argument(format!("PIR query error: {e}")))
-                        })?;
-                    drop(queries);
-                    // The same window the digest evaluated, so slots line up.
-                    let (eval_end, _) =
-                        digest_evaluable_end(&cache, start, end).map_err(Box::new)?;
-                    let Some(eval_end) = eval_end else {
-                        return Err(Box::new(Status::invalid_argument(
-                            "PIR window has no messages",
-                        )));
-                    };
-                    let end_hash = cache
-                        .get_block_hash(eval_end)
-                        .map_err(|e| Box::new(cache_status(e)))?
-                        .ok_or_else(|| {
-                            Box::new(Status::aborted("PIR window end block is missing; retry"))
-                        })?;
-                    if expected_end_hash.is_some_and(|expected| expected != end_hash) {
-                        return Err(Box::new(Status::aborted(
-                            "chain changed since the digest; request the window's digest again",
-                        )));
-                    }
-                    let payloads = Self::pir_window_payloads(
-                        &cache,
-                        &clue_windows,
-                        &pir_windows,
-                        start,
-                        eval_end,
-                        end_hash,
-                    )
-                    .map_err(Box::new)?;
-                    let expected = crate::unifomr::message_stripes(payloads.len())
-                        .map_err(|e| Box::new(Status::invalid_argument(e.to_string())))?;
-                    if payloads.is_empty() || parsed.len() != expected {
-                        return Err(Box::new(Status::invalid_argument(format!(
-                            "window has {} messages: expected {expected} stripe queries, got {}",
-                            payloads.len(),
-                            parsed.len()
-                        ))));
-                    }
-                    Ok::<_, Box<Status>>((payloads, Arc::new(server), Arc::new(parsed)))
-                }
-            })
-            .await
-            .map_err(|e| Status::internal(format!("PIR worker join error: {e}")))?
-            .map_err(|e| *e)?;
-
-            let (tx, rx) = tokio::sync::mpsc::channel(64);
-            tokio::spawn(async move {
-                let _pir_slot = pir_slot;
-                let _stream_guard = stream_guard;
-                let started = Instant::now();
-                let stream_deadline = tokio::time::Instant::now() + MAX_PIR_STREAM_DURATION;
-                let message_count = payloads.len();
-                let mut batch_start = 0usize;
-                while batch_start < limbs {
-                    if tx.is_closed() {
-                        return;
-                    }
-                    if tokio::time::Instant::now() >= stream_deadline {
-                        let _ = send_stream(
-                            &tx,
-                            Err(Status::deadline_exceeded("PIR stream exceeded deadline")),
-                        )
-                        .await;
-                        return;
-                    }
-                    let batch_end = (batch_start + STREAM_BATCH_LIMBS).min(limbs);
-                    let batch_permit = match tokio::time::timeout(
-                        FHE_PERMIT_WAIT,
-                        Arc::clone(&pir_permits).acquire_owned(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(p)) => p,
-                        _ => {
-                            let _ = send_stream(
-                                &tx,
-                                Err(Status::unavailable("timed out waiting for a PIR worker")),
-                            )
-                            .await;
-                            return;
-                        }
-                    };
-                    let payloads = Arc::clone(&payloads);
-                    let server = Arc::clone(&server);
-                    let parsed = Arc::clone(&parsed);
-                    let fhe_pool = Arc::clone(&fhe_pool);
-                    let rows = tokio::task::spawn_blocking(move || {
-                        let _permit = batch_permit;
-                        let limb_dbs: Vec<Vec<u64>> = (batch_start..batch_end)
-                            .map(|idx| crate::pir_server::limb_column(&payloads, idx))
-                            .collect();
-                        fhe_pool.install(|| {
-                            server.evaluate_parsed_limb_range(&parsed, &limb_dbs, message_count)
-                        })
-                    })
-                    .await;
-                    let rows = match rows {
-                        Ok(Ok(rows)) => rows,
-                        Ok(Err(e)) => {
-                            let status = Status::invalid_argument(format!("PIR evaluation: {e}"));
-                            let _ = send_stream(&tx, Err(status)).await;
-                            return;
-                        }
-                        Err(e) => {
-                            let status = Status::internal(format!("PIR worker join error: {e}"));
-                            let _ = send_stream(&tx, Err(status)).await;
-                            return;
-                        }
-                    };
-                    for (offset, payload_ciphertexts) in rows.into_iter().enumerate() {
-                        let chunk = proto::PirMessagesChunk {
-                            limb_index: (batch_start + offset) as u32,
-                            payload_ciphertexts,
-                        };
-                        if !send_stream(&tx, Ok(chunk)).await {
-                            return;
-                        }
-                    }
-                    batch_start = batch_end;
-                }
-                metrics.record_pir(limbs, started.elapsed().as_millis() as u64);
-            });
-            Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-                rx,
-            )))
-        }
+        request: Request<proto::CompactPirRequest>,
+    ) -> Result<Response<proto::CompactPirResponse>, Status> {
+        omr!(self.omr_fetch_pir(request))
     }
 
-    /// Register a recipient-signed UnifOMR clue public key in the directory.
-    ///
-    /// Only `unifomr` builds keep a directory; others answer UNIMPLEMENTED
-    /// without storing anything. The key must be an exact-length UnifOMR
-    /// public key, signed by the payment key for this network.
+    /// Publish a recipient-signed clue public key in the directory.
     async fn register_clue_public_key(
         &self,
         request: Request<proto::CluePublicKeyRegistration>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.metrics.record_request();
-        #[cfg(not(feature = "unifomr"))]
-        {
-            let _ = request;
-            return Err(Status::unimplemented(
-                "UnifOMR clue directory requires the unifomr feature",
-            ));
-        }
-        #[cfg(feature = "unifomr")]
-        {
-            self.check_clue_rate_limit(&request)?;
-            let req = request.into_inner();
-            let pk = <[u8; 32]>::try_from(req.payment_pubkey.as_slice())
-                .map_err(|_| Status::invalid_argument("payment_pubkey must be 32 bytes"))?;
-            if req.clue_public_key.len() != crate::unifomr::CLUE_PK_WIRE_LEN {
-                return Err(Status::invalid_argument(format!(
-                    "clue_public_key must be {} bytes, got {}",
-                    crate::unifomr::CLUE_PK_WIRE_LEN,
-                    req.clue_public_key.len()
-                )));
-            }
-            if req.ownership_proof.is_empty() {
-                return Err(Status::invalid_argument("ownership_proof required"));
-            }
-            if req.ownership_proof.len() > MAX_OWNERSHIP_PROOF_BYTES {
-                return Err(Status::invalid_argument(format!(
-                    "ownership_proof too large: {} bytes (max {MAX_OWNERSHIP_PROOF_BYTES})",
-                    req.ownership_proof.len()
-                )));
-            }
-            // The ownership proof binds this server's network byte (no
-            // cross-network replay) and the client's monotonic key_version
-            // (no stale-registration replay). key_version 0 is refused.
-            crate::clue_ownership::verify_clue_pk_ownership(
-                self.network_byte,
-                req.key_version,
-                &pk,
-                &req.clue_public_key,
-                &req.ownership_proof,
-            )
-            .map_err(Status::invalid_argument)?;
-            crate::unifomr::deserialize_public_key(&req.clue_public_key).map_err(|e| {
-                Status::invalid_argument(format!("invalid UnifOMR clue public key: {e}"))
-            })?;
-            self.cache
-                .store_clue_public_key(
-                    &pk,
-                    &req.clue_public_key,
-                    req.key_version,
-                    &req.ownership_proof,
-                )
-                .map_err(|e| match e {
-                    ClueStoreError::Rejected(msg) => {
-                        Status::invalid_argument(format!("Failed to store clue pk: {msg}"))
-                    }
-                    ClueStoreError::Exhausted(msg) => Status::resource_exhausted(msg),
-                    ClueStoreError::Cache(e) => cache_status(e),
-                })?;
-            Ok(Response::new(proto::Empty {}))
-        }
+        omr!(self.omr_register_clue_key(request))
     }
 
-    async fn get_clue_key_bucket(
+    /// How to read the clue-key directory, and its current content hash.
+    async fn get_clue_directory_info(
         &self,
-        request: Request<proto::ClueKeyBucketRequest>,
-    ) -> Result<Response<proto::ClueKeyBucket>, Status> {
-        self.metrics.record_request();
-        // Read-only directory lookup uses its own fixed 60/min per-peer limiter,
-        // keeping write registrations (`RegisterCluePublicKey` / `RegisterOmrClue`)
-        // isolated in `clue_rate_limiter` while capping bucket-scrape bandwidth
-        // even if `rpc_rate_limit_per_min` is raised or set to 0.
-        self.check_clue_read_rate_limit(&request)?;
-        let bucket = request.into_inner().bucket;
-        if bucket >= crate::clue_ownership::CLUE_BUCKET_COUNT {
-            return Err(Status::invalid_argument(format!(
-                "bucket {bucket} out of range (0..{})",
-                crate::clue_ownership::CLUE_BUCKET_COUNT
-            )));
+        request: Request<proto::Empty>,
+    ) -> Result<Response<proto::ClueDirectoryInfo>, Status> {
+        omr!(self.omr_directory_info(request))
+    }
+
+    /// The whole clue-key directory.
+    async fn get_clue_directory_snapshot(
+        &self,
+        request: Request<proto::Empty>,
+    ) -> Result<Response<proto::ClueDirectorySnapshot>, Status> {
+        omr!(self.omr_directory_snapshot(request))
+    }
+}
+
+impl LightWalletService {
+    /// A padded bucket, or a run of blocks that the published UnifOMR counts
+    /// leave to a full download.
+    #[allow(clippy::result_large_err)]
+    fn output_bodies_range(&self, start: u32, end: u32) -> Result<(u32, u32), Status> {
+        let padded = require_padded_block_range(&self.cache, start, end);
+        #[cfg(feature = "unifomr")]
+        if padded.is_err()
+            && super::omr::is_published_full_segment(&self.omr, &self.cache, start, end)
+        {
+            return Ok((start, end));
         }
-        let entries = self
-            .cache
-            .list_clue_bucket(bucket)
-            .map_err(cache_status)?
-            .into_iter()
-            .map(
-                |(payment_pubkey, key_version, ownership_proof, clue_public_key)| {
-                    proto::ClueKeyEntry {
-                        payment_pubkey: payment_pubkey.to_vec(),
-                        clue_public_key,
-                        key_version,
-                        ownership_proof,
-                    }
-                },
-            )
-            .collect();
-        Ok(Response::new(proto::ClueKeyBucket { entries }))
+        padded
     }
 }

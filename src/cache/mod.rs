@@ -45,7 +45,13 @@ use crate::{
 };
 
 mod blocks;
+#[cfg(feature = "unifomr")]
+mod directory;
 mod omr;
+#[cfg(feature = "unifomr")]
+mod range_counts;
+#[cfg(feature = "unifomr")]
+pub use directory::{CLUE_KEY_STALE_SECS, ClueStoreError, DirectorySnapshot};
 #[allow(unused_imports)]
 use omr::*;
 #[cfg(test)]
@@ -65,90 +71,31 @@ pub(super) const COINS_TREE: &str = "lightwalletd_coins";
 pub(super) const MERKLE_SNAPSHOTS_TREE: &str = "lightwalletd_merkle_snapshots";
 pub(super) const OMR_CLUE_HINTS_TREE: &str = "lightwalletd_omr_clue_hints";
 pub(super) const OMR_CLUE_HINT_META_TREE: &str = "lightwalletd_omr_clue_hint_meta";
-/// `bucket (u16 BE) || payment_pubkey` → registration. The bucket prefix lets
-/// GetClueKeyBucket list one bucket with a prefix scan.
-pub(super) const OMR_CLUE_PUBKEYS_TREE: &str = "lightwalletd_omr_clue_key_buckets_v2";
-/// Clue-key directory rows from v0.3.21 and earlier, with a 12-byte header and
-/// no magic prefix. [`Cache::new`] drops this tree on open.
-pub(super) const LEGACY_OMR_CLUE_PUBKEYS_TREE: &str = "lightwalletd_omr_clue_key_buckets";
+/// Clue-key directories of earlier protocol versions. [`Cache::new`] drops
+/// these trees: their keys belong to schemes that no wallet speaks any more.
+pub(super) const OLD_CLUE_DIRECTORY_TREES: [&str; 2] = [
+    "lightwalletd_omr_clue_key_buckets",
+    "lightwalletd_omr_clue_key_buckets_v2",
+];
 pub(super) const OMR_METADATA_ENC_TREE: &str = "lightwalletd_omr_metadata_enc";
 pub(super) const OMR_METADATA_ENC_META_TREE: &str = "lightwalletd_omr_metadata_enc_meta";
-
-/// Stored clue public key registry entry: `(key_version, ownership_proof, clue_pk)`.
-pub type CluePublicKeyEntry = (u64, Vec<u8>, Vec<u8>);
-
-/// One directory row: `(payment_pubkey, key_version, ownership_proof, clue_pk)`.
-pub type ClueBucketEntry = ([u8; 32], u64, Vec<u8>, Vec<u8>);
-
-/// Hard cap on registered entries in `omr_clue_pubkeys` to bound sled disk growth.
-pub const MAX_CLUE_PUBKEY_ENTRIES: usize = 100_000;
-
-/// A clue-key registration not refreshed for this long is stale.
-///
-/// When a new payment key finds its bucket (or the whole directory) full, the
-/// least recently refreshed entry of that bucket is evicted if it is stale.
-/// Fresher entries are never evicted: the registration fails as full instead.
-/// Payment keys are free to generate, so without eviction a bucket filled once
-/// would refuse every later recipient in it for good.
-pub const CLUE_KEY_STALE_SECS: u64 = 7 * 86_400;
-
-/// Minimum interval between full cross-bucket stale clue-pubkey sweeps.
-pub const CLUE_PUBKEY_SWEEP_SECS: u64 = 60;
 
 /// Sharded per-`tx_hash` mutex count for serializing OMR clue-hint and
 /// encrypted-metadata mutations together with their TTL meta trees.
 pub(super) const OMR_TX_LOCK_SHARDS: usize = 64;
 
-/// New payment keys one directory bucket admits per
-/// [`CLUE_BUCKET_RATE_WINDOW_SECS`]. Refreshes and key rotations of an
-/// already registered payment key are not counted. Filling an empty bucket
-/// takes at least 1024 / 64 windows (16 hours).
-pub const CLUE_BUCKET_NEW_KEYS_PER_WINDOW: u32 = 64;
-
-/// Length of the per-bucket new-key window.
-pub const CLUE_BUCKET_RATE_WINDOW_SECS: u64 = 3_600;
-
-/// Why [`Cache::store_clue_public_key`] did not store a registration.
-#[derive(Debug, thiserror::Error)]
-pub enum ClueStoreError {
-    /// Malformed, stale, or conflicting registration.
-    #[error("{0}")]
-    Rejected(String),
-    /// No room: the bucket or the directory is full of fresh entries, or the
-    /// bucket's new-key budget for this window is spent.
-    #[error("{0}")]
-    Exhausted(&'static str),
-    /// Storage failure.
-    #[error(transparent)]
-    Cache(#[from] LightWalletError),
-}
-
-impl From<sled::Error> for ClueStoreError {
-    fn from(e: sled::Error) -> Self {
-        Self::Cache(e.into())
-    }
-}
-
-/// New-key admission for one clue-directory bucket. Its mutex also
-/// serializes every write to the bucket.
-#[derive(Default)]
-pub(super) struct ClueBucketState {
-    /// Unix seconds the current new-key window started.
-    pub(super) window_start: u64,
-    /// New payment keys admitted in the current window.
-    pub(super) new_keys: u32,
-}
-
-/// Hard cap on pending `omr_metadata_enc` rows. Same order as
-/// [`MAX_CLUE_PUBKEY_ENTRIES`]. A new tx hash is refused when the registry is
-/// full; an existing hash may still be replaced.
+/// Hard cap on pending `omr_metadata_enc` rows. A new tx hash is refused when
+/// the registry is full; an existing hash may still be replaced.
 pub const MAX_OMR_METADATA_ENC_ENTRIES: usize = 100_000;
 
 /// On-disk cache layout version. Bump when compact-block bincode, a stored DAO
 /// payload or tree names change incompatibly. A new store is stamped with it; a mismatch
 /// clears derived block rows so the poller rebuilds them from darkfid (clue
 /// keys are kept).
-pub(super) const CACHE_FORMAT_VERSION: u32 = 3;
+pub(super) const CACHE_FORMAT_VERSION: u32 = 4;
+/// First layout whose clues are UnifOMR v4 clues. The clues of older blocks are
+/// not carried over: no v4 wallet can use them.
+pub(super) const FIRST_V4_CLUE_FORMAT: u32 = 4;
 
 /// OMR clue hints expire this many seconds after they were stored (S21).
 ///
@@ -183,6 +130,9 @@ pub(super) const TIP_TREE_CHECKPOINTS: usize = 100;
 /// the tip is not itself a 1024 boundary).
 pub const MERKLE_SNAPSHOT_INTERVAL: u32 = 1024;
 
+/// Retention pruning removes blocks in multiples of this height.
+pub(crate) const PRUNE_ALIGNMENT: u32 = 4096;
+
 /// In-memory tip Money tree. `height` is the block this tree already includes.
 pub(super) struct LiveTipTree {
     pub(super) height: Option<u32>,
@@ -212,10 +162,12 @@ pub struct Cache {
     pub(super) omr_clue_hints: sled::Tree,
     /// Parallel tree: tx_hash → u64 LE unix timestamp when the hint was stored (S21).
     pub(super) omr_clue_hint_meta: sled::Tree,
-    /// UnifOMR clue-key directory: `bucket (u16 BE) || payment_pubkey` →
-    /// `"CLD2" || key_version u64 LE || refreshed_unix u64 LE ||
-    /// proof_len u32 LE || ownership_proof || clue_pk`.
-    pub(super) omr_clue_pubkeys: sled::Tree,
+    /// UnifOMR clue-key directory.
+    #[cfg(feature = "unifomr")]
+    clue_directory: directory::ClueDirectory,
+    /// Message counts of closed ranges, computed from the stored blocks.
+    #[cfg(feature = "unifomr")]
+    pub(super) omr_range_counts: sled::Tree,
     /// Pending recipient-encrypted OMR metadata: tx_hash (32) → [output_index:u32 LE] || enc_bytes
     pub(super) omr_metadata_enc: sled::Tree,
     /// Parallel tree: tx_hash → u64 LE unix timestamp when `omr_metadata_enc` was stored.
@@ -227,19 +179,10 @@ pub struct Cache {
     pub(super) tip_tree: Mutex<LiveTipTree>,
     /// Unix seconds of the last full OMR clue-hint meta scan.
     pub(super) omr_hint_sweep_unix: AtomicU64,
-    /// Unix seconds of the last full cross-bucket stale clue-pubkey sweep.
-    pub(super) clue_pubkey_sweep_unix: AtomicU64,
-    /// Live entry count in `omr_clue_pubkeys` (avoids O(N) sled scans on insert).
-    pub(super) clue_pubkey_count: AtomicUsize,
-    /// One lock per clue-directory bucket, indexed by bucket number. Held for
-    /// the whole check, eviction, and insert of a registration.
-    pub(super) clue_buckets: Box<[Mutex<ClueBucketState>]>,
     /// Sharded per-`tx_hash` locks serializing `omr_clue_hints` /
     /// `omr_clue_hint_meta` and `omr_metadata_enc` / `omr_metadata_enc_meta`
     /// mutations, reads-with-expiry, and sweeps so data and TTL rows never race.
     pub(super) omr_tx_locks: Box<[Mutex<()>]>,
-    /// Maximum number of distinct payment pubkeys permitted in `omr_clue_pubkeys`.
-    pub(super) max_clue_pubkey_entries: AtomicUsize,
     /// Approximate live entry count in `omr_metadata_enc`.
     pub(super) omr_metadata_enc_count: AtomicUsize,
     /// Maximum number of distinct tx hashes permitted in `omr_metadata_enc`.

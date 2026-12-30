@@ -5,7 +5,8 @@ Checks every tracked Markdown file (except the changelog):
 
 - links to other files in the repository point at something that exists;
 - the versions, protocol number and pins in FACTS match the source they come from;
-- the phrases in STALE, which describe things that are gone, do not come back.
+- the phrases in STALE, which describe things that are gone, do not come back;
+- both CI workflows use the same blackhawk commit.
 """
 
 import pathlib
@@ -41,16 +42,24 @@ FACTS = [
     ("DarkFi pin", PIN[:9], r"(?:pin|testnet`) \(?`([0-9a-f]{9})`"),
 ]
 STALE = [
-    (r"UnifOMR v2", "the protocol is UnifOMR v3; only the wire name `unifomr-v2` keeps the 2"),
+    (r"UnifOMR v[23]|unifomr-v[23]", "the protocol is UnifOMR v4 (`unifomr-v4`)"),
+    (r"RegisterDetectionKey|GetUnifOmrDigestFromPool|FetchPirMessages|RegisterOmrClue|GetClueKeyBucket",
+     "the call is not in proto 4.0.0"),
+    (r"unifomr_mvp_limits", "the reference is `docs/unifomr-v4.md`"),
+    (r"--strict-omr-only|strict_omr_only|setStrictOmrOnly", "the flag/setting is --unifomr-v4 / unifomr_v4_enabled"),
+    (r"max_detection_key_bytes", "the setting is gone: a session upload has one valid size"),
     (r"darkfi[-_]mobile[-_]ffi(?!-(?:android|ios)\.sh)", "the crate is `blackhawk`"),
     (r"ngrok", "the public server is behind a Cloudflare tunnel"),
     (r"directory_attest_pubkey|decoy PKs?", "clue-key entries are signed by the recipient"),
-    (r"[Ss]upplemental trial", "UnifOMR never falls back to trial decryption"),
+    (r"[Ss]upplemental trial", "a UnifOMR window is never trial-decrypted as well; quiet ranges are downloaded in full"),
 ]
 
 
 def main():
     errors = []
+    pins = {read(f".github/workflows/{name}.yml", r"BLACKHAWK_PIN: (\w+)") for name in ("ci", "fuzz")}
+    if len(pins) != 1:
+        errors.append(f"ci.yml and fuzz.yml use different blackhawk commits: {sorted(pins)}")
     files = subprocess.run(
         ["git", "-C", ROOT, "ls-files", "--cached", "--others", "--exclude-standard", "*.md"],
         capture_output=True, text=True, check=True,

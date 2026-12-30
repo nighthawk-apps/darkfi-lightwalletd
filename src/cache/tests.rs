@@ -26,7 +26,7 @@ fn retry_on_sled_lock<T, E: std::fmt::Display>(
     panic!("sled lock not released for {path}: {last:?}");
 }
 
-fn reopen_cache(path: &str) -> Cache {
+pub(super) fn reopen_cache(path: &str) -> Cache {
     retry_on_sled_lock(path, || Cache::new(path))
 }
 
@@ -190,49 +190,6 @@ fn tip_fetched_unix_round_trips() {
     assert_eq!(cache.tip_fetched_unix().unwrap(), 0);
     cache.set_tip_fetched_unix(1_700_000_000).unwrap();
     assert_eq!(cache.tip_fetched_unix().unwrap(), 1_700_000_000);
-}
-
-#[test]
-fn test_notes_range_includes_empty_heights() {
-    // S19: empty / missing heights must still occupy a slot.
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-
-    cache.insert_compact_block(&make_test_block(10)).unwrap();
-    cache.insert_compact_block(&make_empty_block(11)).unwrap();
-    cache.insert_compact_block(&make_test_block(12)).unwrap();
-
-    let notes = cache.get_encrypted_notes_range(10, 13).unwrap();
-    assert_eq!(notes.len(), 4);
-    assert_eq!(notes[0].0, 10);
-    assert_eq!(notes[0].1.len(), 1);
-    assert_eq!(notes[1].0, 11);
-    assert!(notes[1].1.is_empty());
-    assert_eq!(notes[2].0, 12);
-    assert_eq!(notes[2].1.len(), 1);
-    assert_eq!(notes[3].0, 13);
-    assert!(notes[3].1.is_empty());
-}
-
-#[test]
-fn test_notes_range_skips_ciphertext_when_clue_present() {
-    // P2: detector path only needs encrypted_note when omr_clue is empty.
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-
-    let mut with_clue = make_test_block(20);
-    with_clue.txs[0].outputs[0].omr_clue = vec![0x11; 16];
-    let mut no_clue = make_test_block(21);
-    no_clue.txs[0].outputs[0].omr_clue.clear();
-
-    cache.insert_compact_block(&with_clue).unwrap();
-    cache.insert_compact_block(&no_clue).unwrap();
-
-    let notes = cache.get_encrypted_notes_range(20, 21).unwrap();
-    assert!(notes[0].1[0].encrypted_note.is_empty());
-    assert!(!notes[0].1[0].omr_clue.is_empty());
-    assert!(!notes[1].1[0].encrypted_note.is_empty());
-    assert!(notes[1].1[0].omr_clue.is_empty());
 }
 
 #[test]
@@ -490,23 +447,33 @@ fn test_cache_prune_below_height() {
 }
 
 #[test]
-fn test_cache_prune_with_retention() {
+fn prune_with_retention_keeps_whole_window_groups() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-
-    for h in 0..100 {
-        cache.insert_compact_block(&make_test_block(h)).unwrap();
+    let tip = PRUNE_ALIGNMENT + 60;
+    let mut prev_hash = [0; 32];
+    for height in 0..=tip {
+        let hash = *blake3::hash(&height.to_le_bytes()).as_bytes();
+        cache
+            .insert_compact_block(&CompactBlock {
+                hash,
+                prev_hash,
+                ..make_empty_block(height)
+            })
+            .unwrap();
+        prev_hash = hash;
     }
 
-    // Prune with retention window of 50 (tip=99, prune below 49)
-    cache.prune_with_retention(50).unwrap();
+    // Block 10 is old enough, but its group of 4,096 blocks is not yet.
+    cache.prune_with_retention(tip - 10).unwrap();
+    assert_eq!(cache.pruned_below_height().unwrap(), 0);
+    assert!(cache.get_compact_block(0).unwrap().is_some());
 
-    // Block 48 should be pruned
-    assert!(cache.get_compact_block(48).unwrap().is_none());
-    // Block 49 should still exist
-    assert!(cache.get_compact_block(49).unwrap().is_some());
-    // Block 99 should still exist
-    assert!(cache.get_compact_block(99).unwrap().is_some());
+    cache.prune_with_retention(50).unwrap();
+    assert_eq!(cache.pruned_below_height().unwrap(), PRUNE_ALIGNMENT);
+    let has = |height| cache.get_compact_block(height).unwrap().is_some();
+    assert!(!has(PRUNE_ALIGNMENT - 1));
+    assert!(has(PRUNE_ALIGNMENT) && has(tip));
 }
 
 #[test]
@@ -608,56 +575,6 @@ fn test_cache_range_ordering_preserved() {
 }
 
 #[test]
-fn test_clue_public_key_roundtrip_strips_u64_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-
-    let payment_pk = [0x11u8; 32];
-    // UnifOMR clue public key wire length; the pattern must not equal a
-    // mis-read of the row header.
-    let clue_pk: Vec<u8> = (0..2_596u32).map(|i| (i % 251) as u8).collect();
-    let key_version = 1_785_630_000u64; // LE: low 4 nonzero, high 4 zero
-    let proof = vec![0xABu8; 64];
-
-    cache
-        .store_clue_public_key(&payment_pk, &clue_pk, key_version, &proof)
-        .unwrap();
-    let (ver, got_proof, got_clue) = cache
-        .get_clue_public_key_entry(&payment_pk)
-        .unwrap()
-        .unwrap();
-    assert_eq!(ver, key_version);
-    assert_eq!(got_proof, proof);
-    assert_eq!(got_clue, clue_pk);
-
-    // Same version + same key is idempotent.
-    cache
-        .store_clue_public_key(&payment_pk, &clue_pk, key_version, &proof)
-        .unwrap();
-    assert_eq!(
-        cache
-            .get_clue_public_key_entry(&payment_pk)
-            .unwrap()
-            .unwrap()
-            .2,
-        clue_pk
-    );
-    // The row is listed in exactly its own directory bucket.
-    let bucket = crate::clue_ownership::clue_key_bucket(&payment_pk);
-    let listed = cache.list_clue_bucket(bucket).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].0, payment_pk);
-    assert_eq!(listed[0].3, clue_pk);
-    let other = (bucket + 1) % crate::clue_ownership::CLUE_BUCKET_COUNT;
-    assert!(cache.list_clue_bucket(other).unwrap().is_empty());
-    assert!(
-        cache
-            .list_clue_bucket(crate::clue_ownership::CLUE_BUCKET_COUNT)
-            .is_err()
-    );
-}
-
-#[test]
 fn empty_tip_tree_matches_wallet_zero_sentinel() {
     use darkfi_sdk::crypto::{MerkleNode, MerkleTree};
     use darkfi_sdk::pasta::group::ff::Field;
@@ -755,8 +672,8 @@ fn a_new_cache_format_keeps_the_clues_of_the_blocks() {
     block.txs[0].outputs[1].omr_clue = vec![0x5A; 16];
     block.txs[0].outputs[1].omr_metadata_enc = vec![0x5B; 16];
     cache.insert_compact_block(&block).unwrap();
-    let old = (CACHE_FORMAT_VERSION - 1).to_be_bytes();
-    cache.meta.insert(META_CACHE_FORMAT, &old).unwrap();
+    let other = (CACHE_FORMAT_VERSION + 1).to_be_bytes();
+    cache.meta.insert(META_CACHE_FORMAT, &other).unwrap();
     drop(cache);
 
     let cache = reopen_cache(path);
@@ -769,49 +686,43 @@ fn a_new_cache_format_keeps_the_clues_of_the_blocks() {
     assert_eq!(outputs[1].omr_metadata_enc, [0x5B; 16]);
 }
 
+/// Clues, metadata and clue keys of UnifOMR v2 belong to a scheme that no
+/// wallet speaks any more. They must not get slots or take up space.
 #[test]
-fn clue_key_version_one_replaces_proof_and_rejects_conflicts() {
+fn old_clues_and_directories_are_dropped_on_open() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-    let payment_pk = [0x22u8; 32];
-    let clue = vec![1u8, 2, 3, 4];
-    assert!(
-        cache
-            .store_clue_public_key(&payment_pk, &clue, 0, &[1])
-            .is_err()
-    );
+    let path = dir.path().to_str().unwrap();
+    let cache = Cache::new(path).unwrap();
+    let from_darkfid = make_multi_output_block(0, 2);
+    let mut block = from_darkfid.clone();
+    block.txs[0].outputs[0].omr_clue = vec![0x5A; 16];
+    cache.insert_compact_block(&block).unwrap();
+    let pending = [9u8; 32];
     cache
-        .store_clue_public_key(&payment_pk, &clue, 1, &[9])
+        .store_omr_clue_hint(&pending, vec![0x5A; 16], Some(0))
         .unwrap();
     cache
-        .store_clue_public_key(&payment_pk, &clue, 1, &[8, 8])
+        .store_omr_metadata_enc(&pending, vec![0x5B; 16], Some(0))
         .unwrap();
-    let (ver, proof, got) = cache
-        .get_clue_public_key_entry(&payment_pk)
-        .unwrap()
-        .unwrap();
-    assert_eq!(ver, 1);
-    assert_eq!(proof, vec![8, 8]);
-    assert_eq!(got, clue);
-    assert!(
-        cache
-            .store_clue_public_key(&payment_pk, &[9], 1, &[1])
-            .is_err()
-    );
-    cache
-        .store_clue_public_key(&payment_pk, &[7], 2, &[3])
-        .unwrap();
-    let (ver, _, got) = cache
-        .get_clue_public_key_entry(&payment_pk)
-        .unwrap()
-        .unwrap();
-    assert_eq!(ver, 2);
-    assert_eq!(got, vec![7]);
-    assert!(
-        cache
-            .store_clue_public_key(&payment_pk, &[7], 1, &[3])
-            .is_err()
-    );
+    for tree in OLD_CLUE_DIRECTORY_TREES {
+        let tree = cache.db.open_tree(tree).unwrap();
+        tree.insert(b"key", b"row").unwrap();
+    }
+    let old = (FIRST_V4_CLUE_FORMAT - 1).to_be_bytes();
+    cache.meta.insert(META_CACHE_FORMAT, &old).unwrap();
+    drop(cache);
+
+    let cache = reopen_cache(path);
+    assert!(cache.get_compact_block(0).unwrap().is_none());
+    assert!(!cache.omr_clue_index_taken(&pending, 0).unwrap());
+    assert!(!cache.has_omr_metadata_enc(&pending).unwrap());
+    let names = cache.db.tree_names();
+    for tree in OLD_CLUE_DIRECTORY_TREES {
+        assert!(!names.iter().any(|n| n == tree.as_bytes()), "{tree}");
+    }
+    cache.insert_compact_block(&from_darkfid).unwrap();
+    let outputs = &cache.get_compact_block(0).unwrap().unwrap().txs[0].outputs;
+    assert!(outputs.iter().all(|o| o.omr_clue.is_empty()));
 }
 
 #[test]
@@ -1165,340 +1076,6 @@ fn reconcile_rebuilds_unreadable_tip_merkle_tree() {
         reopened.get_tip_tree_state().unwrap().unwrap(),
         expected_tip
     );
-}
-
-/// `count` distinct payment keys in directory bucket `bucket`.
-fn payment_keys_in_bucket(bucket: u32, count: usize, tag: u8) -> Vec<[u8; 32]> {
-    let mut out = Vec::with_capacity(count);
-    let mut i = 0u64;
-    while out.len() < count {
-        i += 1;
-        let mut h = blake3::Hasher::new();
-        h.update(&[tag]);
-        h.update(&i.to_le_bytes());
-        let key = *h.finalize().as_bytes();
-        if crate::clue_ownership::clue_key_bucket(&key) == bucket {
-            out.push(key);
-        }
-    }
-    out
-}
-
-const T0: u64 = 1_800_000_000;
-
-/// Store `keys` from `start` on, at most the per-bucket rate per window.
-fn fill_bucket(cache: &Cache, keys: &[[u8; 32]], start: u64) -> u64 {
-    let per_window = CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize;
-    let mut at = start;
-    for (i, key) in keys.iter().enumerate() {
-        at = start + (i / per_window) as u64 * CLUE_BUCKET_RATE_WINDOW_SECS;
-        cache
-            .store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], at)
-            .unwrap();
-    }
-    at
-}
-
-#[test]
-fn clue_bucket_admits_a_bounded_number_of_new_keys_per_window() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-    let limit = CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize;
-    let keys = payment_keys_in_bucket(3, limit + 2, 0x01);
-    for key in &keys[..limit] {
-        cache
-            .store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], T0)
-            .unwrap();
-    }
-    let err = cache
-        .store_clue_public_key_at(&keys[limit], &[1; 8], 1, &[2; 4], T0 + 10)
-        .unwrap_err();
-    assert!(
-        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("too fast")),
-        "{err:?}"
-    );
-    // Refreshes and rotations of registered keys are not new keys.
-    cache
-        .store_clue_public_key_at(&keys[0], &[1; 8], 1, &[3; 4], T0 + 11)
-        .unwrap();
-    cache
-        .store_clue_public_key_at(&keys[1], &[9; 8], 2, &[3; 4], T0 + 12)
-        .unwrap();
-    // Another bucket has its own budget.
-    let elsewhere = payment_keys_in_bucket(4, 1, 0x02);
-    cache
-        .store_clue_public_key_at(&elsewhere[0], &[1; 8], 1, &[2; 4], T0 + 13)
-        .unwrap();
-    // The next window admits new keys again.
-    cache
-        .store_clue_public_key_at(
-            &keys[limit],
-            &[1; 8],
-            1,
-            &[2; 4],
-            T0 + CLUE_BUCKET_RATE_WINDOW_SECS,
-        )
-        .unwrap();
-    assert_eq!(cache.list_clue_bucket(3).unwrap().len(), limit + 1);
-}
-
-#[test]
-fn clue_bucket_full_of_fresh_keys_refuses_then_evicts_the_stalest() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-    let max = crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES;
-    let keys = payment_keys_in_bucket(9, max + 2, 0x03);
-    let last = fill_bucket(&cache, &keys[..max], T0);
-    let now = last + CLUE_BUCKET_RATE_WINDOW_SECS;
-    let err = cache
-        .store_clue_public_key_at(&keys[max], &[1; 8], 1, &[2; 4], now)
-        .unwrap_err();
-    assert!(
-        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("bucket is full")),
-        "{err:?}"
-    );
-    assert_eq!(cache.list_clue_bucket(9).unwrap().len(), max);
-
-    // The first window's keys are refreshed, so they are not the stalest.
-    for key in &keys[..CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize] {
-        cache
-            .store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], now)
-            .unwrap();
-    }
-    // One second before the second window's keys turn stale, nothing fits.
-    let per_window = CLUE_BUCKET_NEW_KEYS_PER_WINDOW as usize;
-    let stale_at = T0 + CLUE_BUCKET_RATE_WINDOW_SECS + CLUE_KEY_STALE_SECS;
-    assert!(matches!(
-        cache.store_clue_public_key_at(&keys[max], &[1; 8], 1, &[2; 4], stale_at - 1),
-        Err(ClueStoreError::Exhausted(_))
-    ));
-    // Then one of them makes room.
-    cache
-        .store_clue_public_key_at(&keys[max], &[1; 8], 1, &[2; 4], stale_at)
-        .unwrap();
-    let rows = cache.list_clue_bucket(9).unwrap();
-    assert_eq!(rows.len(), max);
-    assert!(rows.iter().any(|r| r.0 == keys[max]));
-    let gone: Vec<_> = keys[..max]
-        .iter()
-        .filter(|k| cache.get_clue_public_key_entry(k).unwrap().is_none())
-        .collect();
-    assert_eq!(gone.len(), 1);
-    assert!(
-        keys[per_window..2 * per_window].contains(gone[0]),
-        "the least recently refreshed stale row is evicted"
-    );
-    assert_eq!(cache.clue_pubkey_count(), max);
-}
-
-#[test]
-fn clue_registry_full_evicts_only_stale_keys_from_the_same_bucket() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-    cache.set_max_clue_pubkey_entries(2);
-    let a = payment_keys_in_bucket(10, 2, 0x04);
-    let b = payment_keys_in_bucket(11, 1, 0x05);
-    let c = payment_keys_in_bucket(12, 1, 0x06);
-    cache
-        .store_clue_public_key_at(&a[0], &[1; 8], 1, &[2; 4], T0)
-        .unwrap();
-    cache
-        .store_clue_public_key_at(&b[0], &[1; 8], 1, &[2; 4], T0)
-        .unwrap();
-    let err = cache
-        .store_clue_public_key_at(&a[1], &[1; 8], 1, &[2; 4], T0 + 60)
-        .unwrap_err();
-    assert!(
-        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("registry is full")),
-        "{err:?}"
-    );
-    let later = T0 + CLUE_KEY_STALE_SECS;
-    // M16: Once entries in buckets 10 and 11 go stale, an empty bucket (12) can
-    // register after the cross-bucket stale sweep frees global capacity.
-    cache
-        .store_clue_public_key_at(&c[0], &[1; 8], 1, &[2; 4], later)
-        .unwrap();
-    assert!(cache.get_clue_public_key_entry(&a[0]).unwrap().is_none());
-    assert!(cache.get_clue_public_key_entry(&b[0]).unwrap().is_none());
-    assert!(cache.get_clue_public_key_entry(&c[0]).unwrap().is_some());
-    assert_eq!(cache.clue_pubkey_count(), 1);
-
-    // Fresh entries in another bucket are never evicted.
-    cache
-        .store_clue_public_key_at(&b[0], &[1; 8], 1, &[2; 4], later + 10)
-        .unwrap();
-    assert_eq!(cache.clue_pubkey_count(), 2);
-    let err = cache
-        .store_clue_public_key_at(&a[1], &[1; 8], 1, &[2; 4], later + 20)
-        .unwrap_err();
-    assert!(
-        matches!(err, ClueStoreError::Exhausted(msg) if msg.contains("registry is full")),
-        "{err:?}"
-    );
-    assert!(cache.get_clue_public_key_entry(&b[0]).unwrap().is_some());
-    assert!(cache.get_clue_public_key_entry(&c[0]).unwrap().is_some());
-    assert_eq!(cache.clue_pubkey_count(), 2);
-}
-
-#[test]
-fn concurrent_clue_registrations_never_overfill_a_bucket() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-    let max = crate::clue_ownership::MAX_CLUE_BUCKET_ENTRIES;
-    let free = 24usize;
-    let racers = 48usize;
-    let keys = payment_keys_in_bucket(77, max - free + racers, 0x07);
-    let last = fill_bucket(&cache, &keys[..max - free], T0);
-    let now = last + CLUE_BUCKET_RATE_WINDOW_SECS;
-    let barrier = std::sync::Barrier::new(racers);
-    let granted = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for key in &keys[max - free..] {
-            let (cache, barrier, granted) = (&cache, &barrier, &granted);
-            scope.spawn(move || {
-                barrier.wait();
-                match cache.store_clue_public_key_at(key, &[1; 8], 1, &[2; 4], now) {
-                    Ok(()) => {
-                        granted.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(ClueStoreError::Exhausted(_)) => {}
-                    Err(e) => panic!("unexpected error: {e}"),
-                }
-            });
-        }
-    });
-    assert_eq!(granted.load(Ordering::Relaxed), free);
-    assert_eq!(cache.list_clue_bucket(77).unwrap().len(), max);
-    assert_eq!(
-        cache
-            .omr_clue_pubkeys
-            .scan_prefix(77u16.to_be_bytes())
-            .count(),
-        max
-    );
-    assert_eq!(cache.clue_pubkey_count(), max);
-}
-
-#[test]
-fn malformed_clue_rows_are_replaced_and_evicted_first() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
-    let keys = payment_keys_in_bucket(5, 2, 0x08);
-    let mut row_key = 5u16.to_be_bytes().to_vec();
-    row_key.extend_from_slice(&keys[0]);
-    cache.omr_clue_pubkeys.insert(&row_key, &[0xFF; 7]).unwrap();
-    cache.clue_pubkey_count.store(1, Ordering::Relaxed);
-    assert!(cache.list_clue_bucket(5).unwrap().is_empty());
-    assert!(cache.get_clue_public_key_entry(&keys[0]).unwrap().is_none());
-
-    // With the directory full, a new key in the bucket evicts the malformed row.
-    cache.set_max_clue_pubkey_entries(1);
-    cache
-        .store_clue_public_key_at(&keys[1], &[1; 8], 1, &[2; 4], T0)
-        .unwrap();
-    assert!(cache.omr_clue_pubkeys.get(&row_key).unwrap().is_none());
-    assert_eq!(cache.list_clue_bucket(5).unwrap().len(), 1);
-
-    // The registered key's own malformed row is replaced in place.
-    let mut own = 5u16.to_be_bytes().to_vec();
-    own.extend_from_slice(&keys[1]);
-    cache.omr_clue_pubkeys.insert(&own, &[0xFF; 7]).unwrap();
-    cache
-        .store_clue_public_key_at(&keys[1], &[4; 8], 1, &[5; 4], T0 + 1)
-        .unwrap();
-    let (version, proof, clue) = cache.get_clue_public_key_entry(&keys[1]).unwrap().unwrap();
-    assert_eq!((version, proof, clue), (1, vec![5; 4], vec![4; 8]));
-}
-
-/// A v0.3.21 directory row: `key_version u64 LE || proof_len u32 LE ||
-/// ownership_proof || clue_pk`, with no magic and no refresh time.
-fn legacy_clue_row(key_version: u64, proof: &[u8], clue_pk: &[u8]) -> Vec<u8> {
-    let mut row = key_version.to_le_bytes().to_vec();
-    row.extend_from_slice(&(proof.len() as u32).to_le_bytes());
-    row.extend_from_slice(proof);
-    row.extend_from_slice(clue_pk);
-    row
-}
-
-#[test]
-fn legacy_clue_directory_tree_is_dropped_on_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_str().unwrap();
-    let keys = payment_keys_in_bucket(21, 3, 0x09);
-    {
-        let db = reopen_sled(path);
-        let legacy = db.open_tree(LEGACY_OMR_CLUE_PUBKEYS_TREE).unwrap();
-        for (i, key) in keys.iter().enumerate() {
-            let mut row_key = 21u16.to_be_bytes().to_vec();
-            row_key.extend_from_slice(key);
-            legacy
-                .insert(
-                    row_key,
-                    legacy_clue_row(i as u64 + 1, &[2; 64], &[1; 2_596]),
-                )
-                .unwrap();
-        }
-        assert_eq!(legacy.len(), keys.len());
-        db.flush().unwrap();
-    }
-
-    let cache = reopen_cache(path);
-    let legacy_name: &[u8] = LEGACY_OMR_CLUE_PUBKEYS_TREE.as_bytes();
-    assert!(
-        !cache
-            .db
-            .tree_names()
-            .iter()
-            .any(|name| name.as_ref() == legacy_name),
-        "the legacy tree is dropped"
-    );
-    assert_eq!(cache.clue_pubkey_count(), 0);
-    assert!(cache.omr_clue_pubkeys.is_empty());
-    assert!(cache.list_clue_bucket(21).unwrap().is_empty());
-    for key in &keys {
-        assert!(cache.get_clue_public_key_entry(key).unwrap().is_none());
-    }
-
-    // The v2 tree is kept across a restart.
-    cache
-        .store_clue_public_key_at(&keys[0], &[1; 8], 1, &[2; 4], T0)
-        .unwrap();
-    assert_eq!(cache.clue_pubkey_count(), 1);
-    drop(cache);
-    let cache = reopen_cache(path);
-    assert_eq!(cache.clue_pubkey_count(), 1);
-    assert_eq!(cache.list_clue_bucket(21).unwrap().len(), 1);
-}
-
-#[test]
-fn clue_rows_need_magic_and_a_nonzero_version() {
-    let row = encode_clue_row(7, T0, &[2; 4], &[1; 8]);
-    assert_eq!(&row[..4], CLUE_ROW_MAGIC);
-    let parsed = parse_clue_row(&row).unwrap();
-    assert_eq!(
-        (
-            parsed.key_version,
-            parsed.refreshed_unix,
-            parsed.ownership_proof,
-            parsed.clue_pk
-        ),
-        (7, T0, &[2u8; 4][..], &[1u8; 8][..])
-    );
-
-    // The v0.3.21 layout: 12-byte header, no magic.
-    assert!(parse_clue_row(&legacy_clue_row(7, &[2; 64], &[1; 2_596])).is_none());
-    // The v2 layout without its magic.
-    assert!(parse_clue_row(&row[4..]).is_none());
-    // Another magic.
-    let mut other = row.clone();
-    other[..4].copy_from_slice(b"CLD1");
-    assert!(parse_clue_row(&other).is_none());
-    // Truncated rows.
-    assert!(parse_clue_row(&[]).is_none());
-    assert!(parse_clue_row(CLUE_ROW_MAGIC).is_none());
-    assert!(parse_clue_row(&row[..4 + 20]).is_none());
-    // key_version 0.
-    assert!(parse_clue_row(&encode_clue_row(0, T0, &[2; 4], &[1; 8])).is_none());
 }
 
 #[test]

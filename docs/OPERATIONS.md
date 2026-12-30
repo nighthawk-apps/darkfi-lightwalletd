@@ -78,7 +78,7 @@ grpcurl -import-path proto -proto lightwallet.proto -d '{}' \
   testnet.lightwalletd.com:443 darkfi.lightwallet.DarkFiLightWallet/GetOmrCapabilities
 ```
 
-`GetOmrCapabilities` must answer `"enabled": true` and `"scheme": "unifomr-v2"`. The deploy script defaults `STUDIO_REPO_DIR` to the checkout root locally (or `~/GitHub/darkfi-lightwalletd` on `--remote` unless overridden). It refuses a binary whose `--version` lacks `+unifomr` before it stops the running service. After the restart it checks loopback listen and `GetOmrCapabilities` (needs `grpcurl`), rolls back to the previous binary on any failure, and removes the `.prev` backups on success. The build needs `../blackhawk` at the commit in `.github/workflows/ci.yml` `BLACKHAWK_PIN` and `../darkfi-nighthawk-testnet` at `scripts/darkfi.rev`.
+`GetOmrCapabilities` must answer `"enabled": true` and `"scheme": "unifomr-v4"`. The deploy script defaults `STUDIO_REPO_DIR` to the checkout root locally (or `~/GitHub/darkfi-lightwalletd` on `--remote` unless overridden). It refuses a binary whose `--version` lacks `+unifomr` before it stops the running service. After the restart it checks loopback listen and `GetOmrCapabilities` (needs `grpcurl`), rolls back to the previous binary on any failure, and removes the `.prev` backups on success. The build needs `../blackhawk` at the commit in `.github/workflows/ci.yml` `BLACKHAWK_PIN` and `../darkfi-nighthawk-testnet` at `scripts/darkfi.rev`.
 
 > **CPU headroom note (`org.darkfi.xmrig`):** Run `xmrig` on one core only (`-t 1 --randomx-init=1`). The machine has other main work. launchd restarts the miner, so set this in the plist, then `launchctl bootout` and `bootstrap` the service.
 
@@ -103,7 +103,7 @@ max_streams_per_conn = 256
 - When the TCP source IP matches `trusted_proxies` (including IPv4-mapped IPv6 `::ffff:127.0.0.1`), `darkfi-lightwalletd` walks **all** `x-forwarded-for` HTTP/2 metadata headers and comma-separated hops **right-to-left**, skipping trusted proxy entries and selecting the **rightmost untrusted IP**.
 - Client-spoofed leftmost hops or prepended HTTP/2 `x-forwarded-for` headers are ignored, preventing attackers from bypassing per-IP rate limits behind the tunnel.
 - Direct connections from untrusted peers ignore `x-forwarded-for` completely and use the TCP peer address.
-- Caddy has its own `trusted_proxies`, and by default it drops the `x-forwarded-for` that cloudflared sends. The template sets `servers { trusted_proxies static 127.0.0.1/32 ::1/128; trusted_proxies_strict }`. In a `~/.cloudflared/Caddyfile-lwd` without that block, every wallet counts as `127.0.0.1`: they share one rate limit, and `RegisterOmrClue` cannot tell a sender from anyone else. Add the block and restart Caddy.
+- Caddy has its own `trusted_proxies`, and by default it drops the `x-forwarded-for` that cloudflared sends. The template sets `servers { trusted_proxies static 127.0.0.1/32 ::1/128; trusted_proxies_strict }`. In a `~/.cloudflared/Caddyfile-lwd` without that block, every wallet counts as `127.0.0.1`: they share one rate limit, and `SendTransaction` cannot tell the sender of a transaction from someone who sends it again with other clues. Add the block and restart Caddy.
 - Without `trusted_proxies = ["127.0.0.1", "::1"]`, every external tester behind the tunnel would share one `127.0.0.1` bucket and lock each other out during initial sync.
 
 ### Observability (`lightwalletd::metrics`)
@@ -148,7 +148,7 @@ Safe cleanup targets when reclaiming space:
 - Stale Rust debug build directories (`~/GitHub/*/target/debug`) and old Xcode `DerivedData`.
 - Rotated / stale log files under `~/Library/Logs/darkfi/`.
 - **Never** delete live `darkfid` data or `~/.local/share/darkfi/lightwalletd_cache/testnet` while the service is running. If `lightwalletd_cache` must be rebuilt from scratch, stop `org.darkfi.lightwalletd` first, remove the cache directory, and restart (compact blocks rebuild automatically from `darkfid`; registered clue public keys are lost, and wallets register them again on their next session).
-- An update that changes the cache format rebuilds the blocks by itself at the first start, and keeps the clue keys and recent clues. Wallets see an old tip until it is done, so do not stop the service during the rebuild. The changelog names such updates.
+- An update that changes the cache format rebuilds the blocks by itself at the first start, and keeps the clue keys and recent clues. The update from proto 3 to 4 also drops those, because the old scheme is gone, and wallets register again. Update the server and the wallets together: they refuse each other's versions. Wallets see an old tip until it is done, so do not stop the service during the rebuild. The changelog names such updates.
 
 ---
 

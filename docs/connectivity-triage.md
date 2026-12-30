@@ -6,7 +6,7 @@ The path is darkfid → darkfi-lightwalletd → wallet. Work from left to right.
 |---|---|---|
 | darkfid answers | `printf '%s\n' '{"jsonrpc":"2.0","method":"ping","params":[],"id":1}' \| nc -w2 127.0.0.1 18345` | `"result":"pong"` |
 | darkfid moves | `blockchain.last_confirmed_block`, twice, a few minutes apart | The height grows |
-| lightwalletd answers | `grpcurl -plaintext -import-path proto -proto lightwallet.proto 127.0.0.1:9067 darkfi.lightwallet.DarkFiLightWallet/GetLightInfo` | `protoVersion` is `3.0.0`, the tip is within a few blocks of darkfid's |
+| lightwalletd answers | `grpcurl -plaintext -import-path proto -proto lightwallet.proto 127.0.0.1:9067 darkfi.lightwallet.DarkFiLightWallet/GetLightInfo` | `protoVersion` is `4.0.0`, the tip is within a few blocks of darkfid's |
 | The public address answers | The same call to `testnet.lightwalletd.com:443`, without `-plaintext` | The same tip |
 | The certificate pin is current | `./scripts/print_tls_pin.sh --host testnet.lightwalletd.com:443` | It equals the pin in the wallets |
 | A client can connect | `moonshine doctor` | Every line passes |

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # UnifOMR registration matrix e2e against a live lightwalletd.
 #
-# Cases (checklist):
-#   both / recv_only — receiver clue PK registered → UnifOMR clue
-#   send_only / neither — receiver NOT registered → absent from its bucket (no clue)
-#   GetUnifOmrDigestFromPool decrypt round-trip + FetchPirMessages
+# Cases:
+#   registered: the directory snapshot holds the receiver's signed clue key,
+#     which builds a clue
+#   unregistered: absent from the snapshot, so the sender sends without a clue
+#   session upload, published range counts and their windows
+#   last window: digest and Round 2, with and without a match. A quiet chain
+#     has no window. The server must then refuse a digest, and the rounds are
+#     reported as skipped
 #
-# Also runs mobile FFI UnifOMR unit parity (iOS + Android trees).
+# Also runs the release tests of the shared blackhawk-unifomr crate.
 #
 # Usage:
 #   ./scripts/e2e_unifomr_matrix.sh
@@ -16,10 +20,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LWD_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-IOS_DIR="$LWD_DIR/../nighthawk-ios-wallet"
-IOS_FFI="$IOS_DIR/rust/darkfi-mobile-ffi"
-IOS_BUILD_SCRIPT="$IOS_DIR/scripts/build-darkfi-mobile-ffi-ios.sh"
-AND_FFI="$(cd "$LWD_DIR/../blackhawk/crates/blackhawk" && pwd)"
+BLACKHAWK_DIR="$(cd "$LWD_DIR/../blackhawk" && pwd)"
 LWD_URL="${LWD_URL:-http://127.0.0.1:9067}"
 NETWORK="${NETWORK:-testnet}"
 
@@ -89,30 +90,12 @@ while IFS= read -r line; do
   esac
 done < "$WORK/e2e_unifomr_matrix.log"
 
-echo -e "\n${CYAN}Mobile FFI UnifOMR unit parity${NC}"
-AND_FFI_OK=0
-if (cd "$AND_FFI/../.." && cargo test -p blackhawk-unifomr --lib test_unifomr_multi_clue_and_no_false_positives -- --nocapture >"$WORK/e2e_android_unifomr.log" 2>&1); then
-  report PASS "android per-message multi-clue unit"
-  AND_FFI_OK=1
+echo -e "\n${CYAN}Shared crate tests (blackhawk-unifomr)${NC}"
+if (cd "$BLACKHAWK_DIR" && cargo test --locked --release -p blackhawk-unifomr) >"$WORK/blackhawk_unifomr.log" 2>&1; then
+  report PASS "blackhawk-unifomr release tests"
 else
-  report FAIL "android any-match unit"
-  tail -20 "$WORK/e2e_android_unifomr.log" || true
-fi
-
-if [ -f "$IOS_FFI/Cargo.toml" ]; then
-  if (cd "$IOS_FFI" && cargo test --lib test_unifomr_multi_clue_and_no_false_positives -- --nocapture >"$WORK/e2e_ios_unifomr.log" 2>&1); then
-    report PASS "ios per-message multi-clue unit"
-  else
-    report FAIL "ios any-match unit"
-    tail -20 "$WORK/e2e_ios_unifomr.log" || true
-  fi
-elif [ -f "$IOS_BUILD_SCRIPT" ]; then
-  if [ "$AND_FFI_OK" -eq 1 ] && bash -n "$IOS_BUILD_SCRIPT" && \
-     grep -qE "build-ios\.sh|blackhawk/crates/blackhawk" "$IOS_BUILD_SCRIPT"; then
-    report PASS "ios per-message multi-clue unit (unified shared crate)"
-  else
-    report FAIL "ios unified shared crate check"
-  fi
+  report FAIL "blackhawk-unifomr release tests"
+  tail -20 "$WORK/blackhawk_unifomr.log"
 fi
 
 echo ""

@@ -1,6 +1,6 @@
 # Security Threat Model (`darkfi-lightwalletd`)
 
-This document outlines the security boundaries, defenses, and explicit non-goals of `darkfi-lightwalletd` (proto `3.0.0`).
+This document outlines the security boundaries, defenses, and explicit non-goals of `darkfi-lightwalletd` (proto `4.0.0`).
 
 ---
 
@@ -18,7 +18,7 @@ darkfid full node (trusted local consensus backend)
 
 - **Zero-key shielded gRPC server:** `darkfi-lightwalletd` holds zero mnemonics, zero spending/viewing keys, zero decrypted balances, and zero Halo2 proving keys. All trial decryption, note state, Merkle witness verification, and transaction proving stay client-side inside `blackhawk`.
 - **gRPC-only attack surface:** The server intentionally exposes no HTTP REST, SSE, or public MCP endpoint (AI agents connect locally via `blackhawk-mcp`; see [mcp-agents.md](mcp-agents.md)).
-- **Derived sled cache:** On-disk `sled` stores derived compact blocks, periodic Money Merkle snapshots (`MERKLE_SNAPSHOT_INTERVAL = 1024`), the recipient-signed UnifOMR clue-key directory (`omr_clue_pubkeys`), and 24-hour TTL pending OMR clue hints / recipient-encrypted metadata (`MAX_OMR_METADATA_ENC_BYTES = 448`).
+- **Derived sled cache:** On-disk `sled` stores derived compact blocks, periodic Money Merkle snapshots (`MERKLE_SNAPSHOT_INTERVAL = 1024`), the recipient-signed UnifOMR clue-key directory, message counts of closed 1,024-block ranges, and 24-hour TTL pending OMR clue hints / recipient-encrypted metadata (`MAX_OMR_METADATA_ENC_BYTES = 448`).
 
 ---
 
@@ -28,26 +28,37 @@ darkfid full node (trusted local consensus backend)
 
 ---
 
-## 3. UnifOMR v3 (`--features unifomr`, scheme `"unifomr-v2"`)
+## 3. UnifOMR v4 (`--features unifomr`, scheme `"unifomr-v4"`)
 
-### Clue-Key Directory (`src/clue_ownership.rs`, `src/cache/omr.rs`)
+The protocol, its limits and what the server learns are in [unifomr-v4.md](unifomr-v4.md). This section lists the threats and what is left of them.
 
-- Keys are partitioned into 256 buckets (`CLUE_BUCKET_BITS = 8`, `MAX_CLUE_BUCKET_ENTRIES = 1024`, global cap `MAX_CLUE_PUBKEY_ENTRIES = 100_000`).
-- `RegisterCluePublicKey` verifies a Schnorr ownership proof signed by the recipient's payment key over `domain || network || key_version || payment_pubkey || clue_public_key` (`key_version == 0` rejected; monotonic anti-replay). Senders re-verify the same proof on `GetClueKeyBucket`, so a compromised server cannot forge or substitute a clue public key.
-- `GetClueKeyBucket` returns an entire 8-bit bucket so the server learns only the bucket, not the target recipient.
-- Per-bucket mutexes serialize admission, rate-limit new keys (`64` per bucket per hour), and evict stale entries (`CLUE_KEY_STALE_SECS = 7 days`) only when capacity is reached.
+### Clue-key directory (`src/cache/directory.rs`, `src/clue_ownership.rs`)
 
-### Fixed-Shape Message PIR (`src/pir_server.rs`, `src/server/rpc.rs`)
+- `RegisterCluePublicKey` verifies the recipient's Schnorr signature over `domain || network || key_version || payment_pubkey || clue_public_key`. Senders verify it again, so a compromised server cannot forge or substitute a key. Versions never go down, and a version never changes its key.
+- `GetClueDirectorySnapshot` returns everything, so the server does not learn whom a sender looks up. It can leave entries out or serve an old copy. The payment then has no clue, and trial decryption finds it.
+- **Filling the directory:** it holds 512 entries. One source can add 16 new addresses a day, and entries expire after 7 days without a new registration. **Residual risk:** someone with many source addresses can fill it and keep it full. New recipients are then refused with their own error, listed ones can still update, and clue keys can be shared in chat. Wallets behind one Tor exit share its limit.
+- The registered payment addresses are public.
 
-- Both Round 1 (`GetUnifOmrDigestFromPool`) and Round 2 (`FetchPirMessages`) require padded power-of-2 block ranges (`MIN_PADDED_RANGE_SPAN = 1024`, max `8192`) so sync cursors are not published.
-- `FetchPirMessages` always streams exactly `PIR_MESSAGE_LIMBS` (`568`) limbs regardless of selection count and checks `expected_end_hash` against Round 1's `window_end_hash` (returning `ABORTED` on reorg).
-- Separate `pir_permits` and `pir_windows` caches isolate Round-2 retrieval from Round-1 FHE workers and clue-window eviction. Window memory accounting (`pir_payload_bytes`) counts both `Vec<u8>` header overhead and allocated heap capacity.
+### Windows and retrieval (`src/server/omr.rs`)
 
-### `DetectionKeyPool` Global LRU Tradeoff (`src/detection_pool.rs`)
+- Digests and Round 2 accept only the windows that the published counts give. A wallet's request shows how far it has read, nothing else. Sync cursors within a window are not visible.
+- Every window gets one Round-2 request and 24 response ciphertexts, also without a match. The request size depends only on public data.
+- **Residual risk, observable halt:** a wallet with more than 20 matches in a window stops there. The server can see that and guess why. Anyone who knows a registered address can cause it by sending more than 20 payments into one window.
+- **Residual risk, dishonest server:** it can withhold clues or messages, which trial decryption against the chain's commitments finds. It can corrupt one stored plaintext and watch whether a wallet stops. It can publish false counts, which changes only how much is downloaded.
+- An output whose clue is invalid or whose record does not fit a slot gets none, so it cannot block a window. Bogus but valid clues only add to the message count. Each needs an output in a paid transaction.
+- `expected_end_hash` ties Round 2 to Round 1. A reorg in between is `ABORTED`.
 
-- Pooled BFV detection keys (~30 MiB wire, ~64 MiB parsed NTT RAM) are kept strictly in RAM (never written to sled, never logged), keyed by OS-RNG 32-byte handles with a 24h TTL (`DETECTION_KEY_TTL_SECS = 86_400`).
-- Per-peer caps (`MAX_DETECTION_HANDLES_PER_PEER = 2` per IPv4 / IPv6 `/64`), upload concurrency caps (`max_uploads_per_ip = 2`), and in-flight upload byte budgets (`upload_budget_mib = 512`) stop a single peer from monopolizing memory.
-- **Global LRU tradeoff:** Once global capacity (`MAX_DETECTION_KEY_HANDLES = 4096` or `MAX_DETECTION_POOL_BYTES = 8 GiB`, configurable via `detection_pool_handles` / `detection_pool_mib`) is reached, new inserts evict the globally least-recently-used handle across all peers instead of rejecting new arrivals. This prevents permanent lockout by idle handles, at the tradeoff that sustained multi-IP churn can evict idle honest handles early and force clients to re-upload (`NOT_FOUND`). Public UnifOMR operators should size pool RAM for concurrent active wallets and pair with `omr_rate_limit_per_min` plus edge/L4 rate limits.
+### Server resources (`src/session_pool.rs`, `src/server/omr.rs`)
+
+- Session keys take 71.5 MiB and live only in memory, under random 32-byte handles, for 24 hours. They are never written to disk or logged.
+- A source (IPv4, or IPv6 `/64`) has 2 sessions, 2 uploads and 1 Round-2 request at a time. All uploads share a byte budget. The version, network and scheme bytes are checked before the rest is read, and a slow upload does not occupy a worker.
+- **Global LRU tradeoff:** when the pool is full (4,096 sessions or 8 GiB, which 114 sessions fill), a new session removes the least recently used one of any source. Idle sessions cannot lock others out. In return, someone with many addresses can push out honest sessions, and those wallets upload 31.1 MiB again. Size `detection_pool_mib` for the wallets you expect, and limit new connections in front of the server.
+- Digests and Round 2 have separate workers. A window is prepared once, by one request at a time, and cached within a byte budget. The one Round-2 window that a wallet needs is built again when it is no longer cached.
+- Keys and query ciphertexts have exactly one valid length each. Their parsers, the request decoder and the window rules are fuzzed ([fuzz/README.md](../fuzz/README.md)).
+
+### Not post-quantum
+
+Clues and queries use lattice cryptography. DarkFi payments do not: an attacker with a quantum computer is out of scope for notes, commitments, signatures and proofs, with or without UnifOMR.
 
 ---
 
@@ -56,10 +67,10 @@ darkfid full node (trusted local consensus backend)
 - `PeerRateLimiter` (`src/rate_limit.rs`) bounds tracked peer entries and fails closed if its mutex is ever poisoned. IPv6 addresses are masked to `/64` (`rate_limit_ip`) for rate limiting and pool caps so interface-ID rotation cannot bypass limits.
 - Rate limiters are isolated by workload:
   - `rpc_rate_limiter` (default `120/min`, configurable via `rpc_rate_limit_per_min`): general read RPCs and `SendTransaction`.
-  - `clue_read_rate_limiter` (`60/min` fixed): read-only `GetClueKeyBucket` directory lookups, independent of both `clue_rate_limiter` writes and configurable `rpc_rate_limit_per_min` so raising or disabling `rpc_rate_limit_per_min` cannot open a directory bandwidth scrape.
-  - `clue_rate_limiter` (`32/min` fixed): write registrations only (`RegisterOmrClue`, `RegisterCluePublicKey`) so directory reads cannot starve clue writes.
-  - `omr_rate_limiter` (default `30/min`): Round-1 detection-key upload and digest evaluation.
-  - `pir_rate_limiter` (`4096 units/min`, charged `ceil(limbs * stripes / 8)`): Round-2 PIR retrieval.
+  - `directory_limiter` (`60 units/min` fixed; the info costs 1, a snapshot of up to 1.4 MB costs 10): directory reads, independent of the configurable `rpc_rate_limit_per_min`.
+  - `clue_write_limiter` (`32/min` fixed): `RegisterCluePublicKey`. `new_clue_key_limiter` (`clue_dir_new_keys_per_day`, default 16): addresses that are new in the directory.
+  - `digest_limiter` (`omr_rate_limit_per_min`, default `30/min`): session uploads and digests.
+  - `pir_limiter` (`120/min` fixed, charged per query ciphertext) and one request in flight: Round 2.
 - Process-wide concurrency caps (`max_connections = 512`, `max_streams_per_conn = 256`, `max_concurrent_stream_rpcs = 400`, `MAX_BLOCK_RANGE_STREAMS = 200`, `MAX_SUBSCRIBE_STREAMS = 512`, `max_concurrent_sendtx_mib = 16 MiB`) bound memory and socket fan-out.
 - **`trusted_proxies` (`src/server/helpers.rs`):** `X-Forwarded-For` is ignored unless the TCP peer matches a configured exact IP or CIDR in `trusted_proxies`. Forwarded headers and hops are walked **right-to-left**, skipping trusted hops and failing closed to the TCP peer if a trailing unparseable hop is encountered, preventing client-spoofed leftmost hops or HTTP/2 multi-header spoofing.
 
@@ -76,10 +87,10 @@ darkfid full node (trusted local consensus backend)
 
 ---
 
-## 6. `SendTransaction` ↔ `RegisterOmrClue` Peer Binding & Hint Isolation
+## 6. Who May Attach Clues & Hint Isolation
 
 - `SendTransaction` sanitizes `darkfid` errors before returning them to clients and records `(tx_hash -> exact canonical peer IP)` via `peer_ip(&request)` (not `/64`-masked `peer_rate_ip`) for `SEND_PEER_BIND_TTL` (`24h`, capped at `max_send_peer_entries = 100_000`).
-- Out-of-band `RegisterOmrClue` requires an exact peer IP match to the prior `SendTransaction`, preventing unrelated hosts—even within the same IPv6 `/64`—from hijacking or attaching spoofed clues/metadata.
+- Clues travel only in `SendTransaction`. When a transaction is sent again, clues and metadata are taken only from the exact address that sent it first. Unrelated hosts, even within the same IPv6 `/64`, cannot attach spoofed ones to a transaction they saw on the network. Hosts that share an address, such as a Tor exit, are not told apart.
 - Sharded per-`tx_hash` mutexes (`OMR_TX_LOCK_SHARDS = 64` in `src/cache/`) serialize `omr_clue_hints`, `omr_clue_hint_meta`, `omr_metadata_enc`, and `omr_metadata_enc_meta` across inserts, per-index rollback cleanup, block merges, and expiry sweeps, enforcing atomic first-writer-wins and preventing orphan-metadata deletion races.
 
 ---
