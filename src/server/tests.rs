@@ -2376,9 +2376,9 @@ async fn a_sent_transaction_without_its_bytes_is_not_gone() {
     assert_eq!(get(99).await, tonic::Code::NotFound);
 }
 
-/// LightInfo advertises 4-part DAO vote commitment support so clients can reject
-/// pre-0.3.27 servers (whose omitted field decodes as false) instead of silently
-/// dropping votes.
+/// LightInfo advertises dao_vote_commitments (darkfi-lightwalletd >= 0.3.28)
+/// so clients can reject servers that do not advertise it (an omitted field
+/// decodes as false) instead of silently dropping votes.
 #[tokio::test]
 async fn get_light_info_advertises_dao_vote_commitments() {
     assert!(!proto::LightInfo::default().dao_vote_commitments);
