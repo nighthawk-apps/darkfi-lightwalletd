@@ -250,7 +250,7 @@ omr=$(grpcurl -plaintext -max-time 20 -import-path "$REPO/proto" -proto lightwal
   "127.0.0.1:${LWD_PORT}" darkfi.lightwallet.DarkFiLightWallet/GetOmrCapabilities 2>&1) || omr_ok=0
 if [[ "$omr_ok" != 1 ]] ||
   ! grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' <<<"$omr" ||
-  ! grep -Eq '"scheme"[[:space:]]*:[[:space:]]*"unifomr-v2"' <<<"$omr"; then
+  ! grep -Eq '"scheme"[[:space:]]*:[[:space:]]*"unifomr-v4"' <<<"$omr"; then
   echo "GetOmrCapabilities answered:" >&2
   echo "$omr" >&2
   rollback "${PLIST_ID} failed UnifOMR capability check"

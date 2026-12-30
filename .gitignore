@@ -28,3 +28,8 @@ scripts/certs/
 __pycache__/
 *.pyc
 ~
+
+# Fuzzing
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/

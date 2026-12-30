@@ -1,0 +1,2 @@
+- The UnifOMR v3 calls `RegisterDetectionKey`, `GetUnifOmrDigestFromPool`, `FetchPirMessages`, `GetClueKeyBucket` and `RegisterOmrClue`. Clues travel only in `SendTransaction`.
+- The setting `max_detection_key_bytes`. A session upload has exactly one valid size.

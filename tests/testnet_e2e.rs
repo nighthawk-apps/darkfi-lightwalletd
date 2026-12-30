@@ -21,8 +21,8 @@ use tonic::transport::Channel;
 use darkfi_lightwalletd::proto;
 use proto::dark_fi_light_wallet_client::DarkFiLightWalletClient;
 
-/// Max gRPC message size for UnifOMR keys.
-const MAX_MSG: usize = 160 * 1024 * 1024;
+/// Max gRPC message size.
+const MAX_MSG: usize = 32 * 1024 * 1024;
 
 fn lwd_url() -> String {
     std::env::var("LIGHTWALLETD_URL").unwrap_or_else(|_| "http://127.0.0.1:9068".into())
@@ -115,8 +115,8 @@ async fn testnet_compact_block_stream() {
 }
 
 // =========================================================================
-// Test 3: clue-key directory round-trip — register a PK, then find it in
-// its bucket (needs a `--features unifomr` server)
+// Test 3: clue-key directory round-trip — register a PK, then find it in the
+// snapshot (needs a `--features unifomr` server)
 // =========================================================================
 
 #[cfg(feature = "unifomr")]
@@ -161,19 +161,18 @@ async fn testnet_clue_pk_register_and_fetch() {
 
     println!("✅ Registered clue PK for test pubkey");
 
-    // Fetch its bucket back
-    let bucket = darkfi_lightwalletd::clue_ownership::clue_key_bucket(&payment_pubkey);
+    // Fetch the directory back
     let resp = client
-        .get_clue_key_bucket(proto::ClueKeyBucketRequest { bucket })
+        .get_clue_directory_snapshot(proto::Empty {})
         .await
-        .expect("GetClueKeyBucket failed")
+        .expect("GetClueDirectorySnapshot failed")
         .into_inner();
 
     let entry = resp
         .entries
         .iter()
         .find(|e| e.payment_pubkey == payment_pubkey)
-        .expect("registered clue PK should be in its bucket");
+        .expect("registered clue PK should be in the snapshot");
     assert_eq!(
         entry.clue_public_key, clue_pk,
         "Fetched clue PK should match registered PK"
@@ -203,7 +202,7 @@ async fn testnet_send_transaction_clue_accepted() {
     // Dummy 64-byte blob — NOT a valid UnifOMR clue.  The server will
     // correctly set `clue_accepted = false` for a malformed clue, so we must
     // not assert `clue_accepted` here.  To test real clue acceptance, build a
-    // valid UnifOMR clue via `unifomr::encrypt_clue` and supply the matching
+    // valid UnifOMR clue via `unifomr::build_omr_clue_from_pk` and supply the matching
     // `omr_metadata_enc`.
     let omr_clue = vec![0xCD; 64];
 

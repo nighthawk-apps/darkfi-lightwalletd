@@ -33,10 +33,9 @@ required-features = ["unifomr"]
 # calls. Experimental UnifOMR is opt-in:
 #   cargo build --features unifomr
 default = []
-# Enable UnifOMR: RegisterDetectionKey + GetUnifOmrDigestFromPool (Round 1),
-# FetchPirMessages (Round 2), and the RegisterCluePublicKey / GetClueKeyBucket
-# clue-key directory. Not part of the default binary.
-unifomr = ["dep:blackhawk-unifomr", "dep:fhe", "dep:fhe-traits", "dep:rayon"]
+# Enable UnifOMR v4 (docs/unifomr-v4.md): range counts, sessions, both rounds and
+# the clue-key directory. Not part of the default binary.
+unifomr = ["dep:blackhawk-unifomr", "dep:rayon"]
 # Enable live testnet 0.3 integration tests (requires running darkfid + lightwalletd).
 #   cargo test --features testnet-e2e
 testnet-e2e = []
@@ -80,8 +79,6 @@ toml = "1.2"
 thiserror = "2.0.21"
 hex = "0.4.3"
 tokio = { version = "1", features = ["full"] }
-fhe = { version = "0.1.1", optional = true }
-fhe-traits = { version = "0.1.1", optional = true }
 blackhawk-unifomr = { path = "../blackhawk/crates/blackhawk-unifomr", optional = true }
 rayon = { version = "1.12", optional = true }
 # The random generators that fhe 0.1 and blackhawk-unifomr accept.
@@ -100,6 +97,7 @@ tonic-prost-build = "0.14"
 
 [lints.rust]
 warnings = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(fuzzing)'] }
 
 [patch.crates-io]
 halo2_proofs = {git="https://github.com/parazyd/halo2", branch="v050"}

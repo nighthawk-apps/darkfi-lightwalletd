@@ -55,34 +55,6 @@ pub(super) fn snapshot_integrity_hash(
 pub(super) const MAX_BLOCKS_PER_REQUEST: u32 = 10_000;
 /// Max heights in a sparse GetCompactBlocksAtHeights request.
 pub(crate) const MAX_SPARSE_HEIGHTS: usize = 512;
-/// Max serialized detection key size before parse (S24 / DoS).
-/// UnifOMR Param2 (D=4096, single 60-bit Q_0, seeded raw-NTT) det-keys measure ~30.03 MiB.
-pub(super) const MAX_DETECTION_KEY_BYTES: usize = 40 * 1024 * 1024;
-/// Cap on sum of all detection_keys lengths in one request.
-pub(super) const MAX_DETECTION_KEYS_TOTAL_BYTES: usize = 80 * 1024 * 1024;
-/// Concurrent FHE worker slots (pooled digests and FetchPirMessages).
-pub(super) const DEFAULT_FHE_PERMITS: usize = 2;
-/// Max wait for the first DetectionKeyChunk before header is parsed.
-#[cfg(feature = "unifomr")]
-pub(super) const FIRST_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Max wait for the next DetectionKeyChunk. The FHE permit is not held
-/// during this read; a slow client must not occupy a worker slot.
-#[cfg(feature = "unifomr")]
-pub(super) const DETECTION_KEY_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Whole detection-key upload default deadline, including every chunk.
-/// Overridden by `Config.upload_deadline_s` (300s default for ~30 MiB UnifOMR keys over Tor).
-#[cfg(feature = "unifomr")]
-pub(super) const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
-/// Wait for an FHE worker before returning UNAVAILABLE.
-#[cfg(feature = "unifomr")]
-pub(super) const FHE_PERMIT_WAIT: Duration = Duration::from_secs(10);
-/// Default in-flight detection-key upload budget.
-pub(super) const DEFAULT_UPLOAD_BUDGET_MIB: usize = 512;
-/// Default concurrent detection-key uploads from one IP.
-pub(super) const DEFAULT_MAX_UPLOADS_PER_IP: usize = 2;
-/// One IP must not hold both FHE permits via FetchPirMessages.
-#[cfg(feature = "unifomr")]
-pub(super) const MAX_PIR_INFLIGHT_PER_IP: usize = 1;
 /// A client that stops reading ends the stream instead of pinning the task.
 pub(super) const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Process-wide cap on block-range streams. Extra requests wait, then fail.
@@ -94,45 +66,34 @@ pub(super) const MAX_SUBSCRIBE_STREAMS: usize = 512;
 pub(crate) const DEFAULT_MAX_CONCURRENT_STREAM_RPCS: usize = 400;
 /// Default aggregate in-flight `SendTransaction` memory budget in MiB (0 = disabled).
 pub(crate) const DEFAULT_MAX_CONCURRENT_SENDTX_MIB: usize = 16;
-/// Max SealPIR stripe query ciphertexts (window ≤ stripes × BFV degree).
-/// Equals `blackhawk_unifomr::MAX_PIR_STRIPES` (checked by a unifomr test).
-pub(crate) const MAX_PIR_STRIPES: usize = 8;
-/// Max bytes per SealPIR query ciphertext (rejects multi-MB garbage; a symmetric query is ~61 KiB).
-pub(crate) const MAX_PIR_QUERY_CT_BYTES: usize = 256 * 1024;
-/// Round-2 PIR rate budget per peer per minute. One FetchPirMessages request
-/// costs `PIR_MESSAGE_LIMBS x stripes / 8` units.
-pub(super) const PIR_RATE_LIMIT_PER_MIN: u32 = 4096;
-/// Fixed per-peer rate limit for read-only `GetClueKeyBucket` lookups.
-/// Kept independent of both `clue_rate_limiter` writes (32/min) and the
-/// operator-configurable `rpc_rate_limit_per_min` so setting `0` or a high
-/// general RPC limit cannot open a multi-GB/min directory scrape.
-pub(super) const CLUE_READ_RATE_LIMIT_PER_MIN: u32 = 60;
-/// Max opaque recipient OMR metadata on SendTransaction / RegisterOmrClue.
-/// Equals `blackhawk_unifomr::MAX_PIR_METADATA_BYTES`, so every stored row fits a
-/// Round-2 PIR entry.
+/// Longest UnifOMR clue on the wire. This and the next three limits repeat
+/// constants of `blackhawk-unifomr`, because the request decoder also needs
+/// them in builds without the feature (`server_limits_match_the_core`).
+pub(crate) const MAX_OMR_CLUE_BYTES: usize = 4096;
+/// Most query ciphertexts of a `CompactPirRequest`, and their exact size.
+pub(crate) const MAX_OMR_QUERY_CIPHERTEXTS: usize = 24;
+pub(crate) const OMR_QUERY_CIPHERTEXT_BYTES: usize = 36_915;
+/// Max opaque recipient OMR metadata on SendTransaction, so that every stored
+/// row fits a Round-2 message.
 pub(crate) const MAX_OMR_METADATA_ENC_BYTES: usize = 448;
 /// Extra OMR clue hints on SendTransaction. DarkFi allows 20 calls per
 /// transaction; 64 leaves room for a few outputs per call and still stops
 /// the quadratic hint rewrite.
 pub(crate) const MAX_EXTRA_OMR_CLUES: usize = 64;
-/// Wire decode bound on `CluePublicKeyRegistration.clue_public_key`. The
-/// handler then requires exactly `CLUE_PK_WIRE_LEN` bytes.
-pub(crate) const MAX_CLUE_PUBLIC_KEY_BYTES: usize = 8192;
-/// Upper bound on `CluePublicKeyRegistration.ownership_proof` before signature verify.
-pub(crate) const MAX_OWNERSHIP_PROOF_BYTES: usize = 4096;
+/// Decode limit of `CluePublicKeyRegistration.clue_public_key`.
+pub(crate) const MAX_CLUE_PUBLIC_KEY_BYTES: usize = 2596;
+/// Decode limit of `CluePublicKeyRegistration.ownership_proof`.
+pub(crate) const MAX_OWNERSHIP_PROOF_BYTES: usize = 64;
 /// Compact-block wire version reported by GetLightInfo.
-/// Bump when the compact format or RPC contract changes. 3.0.0 is the only
-/// supported contract: recipient-signed bucketed clue directory
-/// (`GetClueKeyBucket`), pooled detection keys (`GetUnifOmrDigestFromPool`),
-/// and fixed-shape message PIR (`FetchPirMessages`) bound to the digest's
-/// `window_end_hash`.
-pub(super) const LIGHTWALLET_PROTO_VERSION: &str = "3.0.0";
+/// Bump when the compact format or RPC contract changes. Wallets accept only
+/// this version.
+pub(super) const LIGHTWALLET_PROTO_VERSION: &str = "4.0.0";
 
 /// Default max raw tx bytes (overridden by Config.max_tx_bytes).
 pub(super) const DEFAULT_MAX_TX_BYTES: usize = 2_000_000;
 /// Minimum span for GetNoteCommitments, GetNullifiers, and GetCompactOutputBodies.
 /// Matches the client pad rule: span is a power of two of at least this size.
-pub(super) const MIN_PADDED_RANGE_SPAN: u32 = 1024;
+pub(crate) const MIN_PADDED_RANGE_SPAN: u32 = 1024;
 /// A client pads against the tip it saw at the start of its sync cycle. A
 /// bucket it cut short at that tip may end this many blocks below ours. Kept
 /// well under one bucket so a raw cursor range is not mistaken for a cut bucket.
@@ -142,7 +103,7 @@ pub(super) const SUBSCRIBE_TIP_BUFFER: usize = 1;
 /// Max characters in LookupZkas contract id (base58 + headroom).
 pub(super) const MAX_CONTRACT_ID_CHARS: usize = 128;
 
-/// How long a SendTransaction peer binding remains valid for RegisterOmrClue (S12).
+/// How long only the first sender of a transaction may attach clues to it (S12).
 pub(super) const SEND_PEER_BIND_TTL: Duration = Duration::from_secs(86_400);
 /// Minimum interval between full-map GC scans of `recent_send_peers`.
 pub(super) const SEND_PEER_GC_INTERVAL: Duration = Duration::from_secs(60);
@@ -181,7 +142,7 @@ pub struct ServiceMetrics {
     pub(super) omr_digest_requests: AtomicU64,
     pub(super) omr_digest_ms_total: AtomicU64,
     pub(super) pir_requests: AtomicU64,
-    pub(super) pir_limbs_total: AtomicU64,
+    pub(super) pir_query_cts_total: AtomicU64,
     pub(super) pir_ms_total: AtomicU64,
 }
 
@@ -196,7 +157,7 @@ pub struct MetricsSnapshot {
     pub omr_digest_requests: u64,
     pub omr_digest_ms_total: u64,
     pub pir_requests: u64,
-    pub pir_limbs_total: u64,
+    pub pir_query_cts_total: u64,
     pub pir_ms_total: u64,
 }
 
@@ -229,10 +190,10 @@ impl ServiceMetrics {
     }
 
     #[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
-    pub fn record_pir(&self, limbs: usize, elapsed_ms: u64) {
+    pub fn record_pir(&self, query_cts: usize, elapsed_ms: u64) {
         self.pir_requests.fetch_add(1, Ordering::Relaxed);
-        self.pir_limbs_total
-            .fetch_add(limbs as u64, Ordering::Relaxed);
+        self.pir_query_cts_total
+            .fetch_add(query_cts as u64, Ordering::Relaxed);
         self.pir_ms_total.fetch_add(elapsed_ms, Ordering::Relaxed);
     }
 
@@ -246,7 +207,7 @@ impl ServiceMetrics {
             omr_digest_requests: self.omr_digest_requests.load(Ordering::Relaxed),
             omr_digest_ms_total: self.omr_digest_ms_total.load(Ordering::Relaxed),
             pir_requests: self.pir_requests.load(Ordering::Relaxed),
-            pir_limbs_total: self.pir_limbs_total.load(Ordering::Relaxed),
+            pir_query_cts_total: self.pir_query_cts_total.load(Ordering::Relaxed),
             pir_ms_total: self.pir_ms_total.load(Ordering::Relaxed),
         }
     }
@@ -426,36 +387,6 @@ pub(super) fn resolve_block_range(
     Ok((start, end))
 }
 
-/// Last height of `[start, end]` a digest may cover, and whether that is all of it.
-///
-/// Stops at the tip and strictly before the first height missing from the
-/// cache, so clients advancing to `max(slot_heights)` never skip a hole.
-/// `None` means no height is evaluable (hole or tip below `start`).
-#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
-#[allow(clippy::result_large_err)]
-pub(super) fn digest_evaluable_end(
-    cache: &Cache,
-    start: u32,
-    end: u32,
-) -> Result<(Option<u32>, bool), Status> {
-    let tip = cache
-        .get_tip()
-        .map_err(cache_status)?
-        .map(|(h, _)| h)
-        .unwrap_or(0);
-    let last = end.min(tip);
-    if start > last {
-        return Ok((None, false));
-    }
-    if let Some(hole) = cache
-        .first_missing_hash(start, last)
-        .map_err(cache_status)?
-    {
-        return Ok((hole.checked_sub(1).filter(|&p| p >= start), false));
-    }
-    Ok((Some(last), tip >= end))
-}
-
 /// Expand `[start, end]` into a padded bucket the server will accept.
 ///
 /// Span is at least 1024 and a power of two, and at most 8192 (the largest
@@ -484,8 +415,7 @@ pub fn pad_block_range(start: u32, end: u32, tip: u32) -> (u32, u32) {
     }
     let span_u = span as u32;
     if (end as u64).saturating_add(1) >= span {
-        let padded_start = end.saturating_add(1).saturating_sub(span_u);
-        return (padded_start, end);
+        return (end - (span_u - 1), end);
     }
     (0, span_u.saturating_sub(1))
 }
@@ -1041,208 +971,6 @@ pub(super) fn resolve_peer_ip(
     client_ip_from_forwarded_headers(xff_headers.into_iter(), trusted_proxies).unwrap_or(remote)
 }
 
-/// Pre-transformed BFV-NTT clue matrix for one `(start, end)` window.
-///
-/// Shared across concurrent detection-key evaluations via `Arc` so repeat digests
-/// skip sled reads, clue deserialization, BLAKE3 checksums, and BFV plaintext NTTs.
-#[cfg(feature = "unifomr")]
-pub(super) struct FlattenedClueWindow {
-    pub(super) prepared: Arc<crate::unifomr::PreparedClueWindow>,
-    pub(super) slot_heights_wire: Vec<u8>,
-    pub(super) truncated: bool,
-    /// Round-2 PIR entries (encoded `PirMessage`s), one per digest slot.
-    pub(super) pir_payloads: Arc<Vec<Vec<u8>>>,
-}
-
-#[cfg(feature = "unifomr")]
-pub(super) struct WindowCacheEntry<V> {
-    pub(super) end_hash: [u8; 32],
-    pub(super) approx_bytes: usize,
-    pub(super) value: V,
-}
-
-/// Small FIFO cache of per-window values keyed by `(start, end)` and checked
-/// against the hash of block `end`, bounded by entry count and bytes.
-#[cfg(feature = "unifomr")]
-pub(super) struct WindowCache<V> {
-    cap: usize,
-    max_bytes: usize,
-    pub(super) map: HashMap<(u32, u32), WindowCacheEntry<V>>,
-    pub(super) order: std::collections::VecDeque<(u32, u32)>,
-    pub(super) total_bytes: usize,
-}
-
-/// Round-1 windows: prepared BFV-NTT clue matrices plus their PIR entries.
-/// Only `GetUnifOmrDigestFromPool` inserts here.
-#[cfg(feature = "unifomr")]
-pub(super) type ClueWindowCache = WindowCache<Arc<FlattenedClueWindow>>;
-
-/// Round-2 PIR entries for windows Round 1 has not prepared. Only
-/// `FetchPirMessages` inserts here, so Round 2 never evicts a Round-1 window.
-#[cfg(feature = "unifomr")]
-pub(super) type PirPayloadCache = WindowCache<Arc<Vec<Vec<u8>>>>;
-
-#[cfg(feature = "unifomr")]
-impl ClueWindowCache {
-    const CLUE_WINDOW_CAP: usize = 8;
-    /// Bound prepared BFV-NTT clue-window RAM to 512 MiB across cached windows.
-    const CLUE_WINDOW_MAX_BYTES: usize = 512 * 1024 * 1024;
-
-    pub(super) fn new() -> Self {
-        WindowCache::with_limits(Self::CLUE_WINDOW_CAP, Self::CLUE_WINDOW_MAX_BYTES)
-    }
-
-    pub(super) fn window_bytes(window: &FlattenedClueWindow) -> usize {
-        window
-            .prepared
-            .approx_bytes()
-            .saturating_add(window.slot_heights_wire.len())
-            .saturating_add(pir_payload_bytes(&window.pir_payloads))
-    }
-}
-
-#[cfg(feature = "unifomr")]
-impl PirPayloadCache {
-    const PIR_WINDOW_CAP: usize = 4;
-    /// A full window is at most `MAX_OMR_MESSAGES` entries of about 1.1 KiB.
-    const PIR_WINDOW_MAX_BYTES: usize = 128 * 1024 * 1024;
-
-    pub(super) fn new() -> Self {
-        WindowCache::with_limits(Self::PIR_WINDOW_CAP, Self::PIR_WINDOW_MAX_BYTES)
-    }
-}
-
-#[cfg(feature = "unifomr")]
-pub(super) fn pir_payload_bytes(payloads: &[Vec<u8>]) -> usize {
-    payloads.iter().fold(0usize, |acc, v| {
-        acc.saturating_add(std::mem::size_of::<Vec<u8>>().saturating_add(v.capacity()))
-    })
-}
-
-#[cfg(feature = "unifomr")]
-impl<V: Clone> WindowCache<V> {
-    pub(super) fn with_limits(cap: usize, max_bytes: usize) -> Self {
-        Self {
-            cap,
-            max_bytes,
-            map: HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            total_bytes: 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub(super) fn get(&self, start: u32, end: u32, end_hash: [u8; 32]) -> Option<V> {
-        let hit = self.map.get(&(start, end))?;
-        (hit.end_hash == end_hash).then(|| hit.value.clone())
-    }
-
-    pub(super) fn insert(
-        &mut self,
-        start: u32,
-        end: u32,
-        end_hash: [u8; 32],
-        value: V,
-        approx_bytes: usize,
-    ) {
-        if approx_bytes > self.max_bytes {
-            return;
-        }
-        let key = (start, end);
-        if let Some(prev) = self.map.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
-            self.order.retain(|k| k != &key);
-        }
-        while self.order.len() >= self.cap
-            || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes
-        {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.map.remove(&old) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
-            }
-        }
-        self.order.push_back(key);
-        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-        self.map.insert(
-            key,
-            WindowCacheEntry {
-                end_hash,
-                approx_bytes,
-                value,
-            },
-        );
-    }
-}
-
-/// Slots of a window that stay after the message cap: at most
-/// `MAX_OMR_MESSAGES`, cut back to a whole height so no height is split.
-/// Returns `(kept, truncated)`. Round 1 and Round 2 both use it, so their slot
-/// layouts agree.
-#[cfg(feature = "unifomr")]
-pub(super) fn whole_height_cut(slot_heights: &[u32]) -> Result<(usize, bool), String> {
-    let max = crate::unifomr::MAX_OMR_MESSAGES;
-    if slot_heights.len() <= max {
-        return Ok((slot_heights.len(), false));
-    }
-    let boundary = slot_heights[max - 1];
-    let mut cut = max;
-    if slot_heights[max] == boundary {
-        while cut > 0 && slot_heights[cut - 1] == boundary {
-            cut -= 1;
-        }
-        if cut == 0 {
-            return Err(format!(
-                "single height {boundary} exceeds MAX_OMR_MESSAGES ({max})"
-            ));
-        }
-    }
-    Ok((cut, true))
-}
-
-/// `PirMessagesRequest.expected_end_hash`: empty skips the reorg check,
-/// otherwise it must be a 32-byte block hash.
-#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
-#[allow(clippy::result_large_err)]
-pub(super) fn parse_expected_end_hash(bytes: &[u8]) -> Result<Option<[u8; 32]>, Status> {
-    match <[u8; 32]>::try_from(bytes) {
-        Ok(hash) => Ok(Some(hash)),
-        Err(_) if bytes.is_empty() => Ok(None),
-        Err(_) => Err(Status::invalid_argument(format!(
-            "expected_end_hash must be empty or 32 bytes, got {}",
-            bytes.len()
-        ))),
-    }
-}
-
-/// Count and size checks on `PirMessagesRequest.query_ciphertexts` that need
-/// no window: 1..=`MAX_PIR_STRIPES` ciphertexts of at most
-/// `MAX_PIR_QUERY_CT_BYTES` each.
-#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
-#[allow(clippy::result_large_err)]
-pub(super) fn check_pir_query_shape(queries: &[Vec<u8>]) -> Result<(), Status> {
-    if queries.is_empty() {
-        return Err(Status::invalid_argument("query_ciphertexts required"));
-    }
-    if queries.len() > MAX_PIR_STRIPES {
-        return Err(Status::invalid_argument(format!(
-            "PIR query has {} stripes (max {MAX_PIR_STRIPES})",
-            queries.len()
-        )));
-    }
-    if queries.iter().any(|ct| ct.len() > MAX_PIR_QUERY_CT_BYTES) {
-        return Err(Status::invalid_argument(format!(
-            "PIR query ciphertext exceeds {MAX_PIR_QUERY_CT_BYTES} bytes"
-        )));
-    }
-    Ok(())
-}
-
 pub(super) struct CachedTipFacts {
     pub(super) height: u32,
     pub(super) hash: [u8; 32],
@@ -1263,17 +991,6 @@ pub(super) enum TipFactValue {
     Difficulty(String),
 }
 
-#[cfg(feature = "unifomr")]
-pub(super) struct UploadReservation {
-    pub(super) _bytes: Vec<tokio::sync::OwnedSemaphorePermit>,
-    pub(super) _slot: SlotGuard,
-}
-
-pub(super) fn upload_budget_permits(mib: usize) -> usize {
-    mib.saturating_mul(1024 * 1024).max(1)
-}
-
-#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
 pub(super) struct SlotGuard {
     pub(super) peer: IpAddr,
     pub(super) slots: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -1480,5 +1197,40 @@ pub(super) async fn block_target_from(
     {
         TipFactValue::BlockTarget(target) => target,
         TipFactValue::Difficulty(_) => 0,
+    }
+}
+
+/// What a wallet pads must be what the server accepts.
+#[cfg(fuzzing)]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
+pub(crate) fn fuzz_padded_range(start: u32, end: u32, tip: u32) {
+    let (padded_start, padded_end) = pad_block_range(start, end, tip);
+    assert!(padded_start <= padded_end && padded_end <= tip);
+    // A bucket cut short at an old tip is only valid close to our tip.
+    if padded_end - padded_start + 1 >= MIN_PADDED_RANGE_SPAN {
+        let refused = padded_range_rejection(padded_start, padded_end, tip, MAX_BLOCKS_PER_REQUEST);
+        assert_eq!(refused, None);
+    }
+    if padded_range_rejection(start, end, tip, MAX_BLOCKS_PER_REQUEST).is_none() {
+        assert!(start <= end && end <= tip && end - start < MAX_BLOCKS_PER_REQUEST);
+    }
+}
+
+/// The address from `X-Forwarded-For` is never one of the proxies.
+#[cfg(fuzzing)]
+#[cfg_attr(not(feature = "unifomr"), allow(dead_code))]
+pub(crate) fn fuzz_forwarded(headers: &str, trusted: &str) {
+    let trusted: Vec<String> = trusted
+        .split(' ')
+        .filter(|entry| is_valid_proxy_entry(entry))
+        .map(String::from)
+        .collect();
+    if let Some(ip) = client_ip_from_forwarded_headers(headers.lines(), &trusted) {
+        assert!(
+            !trusted
+                .iter()
+                .any(|entry| ip_matches_proxy_entry(ip, entry))
+        );
+        assert_eq!(rate_limit_ip(ip), rate_limit_ip(rate_limit_ip(ip)));
     }
 }

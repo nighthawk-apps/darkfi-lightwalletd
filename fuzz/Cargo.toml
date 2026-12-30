@@ -1,0 +1,72 @@
+[package]
+name = "darkfi-lightwalletd-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+darkfi-lightwalletd = { path = "..", features = ["unifomr"] }
+tempfile = "3"
+
+# Debug assertions for our code. fhe rechecks a division in every modular
+# multiplication, which leaves about one execution per second.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.fhe-math]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.fhe]
+debug-assertions = false
+overflow-checks = false
+
+# Not part of the main package: fuzz builds need coverage flags.
+[workspace]
+
+# Same patches as the main package, so the fuzzed code is the shipped code.
+[patch.crates-io]
+halo2_proofs = { git = "https://github.com/parazyd/halo2", branch = "v050" }
+halo2_gadgets = { git = "https://github.com/parazyd/halo2", branch = "v050" }
+url = { git = "https://github.com/darkrenaissance/rust-url", branch = "v258" }
+
+[[bin]]
+name = "bounded_codec_decode"
+path = "fuzz_targets/bounded_codec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clue_directory"
+path = "fuzz_targets/clue_directory.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_range_and_xff"
+path = "fuzz_targets/http_range_and_xff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_upload"
+path = "fuzz_targets/session_upload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "window_requests"
+path = "fuzz_targets/window_requests.rs"
+test = false
+doc = false
+bench = false

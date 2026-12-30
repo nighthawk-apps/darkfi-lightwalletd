@@ -31,5 +31,5 @@ in [`changelog.d/`](changelog.d/README.md) named `<slug>.<category>.md`.
    ```bash
    python3 scripts/combine-changelog.py <X.Y.Z>
    ```
-3. Bump `<X.Y.Z>` in `Cargo.toml`, `Cargo.lock` (`cargo check`), `README.md`, and `docs/unifomr_mvp_limits.md`.
+3. Bump `<X.Y.Z>` in `Cargo.toml`, `Cargo.lock` (`cargo check`), and `README.md`.
 4. Commit, tag `v<X.Y.Z>`, push branch and tag, and publish the GitHub release using the new `CHANGELOG.md` section.

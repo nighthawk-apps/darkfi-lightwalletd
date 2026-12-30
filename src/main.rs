@@ -310,7 +310,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "unifomr")]
     info!(
         target: "lightwalletd",
-        "UnifOMR enabled (RegisterDetectionKey + GetUnifOmrDigestFromPool + FetchPirMessages + GetClueKeyBucket)"
+        "UnifOMR enabled ({})",
+        darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME
     );
     #[cfg(not(feature = "unifomr"))]
     info!(
@@ -334,25 +335,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tip_rx,
         config.trusted_proxies.clone(),
     );
-    service.apply_resource_caps(
-        config.max_detection_key_bytes,
-        config.max_send_peer_entries,
-        config.rate_limit_gc_threshold,
-        config.upload_budget_mib,
-        config.max_uploads_per_ip,
-    );
-    service.apply_fhe_pool_config(
-        config.fhe_workers,
-        config.detection_pool_handles,
-        config.detection_pool_mib,
-        config.upload_deadline_s,
-        config.detection_key_ttl_secs,
-        config.omr_rayon_threads,
-    );
+    service.apply_resource_caps(config.max_send_peer_entries, config.rate_limit_gc_threshold);
+    #[cfg(feature = "unifomr")]
+    service.apply_omr_config(&config);
     service.apply_stream_and_sendtx_limits(
         config.max_concurrent_stream_rpcs,
         config.max_concurrent_sendtx_mib,
     );
+
+    #[cfg(feature = "unifomr")]
+    let _range_counts = service.spawn_omr_range_counts();
 
     // Periodic 60s INFO metrics summary using lock-free atomic counters.
     let service_metrics = service.metrics();
@@ -384,7 +376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format_tip_age(metrics_cache.tip_fetched_unix().ok().unwrap_or(0), now_unix);
             info!(
                 target: "lightwalletd::metrics",
-                "summary: rpc_requests={} (+{}) rate_limited={} (+{}) active_streams={} stream_rejected={} sendtx_rejected={} omr_digests={} omr_ms={} pir_reqs={} pir_limbs={} pir_ms={} tip_height={} tip_age={}",
+                "summary: rpc_requests={} (+{}) rate_limited={} (+{}) active_streams={} stream_rejected={} sendtx_rejected={} omr_digests={} omr_ms={} pir_reqs={} pir_query_cts={} pir_ms={} tip_height={} tip_age={}",
                 snap.rpc_requests,
                 req_delta,
                 snap.rate_limited,
@@ -395,7 +387,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 snap.omr_digest_requests,
                 snap.omr_digest_ms_total,
                 snap.pir_requests,
-                snap.pir_limbs_total,
+                snap.pir_query_cts_total,
                 snap.pir_ms_total,
                 tip_height,
                 tip_age,

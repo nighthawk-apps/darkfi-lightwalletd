@@ -29,13 +29,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tonic::{Request, Response, Status};
 
-// PoolReject is named by the unifomr handlers. The default build and unit
-// tests still import it with the other pool types.
-#[cfg_attr(not(feature = "unifomr"), allow(unused_imports))]
-use crate::detection_pool::{self, DetectionKeyPool, PoolReject, PooledDetectionKey};
-
-#[cfg(feature = "unifomr")]
-use crate::cache::ClueStoreError;
 use crate::{
     cache::Cache,
     compact_block::CompactBlock,
@@ -46,6 +39,9 @@ use crate::{
 };
 
 mod helpers;
+#[cfg(feature = "unifomr")]
+#[allow(clippy::result_large_err)]
+pub(crate) mod omr;
 mod rpc;
 mod service;
 #[cfg(test)]

@@ -12,7 +12,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # blackhawk commit providing blackhawk-unifomr and the shared lightwallet.proto.
-  BLACKHAWK_PIN: aa463f914cd35b3cba7aef62325dd6b104faa23b
+  BLACKHAWK_PIN: c2163e5599190ffcde5ed769bb0235ec9246300e
 
 jobs:
   check:
@@ -103,3 +103,47 @@ jobs:
           else
             python3 scripts/check-changelog.py
           fi
+
+  fuzz:
+    name: Fuzz smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout darkfi-lightwalletd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: darkfi-lightwalletd
+
+      - name: Checkout blackhawk (blackhawk-unifomr)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: nighthawk-apps/blackhawk
+          ref: ${{ env.BLACKHAWK_PIN }}
+          path: blackhawk
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+
+      - name: Fetch pinned darkfi-nighthawk-testnet
+        working-directory: darkfi-lightwalletd
+        run: ./scripts/fetch-darkfi.sh
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: darkfi-lightwalletd/fuzz
+
+      - name: Check formatting
+        working-directory: darkfi-lightwalletd/fuzz
+        run: cargo fmt --check -p darkfi-lightwalletd-fuzz
+
+      # Every seed and 15 seconds of new inputs per target. The nightly
+      # workflow (fuzz.yml) runs longer.
+      - name: Run every fuzz target
+        working-directory: darkfi-lightwalletd
+        run: FUZZ_JOBS=2 ./scripts/fuzz.sh all 15

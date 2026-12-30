@@ -7,14 +7,16 @@
 
 Privacy-preserving gRPC light-wallet server for the **DarkFi** network. Indexes blocks from `darkfid` into compact blocks in sled and serves light clients over gRPC.
 
-**0.3.27** · gRPC proto `3.0.0` · DarkFi pin `5d4ee050f` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.13` · Aligns with Nighthawk Android `3.4.01`, iOS `3.4.01`, Desktop `3.4.1`, and Moonshine `3.4.1`. Public testnet clients use `https://testnet.lightwalletd.com`.
+**0.3.27** · gRPC proto `4.0.0` · DarkFi pin `5d4ee050f` (Arti 0.49) · Shared UnifOMR via [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.13` · Aligns with Nighthawk Android `3.4.01`, iOS `3.4.01`, Desktop `3.4.1`, and Moonshine `3.4.1`. Public testnet clients use `https://testnet.lightwalletd.com`.
 
 **Current status (2026-12-29):** GitHub release [`v0.3.27`](https://github.com/nighthawk-apps/darkfi-lightwalletd/releases/tag/v0.3.27) is the current server. Public testnet `https://testnet.lightwalletd.com` answered HTTP 200. DAO vote format changed in this train: update wallets and this server together. `mainnet.lightwalletd.com` is not in DNS.
+
+**Security review (2026-12-29):** a local review checked git-history secrets, `cargo deny` advisories, and fail-closed TLS for public binds. This is not an OWASP certification.
 
 ## Overview
 
 - **Default binary:** Compact-block sync for wallet trial decryption (`omit_omr_clues` strips unused OMR clues on `GetCompactOutputBodies`), nullifiers, note commitments, checkpoints, and mempool-verified broadcast.
-- **Opt-in UnifOMR (`--features unifomr`):** Experimental UnifOMR v3 (scheme `unifomr-v2` on the wire): detector (`~30 MiB` seeded raw-NTT det-keys, `40 KiB` digests, parsed key pool) + fixed-shape message PIR (`FetchPirMessages`) and a recipient-signed, bucketed clue-key directory (`GetClueKeyBucket`).
+- **Opt-in UnifOMR (`--features unifomr`):** Experimental [UnifOMR v4](docs/unifomr-v4.md) for busy chains: encrypted digests that only the wallet can read, compact retrieval of up to 20 messages per window, and a recipient-signed clue-key directory of up to 512 addresses. A wallet uploads 31.1 MiB of keys a day, so on a quiet chain it costs more traffic than normal sync. Payments on DarkFi are not post-quantum, with or without it.
 - **Fail-closed transport:** Cleartext is permitted only on loopback (`127.0.0.1` / `::1` / `localhost`); public binds require TLS PEM certs.
 
 ## Prerequisites & build
@@ -32,6 +34,9 @@ Requires **Rust 1.97+** (edition 2024), **`protoc`** (`brew install protobuf`), 
 # Tests, without and with UnifOMR
 cargo test --locked --all-targets
 cargo test --locked --release --features unifomr
+
+# Fuzz the parsers for 60 seconds each (fuzz/README.md)
+./scripts/fuzz.sh all 60
 ```
 
 ## Quick run
@@ -53,7 +58,7 @@ Generate self-signed or Let's Encrypt certs and leaf SHA-256 TLS pin for non-loo
 - [Extended README](docs/readme-extended.md) — architecture, full config & client wiring, gRPC API & wire constants, feature/privacy matrices, infrastructure sizing, and UnifOMR benchmarks
 - [MCP & AI Agent Connector Guide](docs/mcp-agents.md) — why `darkfi-lightwalletd` stays gRPC-only and how AI agents connect via `blackhawk-mcp`
 - [Operations guide](docs/OPERATIONS.md) · [TLS pinning](docs/TLS_PINNING.md) · [Deploy hardening](docs/deploy-hardening.md) · [Connectivity triage](docs/connectivity-triage.md)
-- [UnifOMR limits](docs/unifomr_mvp_limits.md) · [Verification checklist](docs/verification-checklist.md)
+- [UnifOMR v4: protocol, costs and limits](docs/unifomr-v4.md) · [Verification checklist](docs/verification-checklist.md)
 - [Threat model](docs/security-threat-model.md) · [Localnet and testnet reference](docs/TESTNET_REFERENCE.md) · [Proposals for upstream DarkFi](docs/DARKFI_PROPOSALS.md)
 - [Changelog](CHANGELOG.md) · [Contributing & Releasing](CONTRIBUTING.md)
 

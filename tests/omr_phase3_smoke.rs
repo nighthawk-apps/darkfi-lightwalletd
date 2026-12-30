@@ -1,6 +1,4 @@
-//! Phase 3: lightweight OMR wire / rate-limit unit tests.
-//! Full cross-repo e2e (send clue → digest → decrypt → note) belongs in CI
-//! once a shared `darkfi-omr-core` crate lands.
+//! Per-peer rate limiter of the UnifOMR requests.
 
 use darkfi_lightwalletd::rate_limit::PeerRateLimiter;
 use std::net::IpAddr;

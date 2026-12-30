@@ -1,0 +1,4 @@
+- The gRPC protocol is `4.0.0`. Update the server and the wallets together: they refuse each other's versions.
+- The cache has a new format. The first start after this update deletes the cached blocks and reads them from darkfid again. It also drops the clues and clue keys of the old scheme. Wallets register again with their next UnifOMR session.
+- Pruning keeps whole groups of 4,096 blocks, because a UnifOMR window needs all of its blocks.
+- `upload_budget_mib` must be at least 32 and `detection_pool_mib` at least 72, the size of one session.

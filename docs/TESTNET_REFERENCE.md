@@ -71,4 +71,4 @@ Testnet can be reset. After a reset, delete darkfid's database, lightwalletd's c
 
 ## darkfid methods that lightwalletd calls
 
-`blockchain.last_confirmed_block`, `blockchain.get_block`, `blockchain.get_tx`, `blockchain.block_target`, `blockchain.get_difficulty`, `blockchain.lookup_zkas`, `blockchain.get_contract_state`, `blockchain.get_contract_state_key`, `tx.pending`, `tx.broadcast`.
+`blockchain.last_confirmed_block`, `blockchain.get_block`, `blockchain.get_tx`, `blockchain.block_target`, `blockchain.get_difficulty`, `blockchain.lookup_zkas`, `tx.pending`, `tx.broadcast`.
