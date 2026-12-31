@@ -119,17 +119,9 @@ pub async fn process_block(block: &BlockInfo) -> Result<CompactBlock> {
             let data = &call.data;
 
             if contract_id == *DAO_CONTRACT_ID {
-                match compact_dao_call(tx_hash.inner(), data) {
-                    Ok(Some(record)) => dao_calls.push(record),
-                    Ok(None) => {}
-                    Err(e) => {
-                        warn!(
-                            target: "lightwalletd::block_processor",
-                            "Skipping DAO call in tx {}: {e}",
-                            tx_hash
-                        );
-                    }
-                }
+                // Fail closed: a DAO call that cannot be indexed must not leave
+                // a compact block that the poller would cache as complete.
+                dao_calls.push(compact_dao_call(tx_hash.inner(), data)?);
                 continue;
             }
 
@@ -459,14 +451,21 @@ fn output_to_compact(
 }
 
 /// Keep the DAO fields a light client can decrypt. Proofs stay on the transaction.
-fn compact_dao_call(tx_hash: &[u8; 32], data: &[u8]) -> Result<Option<CompactDaoCallRecord>> {
+///
+/// Empty data, an unknown discriminant, or params that fail to deserialize are
+/// processing errors so the block is not cached with a partial DAO index.
+fn compact_dao_call(tx_hash: &[u8; 32], data: &[u8]) -> Result<CompactDaoCallRecord> {
     if data.is_empty() {
-        return Ok(None);
+        return Err(LightWalletError::ProcessingError(
+            "DAO call data is empty".into(),
+        ));
     }
-    let func = match DaoFunction::try_from(data[0]) {
-        Ok(func) => func,
-        Err(_) => return Ok(None),
-    };
+    let func = DaoFunction::try_from(data[0]).map_err(|_| {
+        LightWalletError::ProcessingError(format!(
+            "Unknown DAO function discriminant 0x{:02x}",
+            data[0]
+        ))
+    })?;
     let (bulla, payload) = match func {
         DaoFunction::Mint => {
             let params: DaoMintParams = deserialize(&data[1..])
@@ -528,12 +527,12 @@ fn compact_dao_call(tx_hash: &[u8; 32], data: &[u8]) -> Result<Option<CompactDao
             )
         }
     };
-    Ok(Some(CompactDaoCallRecord {
+    Ok(CompactDaoCallRecord {
         tx_hash: *tx_hash,
         kind: func as u32,
         bulla,
         payload,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -974,5 +973,89 @@ mod tests {
             compact.txs[0].outputs.len(),
             compact_output_count(&tx).unwrap()
         );
+    }
+
+    /// Truncated DAO params must fail the block so a partial DAO index is never cached.
+    #[tokio::test]
+    async fn undecodable_dao_call_fails_the_block() {
+        let mut data = vec![DaoFunction::Propose as u8];
+        data.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let mut block = make_empty_block(15);
+        block.txs.push(tx_with_call(*DAO_CONTRACT_ID, data));
+
+        let err = process_block(&block).await.unwrap_err();
+        assert!(
+            matches!(err, LightWalletError::ProcessingError(_)),
+            "expected ProcessingError for truncated DAO params, got {err:?}"
+        );
+    }
+
+    /// Empty DAO call data is undecodable and must not be skipped.
+    #[tokio::test]
+    async fn empty_dao_call_fails_the_block() {
+        let mut block = make_empty_block(16);
+        block.txs.push(tx_with_call(*DAO_CONTRACT_ID, vec![]));
+
+        let err = process_block(&block).await.unwrap_err();
+        assert!(
+            matches!(err, LightWalletError::ProcessingError(_)),
+            "expected ProcessingError for empty DAO data, got {err:?}"
+        );
+    }
+
+    /// An unknown DAO discriminant is not indexed, so the block must fail closed.
+    #[tokio::test]
+    async fn unknown_dao_function_fails_the_block() {
+        let mut block = make_empty_block(17);
+        block
+            .txs
+            .push(tx_with_call(*DAO_CONTRACT_ID, vec![0xFF, 0x01]));
+
+        let err = process_block(&block).await.unwrap_err();
+        assert!(
+            matches!(err, LightWalletError::ProcessingError(_)),
+            "expected ProcessingError for unknown DAO function, got {err:?}"
+        );
+    }
+
+    /// A valid Money call next to a truncated DAO call must not yield a compact block.
+    #[tokio::test]
+    async fn money_call_does_not_hide_an_undecodable_dao_call() {
+        use darkfi_money_contract::model::{Coin, MoneyTokenMintParamsV1};
+        use darkfi_sdk::pasta::pallas;
+
+        let coin = Coin::from(pallas::Base::from(3u64));
+        let params = MoneyTokenMintParamsV1 {
+            coin,
+            enc_note: dummy_note(),
+        };
+        let mut money = vec![MoneyFunction::TokenMintV1 as u8];
+        money.extend(serialize(&params));
+        let mut dao = vec![DaoFunction::Vote as u8];
+        dao.extend_from_slice(&[0x00]);
+
+        let mut block = make_empty_block(18);
+        block.txs.push(tx_with_call(*MONEY_CONTRACT_ID, money));
+        block.txs.push(tx_with_call(*DAO_CONTRACT_ID, dao));
+
+        let err = process_block(&block).await.unwrap_err();
+        assert!(
+            matches!(err, LightWalletError::ProcessingError(_)),
+            "expected ProcessingError when a DAO call cannot be decoded, got {err:?}"
+        );
+    }
+
+    /// Valid non-DAO, non-Money calls stay skipped after DAO decode failures fail closed.
+    #[tokio::test]
+    async fn valid_non_dao_calls_are_still_skipped() {
+        let mut block = make_empty_block(19);
+        block
+            .txs
+            .push(tx_with_call(non_money_contract_id(), vec![0x00, 0x01, 0x02]));
+        block.txs.push(tx_with_call(*MONEY_CONTRACT_ID, vec![0xFF]));
+
+        let compact = process_block(&block).await.unwrap();
+        assert!(compact.txs.is_empty());
+        assert!(compact.dao_calls.is_empty());
     }
 }

@@ -2565,3 +2565,218 @@ async fn lookup_zkas_maps_not_found_separately_from_internal_errors() {
     .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable);
 }
+
+/// Two `GetTransaction` misses both see a current empty mempool. A reused
+/// snapshot must not be treated as proof that a later hash is gone.
+#[tokio::test]
+async fn get_transaction_misses_refresh_before_reporting_not_found() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, calls) =
+        spawn_scripted_darkfid(RPC_NOT_FOUND, &[RPC_NO_PENDING], &[RPC_NOT_FOUND]).await;
+    let svc = service_for(&cache, &url);
+
+    for n in [0x11u8, 0x22] {
+        let status = svc
+            .get_transaction(Request::new(proto::TxHash {
+                hash: vec![n; 32],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+    }
+
+    let pending_calls = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|method| **method == "tx.pending")
+        .count();
+    assert!(
+        pending_calls >= 2,
+        "a cached miss must dump tx.pending again before NOT_FOUND, got {pending_calls}"
+    );
+}
+
+/// Repeated `GetTransaction` hits on a pending hash share one `tx.pending` dump.
+#[tokio::test]
+async fn get_transaction_pending_hits_reuse_one_mempool_snapshot() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let (_, tx_hash) = empty_tx();
+    let in_mempool = format!(r#""result":["{}"]"#, hex::encode(tx_hash));
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, calls) =
+        spawn_scripted_darkfid(RPC_NOT_FOUND, &[&in_mempool], &[RPC_NOT_FOUND]).await;
+    let svc = service_for(&cache, &url);
+
+    for _ in 0..2 {
+        let pending = svc
+            .get_transaction(Request::new(proto::TxHash {
+                hash: tx_hash.to_vec(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(pending.code(), tonic::Code::Unavailable);
+    }
+
+    let pending_calls = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|method| **method == "tx.pending")
+        .count();
+    assert_eq!(
+        pending_calls, 1,
+        "pending GetTransaction hits must share one mempool snapshot"
+    );
+}
+
+/// A hash that is in the cached mempool snapshot is still reported pending.
+/// A later miss refreshes so a hash that is not in that snapshot can still
+/// be reported gone only after darkfid says so.
+#[tokio::test]
+async fn get_transaction_still_sees_a_pending_hash_from_the_snapshot() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let (_, tx_hash) = empty_tx();
+    let in_mempool = format!(r#""result":["{}"]"#, hex::encode(tx_hash));
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, calls) =
+        spawn_scripted_darkfid(RPC_NOT_FOUND, &[&in_mempool], &[RPC_NOT_FOUND]).await;
+    let svc = service_for(&cache, &url);
+
+    let pending = svc
+        .get_transaction(Request::new(proto::TxHash {
+            hash: tx_hash.to_vec(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(pending.code(), tonic::Code::Unavailable);
+
+    let missing = svc
+        .get_transaction(Request::new(proto::TxHash {
+            hash: vec![0x33; 32],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+
+    let pending_calls = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|method| **method == "tx.pending")
+        .count();
+    assert!(
+        pending_calls >= 2,
+        "a miss after a cached pending hit must dump tx.pending again, got {pending_calls}"
+    );
+}
+
+/// A hash that enters the mempool after an empty snapshot must not be
+/// reported `NOT_FOUND`. Unfixed code reused that snapshot for one second
+/// and treated the miss as gone.
+#[tokio::test]
+async fn get_transaction_sees_a_hash_that_entered_the_mempool_after_the_snapshot() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let (_, tx_hash) = empty_tx();
+    let in_mempool = format!(r#""result":["{}"]"#, hex::encode(tx_hash));
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, calls) = spawn_scripted_darkfid(
+        RPC_NOT_FOUND,
+        &[RPC_NO_PENDING, &in_mempool],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    let svc = service_for(&cache, &url);
+
+    let miss = svc
+        .get_transaction(Request::new(proto::TxHash {
+            hash: vec![0x55; 32],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(miss.code(), tonic::Code::NotFound);
+
+    let pending = svc
+        .get_transaction(Request::new(proto::TxHash {
+            hash: tx_hash.to_vec(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        pending.code(),
+        tonic::Code::Unavailable,
+        "a pending hash missing from a reused snapshot must not be NOT_FOUND"
+    );
+
+    let pending_calls = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|method| **method == "tx.pending")
+        .count();
+    assert!(
+        pending_calls >= 2,
+        "GetTransaction must refresh tx.pending after a cached miss, got {pending_calls}"
+    );
+}
+
+/// Broadcast confirmation refreshes `tx.pending` so a cached empty snapshot
+/// cannot hide a transaction darkfid just accepted.
+#[tokio::test]
+async fn send_transaction_confirm_refreshes_a_cached_empty_mempool() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let (raw_tx, tx_hash) = empty_tx();
+    let hash_hex = hex::encode(tx_hash);
+    let in_mempool = format!(r#""result":["{hash_hex}"]"#);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, calls) = spawn_scripted_darkfid(
+        &format!(r#""result":"{hash_hex}""#),
+        &[RPC_NO_PENDING, &in_mempool],
+        &[RPC_NOT_FOUND],
+    )
+    .await;
+    let svc = service_for(&cache, &url);
+
+    let miss = svc
+        .get_transaction(Request::new(proto::TxHash {
+            hash: vec![0x44; 32],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(miss.code(), tonic::Code::NotFound);
+
+    let resp = svc
+        .send_transaction(Request::new(proto::RawTransaction {
+            data: raw_tx,
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: vec![],
+            extra_omr_clues: vec![],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        resp.error.is_empty(),
+        "confirm must refresh the mempool, got {}",
+        resp.error
+    );
+    assert_eq!(resp.tx_hash, tx_hash.to_vec());
+
+    let pending_calls = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|method| **method == "tx.pending")
+        .count();
+    assert!(
+        pending_calls >= 2,
+        "confirm must dump tx.pending again after a cached miss, got {pending_calls}"
+    );
+}

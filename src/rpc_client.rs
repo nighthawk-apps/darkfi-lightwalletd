@@ -28,6 +28,10 @@ use url::Url;
 
 use crate::error::{LightWalletError, Result};
 
+/// Cap hashes accepted from one `tx.pending` dump. A larger set is rejected
+/// before the hashes are copied, so a runaway mempool cannot fill memory.
+pub(crate) const MAX_PENDING_TX_HASHES: usize = 16_384;
+
 /// Client for communicating with a darkfid full node via JSON-RPC.
 pub struct DarkfidRpcClient {
     /// The URL of the darkfid JSON-RPC endpoint
@@ -247,6 +251,12 @@ impl DarkfidRpcClient {
         let arr = response.get::<Vec<JsonValue>>().ok_or_else(|| {
             LightWalletError::RpcError("Expected array response for tx.pending".to_string())
         })?;
+        if arr.len() > MAX_PENDING_TX_HASHES {
+            return Err(LightWalletError::RpcError(format!(
+                "tx.pending returned {} hashes (cap {MAX_PENDING_TX_HASHES})",
+                arr.len()
+            )));
+        }
 
         let mut hashes = Vec::with_capacity(arr.len());
         for entry in arr {
@@ -892,6 +902,39 @@ mod tests {
         let err = client.lookup_zkas("any").await.unwrap_err();
         assert!(matches!(err, LightWalletError::RpcError(_)));
         assert!(!err.is_not_found());
+        server.await.unwrap();
+    }
+
+    /// A `tx.pending` dump larger than [`MAX_PENDING_TX_HASHES`] is rejected
+    /// before the hashes are copied into the client index.
+    #[tokio::test]
+    async fn get_pending_tx_hashes_rejects_oversized_mempool() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let oversized = MAX_PENDING_TX_HASHES + 1;
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hashes: Vec<String> = (0..oversized)
+                .map(|i| format!("\"{i:064x}\""))
+                .collect();
+            let resp = format!(
+                r#"{{"jsonrpc":"2.0","result":[{}],"id":1}}"#,
+                hashes.join(",")
+            ) + "\n";
+            w.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = DarkfidRpcClient::new_simple(Url::parse(&format!("tcp://{addr}")).unwrap());
+        let err = client.get_pending_tx_hashes().await.unwrap_err();
+        assert!(
+            matches!(err, LightWalletError::RpcError(_)),
+            "expected RpcError for oversized mempool, got {err:?}"
+        );
         server.await.unwrap();
     }
 }

@@ -112,6 +112,10 @@ pub(super) const MAX_SEND_PEER_ENTRIES: usize = 100_000;
 
 /// How long a sent transaction counts as possibly pending.
 pub(super) const RECENT_TX_TTL: Duration = Duration::from_secs(1800);
+/// Reuse one `tx.pending` snapshot for this long so repeated `GetTransaction`
+/// hits on a pending hash share a mempool dump. A miss on a reused snapshot
+/// is not proof of absence: the mempool may have changed since the dump.
+pub(super) const MEMPOOL_INDEX_TTL: Duration = Duration::from_secs(1);
 /// Most transactions remembered as sent.
 pub(super) const MAX_RECENT_TXS: usize = 10_000;
 /// Most bytes kept of them. A single one can have `max_tx_bytes`.
@@ -503,6 +507,14 @@ pub(super) fn cache_status(e: impl std::fmt::Display) -> Status {
 
 pub(super) fn backend_unavailable() -> Status {
     Status::unavailable("backend unavailable")
+}
+
+/// Bounded mempool hash set reused to confirm a pending `GetTransaction` hash.
+pub(super) struct CachedMempoolIndex {
+    /// Lowercase hex hashes from the last `tx.pending` dump.
+    pub(super) hashes: HashSet<String>,
+    /// When that dump was stored.
+    pub(super) fetched_at: Instant,
 }
 
 /// Where darkfid has a transaction.

@@ -22,7 +22,7 @@
 //! Each method reads from the local sled cache (populated by the block processor)
 //! and streams/returns data to wallet clients.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

@@ -18,6 +18,8 @@ pub struct LightWalletService {
     pub(super) recent_send_peers: Arc<Mutex<SendPeerTable>>,
     /// Transactions darkfid took or may have taken in the last [`RECENT_TX_TTL`].
     pub(super) recent_txs: Arc<Mutex<HashMap<[u8; 32], RecentTx>>>,
+    /// Last bounded `tx.pending` snapshot, reused to confirm a pending hash.
+    pub(super) mempool_index: Arc<tokio::sync::Mutex<Option<CachedMempoolIndex>>>,
     /// Tip height watch from the chain poller (wakes SubscribeBlocks).
     pub(super) tip_notify: tokio::sync::watch::Receiver<u32>,
     /// In-flight block-range streams across every connection.
@@ -96,6 +98,7 @@ impl LightWalletService {
             max_tx_bytes,
             recent_send_peers: Arc::new(Mutex::new(SendPeerTable::new())),
             recent_txs: Arc::new(Mutex::new(HashMap::new())),
+            mempool_index: Arc::new(tokio::sync::Mutex::new(None)),
             tip_notify,
             block_range_permits: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCK_RANGE_STREAMS)),
             subscribe_permits: Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBE_STREAMS)),
@@ -382,25 +385,98 @@ impl LightWalletService {
     }
 
     /// Ask darkfid once where a transaction is. An error means it could not say.
+    ///
+    /// `GetTransaction` may reuse a short-lived mempool snapshot to confirm a
+    /// hash is pending. A miss on that snapshot refreshes `tx.pending` so a
+    /// hash that entered the mempool after the dump is not reported gone.
     pub(super) async fn lookup_tx(
         &self,
         tx_hash_hex: &str,
     ) -> Result<TxLookup, crate::error::LightWalletError> {
+        self.lookup_tx_with(tx_hash_hex, false).await
+    }
+
+    /// Same as [`Self::lookup_tx`], but always refresh the mempool snapshot.
+    ///
+    /// Broadcast confirmation and post-error follow-up need a current view:
+    /// a cached empty set from a moment earlier would hide a just-accepted tx.
+    pub(super) async fn lookup_tx_fresh(
+        &self,
+        tx_hash_hex: &str,
+    ) -> Result<TxLookup, crate::error::LightWalletError> {
+        self.lookup_tx_with(tx_hash_hex, true).await
+    }
+
+    /// Look up `tx_hash_hex` in the mempool snapshot, then on chain.
+    async fn lookup_tx_with(
+        &self,
+        tx_hash_hex: &str,
+        refresh_mempool: bool,
+    ) -> Result<TxLookup, crate::error::LightWalletError> {
         use crate::error::LightWalletError;
+        let needle = tx_hash_hex.trim().to_ascii_lowercase();
         // Mempool first: a transaction moves from there to the chain, so the
         // other order can miss it in both.
-        let pending = match self.rpc_client.get_pending_tx_hashes().await {
-            Ok(pending) if pending.iter().any(|h| h == tx_hash_hex) => {
-                return Ok(TxLookup::Pending);
-            }
+        let pending = match self.mempool_contains(&needle, refresh_mempool).await {
+            Ok(true) => return Ok(TxLookup::Pending),
             Err(e) if e.is_connection() => return Err(e),
             other => other,
         };
-        match self.rpc_client.get_tx(tx_hash_hex).await {
+        match self.rpc_client.get_tx(&needle).await {
             Ok(raw_tx) => Ok(TxLookup::OnChain(raw_tx)),
             Err(LightWalletError::TxNotFound(_)) => pending.map(|_| TxLookup::Absent),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether `needle` is in the mempool.
+    ///
+    /// A snapshot younger than [`MEMPOOL_INDEX_TTL`] may confirm that a hash
+    /// is pending. A miss on a reused snapshot is not proof of absence, so
+    /// this dumps `tx.pending` again before returning false unless the dump
+    /// was taken for this call. `refresh` always dumps first.
+    ///
+    /// Concurrent callers share one in-flight dump. The snapshot is bounded by
+    /// [`crate::rpc_client::MAX_PENDING_TX_HASHES`].
+    async fn mempool_contains(
+        &self,
+        needle: &str,
+        refresh: bool,
+    ) -> Result<bool, crate::error::LightWalletError> {
+        let mut guard = self.mempool_index.lock().await;
+        let stale = guard
+            .as_ref()
+            .is_none_or(|idx| idx.fetched_at.elapsed() >= MEMPOOL_INDEX_TTL);
+        let mut fetched = false;
+        if refresh || stale {
+            self.refresh_mempool_index(&mut guard).await?;
+            fetched = true;
+        }
+        if guard
+            .as_ref()
+            .is_some_and(|idx| idx.hashes.contains(needle))
+        {
+            return Ok(true);
+        }
+        if !fetched {
+            self.refresh_mempool_index(&mut guard).await?;
+        }
+        Ok(guard
+            .as_ref()
+            .is_some_and(|idx| idx.hashes.contains(needle)))
+    }
+
+    /// Fetch `tx.pending` and replace the cached mempool snapshot.
+    async fn refresh_mempool_index(
+        &self,
+        guard: &mut Option<CachedMempoolIndex>,
+    ) -> Result<(), crate::error::LightWalletError> {
+        let hashes = self.rpc_client.get_pending_tx_hashes().await?;
+        *guard = Some(CachedMempoolIndex {
+            hashes: hashes.into_iter().collect(),
+            fetched_at: Instant::now(),
+        });
+        Ok(())
     }
 
     pub(super) async fn confirm_tx_in_mempool_or_chain(
@@ -410,7 +486,7 @@ impl LightWalletService {
         let needle = tx_hash_hex.trim().to_ascii_lowercase();
         let mut last = Ok(false);
         for attempt in 0..4 {
-            last = match self.lookup_tx(&needle).await {
+            last = match self.lookup_tx_fresh(&needle).await {
                 Ok(TxLookup::Absent) => Ok(false),
                 Ok(_) => return Ok(true),
                 Err(e) if e.is_connection() => return Err(e),
@@ -432,7 +508,7 @@ impl LightWalletService {
         &self,
         tx_hash: &[u8; 32],
     ) -> PreBroadcastFollowup {
-        match self.lookup_tx(&hex::encode(tx_hash)).await {
+        match self.lookup_tx_fresh(&hex::encode(tx_hash)).await {
             Ok(TxLookup::Absent) if !self.was_sent(tx_hash) => {
                 PreBroadcastFollowup::BroadcastFailed
             }
