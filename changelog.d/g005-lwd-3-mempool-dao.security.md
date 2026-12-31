@@ -1,0 +1,1 @@
+- Bound GetTransaction mempool fallback and fail closed on undecodable DAO calls.

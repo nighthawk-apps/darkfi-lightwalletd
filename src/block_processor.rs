@@ -1049,9 +1049,10 @@ mod tests {
     #[tokio::test]
     async fn valid_non_dao_calls_are_still_skipped() {
         let mut block = make_empty_block(19);
-        block
-            .txs
-            .push(tx_with_call(non_money_contract_id(), vec![0x00, 0x01, 0x02]));
+        block.txs.push(tx_with_call(
+            non_money_contract_id(),
+            vec![0x00, 0x01, 0x02],
+        ));
         block.txs.push(tx_with_call(*MONEY_CONTRACT_ID, vec![0xFF]));
 
         let compact = process_block(&block).await.unwrap();

@@ -2579,9 +2579,7 @@ async fn get_transaction_misses_refresh_before_reporting_not_found() {
 
     for n in [0x11u8, 0x22] {
         let status = svc
-            .get_transaction(Request::new(proto::TxHash {
-                hash: vec![n; 32],
-            }))
+            .get_transaction(Request::new(proto::TxHash { hash: vec![n; 32] }))
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::NotFound);

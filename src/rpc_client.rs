@@ -919,9 +919,7 @@ mod tests {
             let mut reader = BufReader::new(r);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
-            let hashes: Vec<String> = (0..oversized)
-                .map(|i| format!("\"{i:064x}\""))
-                .collect();
+            let hashes: Vec<String> = (0..oversized).map(|i| format!("\"{i:064x}\"")).collect();
             let resp = format!(
                 r#"{{"jsonrpc":"2.0","result":[{}],"id":1}}"#,
                 hashes.join(",")
