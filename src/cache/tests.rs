@@ -133,6 +133,31 @@ fn missing_tip_block_is_repaired_on_open() {
     assert!(cache.get_compact_block(1).unwrap().is_some());
 }
 
+/// `get_tip` must return the snapshot pair even if the legacy keys are torn.
+#[test]
+fn get_tip_reads_atomic_snapshot_not_torn_legacy_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().to_str().unwrap()).unwrap();
+    cache.insert_compact_block(&make_test_block(0)).unwrap();
+    cache.insert_compact_block(&make_test_block(1)).unwrap();
+    let (height, hash) = cache.get_tip().unwrap().unwrap();
+    assert_eq!(height, 1);
+
+    // Simulate a concurrent writer that updated height before hash.
+    cache
+        .meta
+        .insert(META_TIP_HEIGHT, &0u32.to_be_bytes())
+        .unwrap();
+    let torn = cache.get_tip().unwrap().unwrap();
+    assert_eq!(
+        torn,
+        (height, hash),
+        "tip snapshot must ignore torn legacy keys"
+    );
+    let block = cache.get_compact_block(torn.0).unwrap().unwrap();
+    assert_eq!(block.hash, torn.1);
+}
+
 #[test]
 fn tip_chain_facts_round_trip() {
     let dir = tempfile::tempdir().unwrap();

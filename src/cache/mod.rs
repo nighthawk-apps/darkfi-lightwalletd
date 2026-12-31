@@ -110,6 +110,8 @@ pub const MAX_OMR_METADATA_ENC_BYTES: usize = 448;
 // Meta keys
 pub(super) const META_TIP_HEIGHT: &[u8] = b"tip_height";
 pub(super) const META_TIP_HASH: &[u8] = b"tip_hash";
+/// Atomic tip snapshot: `height` (u32 BE, 4 bytes) || `hash` (32 bytes).
+pub(super) const META_TIP: &[u8] = b"tip";
 pub(super) const META_TIP_MERKLE_TREE: &[u8] = b"tip_merkle_tree";
 pub(super) const META_TIP_MERKLE_HEIGHT: &[u8] = b"tip_merkle_height";
 pub(super) const META_CACHE_FORMAT: &[u8] = b"cache_format";

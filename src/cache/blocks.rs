@@ -67,6 +67,7 @@ impl Cache {
             omr_clue_hints_count: AtomicUsize::new(0),
         };
         cache.ensure_cache_format()?;
+        cache.migrate_tip_snapshot()?;
         cache.verify_tip_readable()?;
         cache.reconcile_tip_merkle()?;
         // Restart must append to the persisted tip, not an empty sentinel.
@@ -99,8 +100,7 @@ impl Cache {
         self.merkle_snapshots.clear().map_err(io)?;
         #[cfg(feature = "unifomr")]
         self.omr_range_counts.clear().map_err(io)?;
-        self.meta.remove(META_TIP_HEIGHT).map_err(io)?;
-        self.meta.remove(META_TIP_HASH).map_err(io)?;
+        self.clear_tip_meta()?;
         self.meta.remove(META_TIP_MERKLE_TREE).map_err(io)?;
         self.meta.remove(META_TIP_MERKLE_HEIGHT).map_err(io)?;
         self.meta.remove(META_TIP_CHAIN_FACTS).map_err(io)?;
@@ -303,8 +303,7 @@ impl Cache {
             let height = u32::from_be_bytes(key.as_ref().try_into().unwrap());
             return self.rewind_to_height(height);
         }
-        self.meta.remove(META_TIP_HEIGHT)?;
-        self.meta.remove(META_TIP_HASH)?;
+        self.clear_tip_meta()?;
         self.meta.remove(META_TIP_CHAIN_FACTS)?;
         self.meta.remove(META_REWINDING_TO)?;
         self.reset_tip_merkle_state()?;
@@ -413,9 +412,8 @@ impl Cache {
             return Ok(());
         }
 
-        // Update chain tip
-        self.meta.insert(META_TIP_HEIGHT, &height_key)?;
-        self.meta.insert(META_TIP_HASH, &block.hash)?;
+        // Update chain tip as one snapshot so readers cannot tear height/hash.
+        self.store_tip_meta(block.height, &block.hash)?;
 
         // Append coins to tip Merkle tree (tx / output order).
         self.append_coins_to_tip_tree(block.height, &all_coins)?;
@@ -968,8 +966,80 @@ impl Cache {
         Ok(result)
     }
 
+    /// Persist tip height and hash as one 36-byte snapshot, then the legacy keys.
+    fn store_tip_meta(&self, height: u32, hash: &[u8; 32]) -> Result<()> {
+        let mut snap = [0u8; 36];
+        snap[..4].copy_from_slice(&height.to_be_bytes());
+        snap[4..].copy_from_slice(hash);
+        self.meta.insert(META_TIP, snap.as_slice())?;
+        self.meta.insert(META_TIP_HEIGHT, &height.to_be_bytes())?;
+        self.meta.insert(META_TIP_HASH, hash)?;
+        Ok(())
+    }
+
+    /// Overwrite the legacy tip height without updating [`META_TIP`].
+    ///
+    /// Tests use this to prove [`Cache::get_tip`] returns the snapshot pair.
+    #[cfg(test)]
+    pub fn tear_legacy_tip_height_for_test(&self, height: u32) {
+        self.meta
+            .insert(META_TIP_HEIGHT, &height.to_be_bytes())
+            .unwrap();
+    }
+
+    /// Drop the atomic tip snapshot and the legacy height/hash keys.
+    fn clear_tip_meta(&self) -> Result<()> {
+        self.meta.remove(META_TIP)?;
+        self.meta.remove(META_TIP_HEIGHT)?;
+        self.meta.remove(META_TIP_HASH)?;
+        Ok(())
+    }
+
+    /// Decode a [`META_TIP`] snapshot into `(height, hash)`.
+    fn decode_tip_snapshot(bytes: &[u8]) -> Result<(u32, [u8; 32])> {
+        if bytes.len() != 36 {
+            return Err(LightWalletError::CacheError(
+                "Invalid tip snapshot bytes".to_string(),
+            ));
+        }
+        let height = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&bytes[4..]);
+        Ok((height, hash))
+    }
+
+    /// Write [`META_TIP`] from the legacy keys when an older cache has no snapshot.
+    pub(super) fn migrate_tip_snapshot(&self) -> Result<()> {
+        if self.meta.get(META_TIP)?.is_some() {
+            return Ok(());
+        }
+        let Some(height_bytes) = self.meta.get(META_TIP_HEIGHT)? else {
+            return Ok(());
+        };
+        let Some(hash_bytes) = self.meta.get(META_TIP_HASH)? else {
+            return Ok(());
+        };
+        let height_arr: [u8; 4] = height_bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| LightWalletError::CacheError("Invalid tip height bytes".to_string()))?;
+        let hash: [u8; 32] = hash_bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| LightWalletError::CacheError("Invalid tip hash bytes".to_string()))?;
+        self.store_tip_meta(u32::from_be_bytes(height_arr), &hash)
+    }
+
     /// Get the current cached chain tip.
+    ///
+    /// Height and hash come from one [`META_TIP`] snapshot so a concurrent
+    /// tip update cannot return a torn pair. Legacy two-key caches fall back
+    /// until [`Cache::migrate_tip_snapshot`] writes the snapshot.
     pub fn get_tip(&self) -> Result<Option<(u32, [u8; 32])>> {
+        if let Some(bytes) = self.meta.get(META_TIP)? {
+            return Ok(Some(Self::decode_tip_snapshot(bytes.as_ref())?));
+        }
+
         let height = match self.meta.get(META_TIP_HEIGHT)? {
             Some(bytes) => {
                 let key_bytes: [u8; 4] = bytes.as_ref().try_into().map_err(|_| {
@@ -1122,11 +1192,9 @@ impl Cache {
 
         // Update tip
         if let Some(block) = self.get_compact_block(height)? {
-            self.meta.insert(META_TIP_HEIGHT, &height.to_be_bytes())?;
-            self.meta.insert(META_TIP_HASH, &block.hash)?;
+            self.store_tip_meta(height, &block.hash)?;
         } else if height == 0 {
-            self.meta.remove(META_TIP_HEIGHT)?;
-            self.meta.remove(META_TIP_HASH)?;
+            self.clear_tip_meta()?;
         } else {
             warn!(
                 target: "lightwalletd::cache",

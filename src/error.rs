@@ -30,6 +30,9 @@ pub enum LightWalletError {
     #[error("Transaction not found: {0}")]
     TxNotFound(String),
 
+    #[error("zkas database not found for contract: {0}")]
+    ContractZkasNotFound(String),
+
     #[error("Cache error: {0}")]
     CacheError(String),
 
@@ -67,7 +70,9 @@ impl LightWalletError {
     pub fn is_not_found(&self) -> bool {
         matches!(
             self,
-            LightWalletError::TxNotFound(_) | LightWalletError::BlockNotFound(_)
+            LightWalletError::TxNotFound(_)
+                | LightWalletError::BlockNotFound(_)
+                | LightWalletError::ContractZkasNotFound(_)
         )
     }
 

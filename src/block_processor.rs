@@ -51,7 +51,9 @@ use darkfi_money_contract::{
 use darkfi_sdk::crypto::pasta_prelude::PrimeField;
 use darkfi_sdk::crypto::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
 use darkfi_sdk::pasta::{group::Group, pallas};
-use darkfi_serial::{deserialize, deserialize_async, deserialize_async_partial, serialize};
+use darkfi_serial::{
+    deserialize, deserialize_async, deserialize_async_partial, deserialize_partial, serialize,
+};
 use tracing::{debug, trace, warn};
 
 use crate::{
@@ -325,6 +327,110 @@ pub async fn process_block(block: &BlockInfo) -> Result<CompactBlock> {
     );
 
     Ok(compact_block)
+}
+
+/// Count compact Money outputs a light wallet indexes for `tx`.
+///
+/// Matches [`process_block`]: skip `tx_local` outputs, ignore non-Money calls,
+/// and fail if a Money call cannot be decoded. `SendTransaction` uses this so
+/// a clue `output_index` cannot point past the compact output list.
+pub fn compact_output_count(tx: &darkfi::tx::Transaction) -> Result<usize> {
+    if tx.calls.len() > MAX_CALLS_PER_TX {
+        return Err(LightWalletError::ProcessingError(format!(
+            "transaction has {} calls (cap {MAX_CALLS_PER_TX})",
+            tx.calls.len()
+        )));
+    }
+
+    let mut count = 0usize;
+    for call_leaf in &tx.calls {
+        let call = &call_leaf.data;
+        if call.contract_id != *MONEY_CONTRACT_ID {
+            continue;
+        }
+        let data = &call.data;
+        if data.is_empty() {
+            continue;
+        }
+        let Ok(func) = MoneyFunction::try_from(data[0]) else {
+            continue;
+        };
+        match func {
+            MoneyFunction::FeeV1 => {
+                if data.len() < 9 {
+                    return Err(LightWalletError::ProcessingError(format!(
+                        "FeeV1 call data too short: {} bytes (need at least 9)",
+                        data.len()
+                    )));
+                }
+                let params: MoneyFeeParamsV1 = deserialize(&data[9..]).map_err(|e| {
+                    LightWalletError::ProcessingError(format!(
+                        "Failed to deserialize FeeV1 params: {e}"
+                    ))
+                })?;
+                if !params.output.tx_local {
+                    count += 1;
+                }
+            }
+            MoneyFunction::TransferV1 => {
+                let params: MoneyTransferParamsV1 = deserialize(&data[1..]).map_err(|e| {
+                    LightWalletError::ProcessingError(format!(
+                        "Failed to deserialize TransferV1 params: {e}"
+                    ))
+                })?;
+                count += params.outputs.iter().filter(|o| !o.tx_local).count();
+            }
+            MoneyFunction::GenesisMintV1 => {
+                let params: MoneyGenesisMintParamsV1 = deserialize(&data[1..]).map_err(|e| {
+                    LightWalletError::ProcessingError(format!(
+                        "Failed to deserialize GenesisMintV1 params: {e}"
+                    ))
+                })?;
+                count += params.outputs.iter().filter(|o| !o.tx_local).count();
+            }
+            MoneyFunction::PoWRewardV1 => {
+                let (params, _): (MoneyPoWRewardParamsV1, _) =
+                    deserialize_partial(&data[1..]).map_err(|e| {
+                        LightWalletError::ProcessingError(format!(
+                            "Failed to deserialize PoWRewardV1 params: {e}"
+                        ))
+                    })?;
+                if !params.output.tx_local {
+                    count += 1;
+                }
+            }
+            MoneyFunction::TokenMintV1 => {
+                let _: MoneyTokenMintParamsV1 = deserialize(&data[1..]).map_err(|e| {
+                    LightWalletError::ProcessingError(format!(
+                        "Failed to deserialize TokenMintV1 params: {e}"
+                    ))
+                })?;
+                count += 1;
+            }
+            MoneyFunction::BurnV1 => {
+                let _: MoneyBurnParamsV1 = deserialize(&data[1..]).map_err(|e| {
+                    LightWalletError::ProcessingError(format!(
+                        "Failed to deserialize BurnV1 params: {e}"
+                    ))
+                })?;
+            }
+            MoneyFunction::AuthTokenMintV1 => {
+                let _: MoneyAuthTokenMintParamsV1 = deserialize(&data[1..]).map_err(|e| {
+                    LightWalletError::ProcessingError(format!(
+                        "Failed to deserialize AuthTokenMintV1 params: {e}"
+                    ))
+                })?;
+            }
+            MoneyFunction::AuthTokenFreezeV1 => {
+                let _: MoneyAuthTokenFreezeParamsV1 = deserialize(&data[1..]).map_err(|e| {
+                    LightWalletError::ProcessingError(format!(
+                        "Failed to deserialize AuthTokenFreezeV1 params: {e}"
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(count)
 }
 
 /// Convert a Money contract `Output` to a `CompactOutput`.
@@ -827,5 +933,46 @@ mod tests {
         block2.txs.push(multi_tx);
         let compact2 = process_block(&block2).await.unwrap();
         assert_eq!(compact2.txs[0].fee, u64::MAX);
+    }
+
+    /// Compact output count matches the indexer and skips `tx_local` outputs.
+    #[tokio::test]
+    async fn compact_output_count_matches_process_block() {
+        use darkfi_money_contract::model::{Coin, MoneyTokenMintParamsV1};
+        use darkfi_sdk::pasta::pallas;
+
+        let empty = Transaction {
+            calls: vec![],
+            proofs: vec![],
+            signatures: vec![],
+        };
+        assert_eq!(compact_output_count(&empty).unwrap(), 0);
+
+        let mint = |seed: u64| {
+            let params = MoneyTokenMintParamsV1 {
+                coin: Coin::from(pallas::Base::from(seed)),
+                enc_note: dummy_note(),
+            };
+            let mut data = vec![MoneyFunction::TokenMintV1 as u8];
+            data.extend(serialize(&params));
+            tx_with_call(*MONEY_CONTRACT_ID, data)
+        };
+        let tx = Transaction {
+            calls: vec![
+                mint(1).calls.into_iter().next().unwrap(),
+                mint(2).calls.into_iter().next().unwrap(),
+            ],
+            proofs: vec![],
+            signatures: vec![],
+        };
+        assert_eq!(compact_output_count(&tx).unwrap(), 2);
+
+        let mut block = make_empty_block(21);
+        block.txs.push(tx.clone());
+        let compact = process_block(&block).await.unwrap();
+        assert_eq!(
+            compact.txs[0].outputs.len(),
+            compact_output_count(&tx).unwrap()
+        );
     }
 }

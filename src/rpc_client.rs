@@ -23,7 +23,7 @@ use std::time::Duration;
 use darkfi::{blockchain::block_store::BlockInfo, util::encoding::base64};
 use darkfi_serial::deserialize_async;
 use tinyjson::JsonValue;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use url::Url;
 
 use crate::error::{LightWalletError, Result};
@@ -44,31 +44,7 @@ impl DarkfidRpcClient {
         let host = endpoint.host_str().unwrap_or("127.0.0.1").to_string();
         let port = endpoint.port().unwrap_or(18345);
         let connect_addr = if pin_dns {
-            match tokio::net::lookup_host((host.as_str(), port)).await {
-                Ok(mut addrs) => {
-                    if let Some(addr) = addrs.next() {
-                        let pinned = addr.to_string();
-                        info!(
-                            target: "lightwalletd::rpc_client",
-                            "darkfid DNS pinned: {host}:{port} → {pinned}"
-                        );
-                        pinned
-                    } else {
-                        warn!(
-                            target: "lightwalletd::rpc_client",
-                            "DNS pin: no addresses for {host}; falling back to hostname"
-                        );
-                        format!("{host}:{port}")
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        target: "lightwalletd::rpc_client",
-                        "DNS pin failed for {host}: {e}; falling back to hostname"
-                    );
-                    format!("{host}:{port}")
-                }
-            }
+            pin_darkfid_addr(&host, port).await?
         } else {
             format!("{host}:{port}")
         };
@@ -288,7 +264,20 @@ impl DarkfidRpcClient {
         debug!(target: "lightwalletd::rpc_client", "Looking up zkas");
 
         let params = JsonValue::Array(vec![JsonValue::String(contract_id.to_string())]);
-        let response = self.request("blockchain.lookup_zkas", params).await?;
+        let response = match self.request_raw("blockchain.lookup_zkas", params).await {
+            Ok(resp) => resp,
+            Err(RpcCallError::JsonRpc { code, message, raw }) => {
+                if code == Some(DARKFID_ERR_CONTRACT_ZKAS_DB_NOT_FOUND)
+                    || message.contains("zkas database not found")
+                {
+                    return Err(LightWalletError::ContractZkasNotFound(
+                        contract_id.to_string(),
+                    ));
+                }
+                return Err(LightWalletError::RpcError(raw));
+            }
+            Err(RpcCallError::Other(e)) => return Err(e),
+        };
 
         let arr = response.get::<Vec<JsonValue>>().ok_or_else(|| {
             LightWalletError::RpcError("Expected array response for lookup_zkas".to_string())
@@ -452,6 +441,35 @@ impl DarkfidRpcClient {
 
 /// `darkfid` JSON-RPC error code `RpcError::UnknownBlockHeight` ("Did not find block height").
 pub(crate) const DARKFID_ERR_UNKNOWN_BLOCK_HEIGHT: i64 = -32121;
+
+/// `darkfid` JSON-RPC error code `RpcError::ContractZkasDbNotFound`.
+pub(crate) const DARKFID_ERR_CONTRACT_ZKAS_DB_NOT_FOUND: i64 = -32200;
+
+/// Resolve `host:port` once and return the pinned `SocketAddr` string.
+///
+/// Empty answers and lookup failures fail closed so later RPCs cannot
+/// re-resolve a hostname an attacker could retarget.
+async fn pin_darkfid_addr(host: &str, port: u16) -> Result<String> {
+    match tokio::net::lookup_host((host, port)).await {
+        Ok(mut addrs) => {
+            if let Some(addr) = addrs.next() {
+                let pinned = addr.to_string();
+                info!(
+                    target: "lightwalletd::rpc_client",
+                    "darkfid DNS pinned: {host}:{port} → {pinned}"
+                );
+                Ok(pinned)
+            } else {
+                Err(LightWalletError::ConfigError(format!(
+                    "DNS pin: no addresses for {host}"
+                )))
+            }
+        }
+        Err(e) => Err(LightWalletError::ConfigError(format!(
+            "DNS pin failed for {host}: {e}"
+        ))),
+    }
+}
 
 /// JSON-RPC "internal error" (`-32603`).
 ///
@@ -775,5 +793,105 @@ mod tests {
             json_f64_as_exact_u64(u32::MAX as f64),
             Some(u32::MAX as u64)
         );
+    }
+
+    /// DNS pin of loopback succeeds and does not keep the hostname.
+    #[tokio::test]
+    async fn pin_darkfid_dns_resolves_loopback() {
+        let client = DarkfidRpcClient::new(
+            Url::parse("tcp://127.0.0.1:18345").unwrap(),
+            Duration::from_secs(1),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.connect_addr, "127.0.0.1:18345");
+    }
+
+    /// A failed DNS pin must not fall back to later hostname re-resolution.
+    #[tokio::test]
+    async fn pin_darkfid_dns_fails_closed_on_lookup_error() {
+        let err = DarkfidRpcClient::new(
+            Url::parse("tcp://darkfid-pin-fail.invalid:18345").unwrap(),
+            Duration::from_secs(1),
+            true,
+        )
+        .await
+        .err()
+        .expect("DNS pin lookup failure must not construct a client");
+        assert!(
+            matches!(err, LightWalletError::ConfigError(_)),
+            "expected fail-closed ConfigError, got {err}"
+        );
+        assert!(err.to_string().contains("DNS pin"), "{err}");
+    }
+
+    /// With pinning off, construction does not require a successful lookup.
+    #[tokio::test]
+    async fn unpinned_client_keeps_hostname_without_lookup() {
+        let client = DarkfidRpcClient::new(
+            Url::parse("tcp://darkfid-pin-fail.invalid:18345").unwrap(),
+            Duration::from_secs(1),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.connect_addr, "darkfid-pin-fail.invalid:18345");
+    }
+
+    /// darkfid `-32200` is a genuine missing zkas db, not a generic RPC failure.
+    #[tokio::test]
+    async fn lookup_zkas_maps_32200_to_contract_not_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let resp = concat!(
+                r#"{"jsonrpc":"2.0","error":{"code":-32200,"#,
+                r#""message":"zkas database not found for given contract"},"id":1}"#,
+                "\n"
+            )
+            .to_string();
+            w.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = DarkfidRpcClient::new_simple(Url::parse(&format!("tcp://{addr}")).unwrap());
+        let err = client.lookup_zkas("missing").await.unwrap_err();
+        assert!(matches!(err, LightWalletError::ContractZkasNotFound(_)));
+        assert!(err.is_not_found());
+        server.await.unwrap();
+    }
+
+    /// Internal darkfid errors stay RPC failures so LookupZkas cannot call them missing.
+    #[tokio::test]
+    async fn lookup_zkas_propagates_internal_darkfid_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let resp = concat!(
+                r#"{"jsonrpc":"2.0","error":{"code":-32603,"#,
+                r#""message":"Internal kvdb error iterating db"},"id":1}"#,
+                "\n"
+            )
+            .to_string();
+            w.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = DarkfidRpcClient::new_simple(Url::parse(&format!("tcp://{addr}")).unwrap());
+        let err = client.lookup_zkas("any").await.unwrap_err();
+        assert!(matches!(err, LightWalletError::RpcError(_)));
+        assert!(!err.is_not_found());
+        server.await.unwrap();
     }
 }

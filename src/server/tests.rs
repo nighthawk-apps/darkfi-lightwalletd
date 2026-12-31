@@ -818,13 +818,7 @@ async fn subscribe_blocks_enforces_dedicated_semaphore_cap() {
 async fn send_transaction_keeps_pre_broadcast_metadata_when_accepted_but_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let tx = darkfi::tx::Transaction {
-        calls: vec![],
-        proofs: vec![],
-        signatures: vec![],
-    };
-    let tx_hash = *tx.hash().inner();
-    let raw_tx = darkfi_serial::serialize(&tx);
+    let (raw_tx, tx_hash) = empty_tx();
     let url_str = spawn_mock_darkfid(false, hex::encode(tx_hash)).await;
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
     let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
@@ -931,13 +925,7 @@ async fn spawn_mock_darkfid_broadcast_no_reply() -> String {
 async fn send_transaction_keeps_pre_broadcast_metadata_when_broadcast_reply_is_lost() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let tx = darkfi::tx::Transaction {
-        calls: vec![],
-        proofs: vec![],
-        signatures: vec![],
-    };
-    let tx_hash = *tx.hash().inner();
-    let raw_tx = darkfi_serial::serialize(&tx);
+    let (raw_tx, tx_hash) = empty_tx();
     let url_str = spawn_mock_darkfid_broadcast_no_reply().await;
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
     let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
@@ -991,12 +979,7 @@ async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejectio
 
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let tx = darkfi::tx::Transaction {
-        calls: vec![],
-        proofs: vec![],
-        signatures: vec![],
-    };
-    let tx_hash = *tx.hash().inner();
+    let (raw_tx, tx_hash) = empty_tx();
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
     let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
         url::Url::parse(&url).unwrap(),
@@ -1017,7 +1000,7 @@ async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejectio
     let resp = DarkFiLightWallet::send_transaction(
         &svc,
         Request::new(proto::RawTransaction {
-            data: darkfi_serial::serialize(&tx),
+            data: raw_tx,
             omr_clue: primary_clue,
             omr_clue_output_index: 0,
             omr_metadata_enc: b"memo-for-rejected-broadcast".to_vec(),
@@ -1042,13 +1025,7 @@ async fn send_transaction_drops_pre_broadcast_metadata_on_broadcast_rpc_rejectio
 async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_connection_error() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let tx = darkfi::tx::Transaction {
-        calls: vec![],
-        proofs: vec![],
-        signatures: vec![],
-    };
-    let tx_hash = *tx.hash().inner();
-    let raw_tx = darkfi_serial::serialize(&tx);
+    let (raw_tx, tx_hash) = empty_tx();
     let url_str = spawn_mock_darkfid_broadcast_ok_then_refuse(hex::encode(tx_hash)).await;
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
     let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
@@ -1096,13 +1073,7 @@ async fn send_transaction_keeps_pre_broadcast_metadata_on_confirm_rpc_error() {
     use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let tx = darkfi::tx::Transaction {
-        calls: vec![],
-        proofs: vec![],
-        signatures: vec![],
-    };
-    let tx_hash = *tx.hash().inner();
-    let raw_tx = darkfi_serial::serialize(&tx);
+    let (raw_tx, tx_hash) = empty_tx();
     let url_str =
         spawn_mock_darkfid_broadcast_ok_then_pending_rpc_error(hex::encode(tx_hash)).await;
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
@@ -1709,13 +1680,7 @@ async fn sendtx_byte_budget_bounds_concurrent_in_flight_sends() {
 async fn send_transaction_ipv6_peer_bind_uses_exact_ip_not_slash64() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let tx = darkfi::tx::Transaction {
-        calls: vec![],
-        proofs: vec![],
-        signatures: vec![],
-    };
-    let tx_hash = *tx.hash().inner();
-    let raw_tx = darkfi_serial::serialize(&tx);
+    let (raw_tx, tx_hash) = empty_tx();
     let url_str = spawn_mock_darkfid(true, hex::encode(tx_hash)).await;
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
     let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
@@ -1888,12 +1853,57 @@ fn service_for(cache: &Arc<Cache>, url: &str) -> LightWalletService {
     )
 }
 
-fn empty_tx() -> (Vec<u8>, [u8; 32]) {
-    let tx = darkfi::tx::Transaction {
-        calls: vec![],
+/// Dummy AEAD note for TokenMint compact outputs in SendTransaction tests.
+fn dummy_note() -> darkfi_sdk::crypto::note::AeadEncryptedNote {
+    use darkfi_sdk::crypto::{PublicKey, SecretKey};
+    use darkfi_sdk::pasta::pallas;
+    darkfi_sdk::crypto::note::AeadEncryptedNote {
+        ciphertext: vec![0x11, 0x22, 0x33, 0x44],
+        ephem_public: PublicKey::from_secret(SecretKey::from(pallas::Base::from(4u64))),
+    }
+}
+
+/// One TokenMint Money call that indexes as a single compact output.
+fn token_mint_call(seed: u64) -> darkfi_sdk::tx::ContractCall {
+    use darkfi_money_contract::{
+        MoneyFunction,
+        model::{Coin, MoneyTokenMintParamsV1},
+    };
+    use darkfi_sdk::crypto::MONEY_CONTRACT_ID;
+    use darkfi_sdk::pasta::pallas;
+    let params = MoneyTokenMintParamsV1 {
+        coin: Coin::from(pallas::Base::from(seed)),
+        enc_note: dummy_note(),
+    };
+    let mut data = vec![MoneyFunction::TokenMintV1 as u8];
+    data.extend(darkfi_serial::serialize(&params));
+    darkfi_sdk::tx::ContractCall {
+        contract_id: *MONEY_CONTRACT_ID,
+        data,
+    }
+}
+
+/// Transaction with `n` compact TokenMint outputs (indexes `0..n`).
+fn tx_with_compact_outputs(n: u64) -> darkfi::tx::Transaction {
+    use darkfi_sdk::dark_tree::DarkLeaf;
+    darkfi::tx::Transaction {
+        calls: (1..=n)
+            .map(|seed| DarkLeaf {
+                data: token_mint_call(seed),
+                parent_index: None,
+                children_indexes: vec![],
+            })
+            .collect(),
         proofs: vec![],
         signatures: vec![],
-    };
+    }
+}
+
+/// Serialized two-output transaction used by SendTransaction clue tests.
+///
+/// Clue helpers attach indexes 0 and 1, so the tx must expose two compact outputs.
+fn empty_tx() -> (Vec<u8>, [u8; 32]) {
+    let tx = tx_with_compact_outputs(2);
     (darkfi_serial::serialize(&tx), *tx.hash().inner())
 }
 
@@ -2412,4 +2422,148 @@ async fn get_light_info_advertises_dao_vote_commitments() {
 
     assert_eq!(info.proto_version, LIGHTWALLET_PROTO_VERSION);
     assert!(info.dao_vote_commitments);
+}
+
+/// GetLightInfo must keep height and hash from the same tip snapshot.
+#[tokio::test]
+async fn get_light_info_tip_height_and_hash_stay_paired() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    cache.insert_compact_block(&test_block(0, 0)).unwrap();
+    cache.insert_compact_block(&test_block(1, 0)).unwrap();
+    let (height, hash) = cache.get_tip().unwrap().unwrap();
+    cache.tear_legacy_tip_height_for_test(0);
+
+    let (svc, _) = test_service(Arc::clone(&cache));
+    let info = DarkFiLightWallet::get_light_info(&svc, Request::new(proto::Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info.block_height, height);
+    assert_eq!(info.best_block_hash, hash.to_vec());
+    let block = cache.get_compact_block(info.block_height).unwrap().unwrap();
+    assert_eq!(info.best_block_hash, block.hash.to_vec());
+}
+
+/// SendTransaction rejects a clue or metadata index past the compact output list.
+#[tokio::test]
+async fn send_transaction_rejects_out_of_bounds_output_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (svc, _) = test_service(cache);
+    let tx = tx_with_compact_outputs(1);
+    let raw = darkfi_serial::serialize(&tx);
+
+    let err = DarkFiLightWallet::send_transaction(
+        &svc,
+        Request::new(proto::RawTransaction {
+            data: raw.clone(),
+            omr_clue: vec![0xC1; 64],
+            omr_clue_output_index: 1,
+            omr_metadata_enc: vec![],
+            extra_omr_clues: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(err.message(), "invalid output_index");
+
+    let err = DarkFiLightWallet::send_transaction(
+        &svc,
+        Request::new(proto::RawTransaction {
+            data: raw.clone(),
+            omr_clue: vec![],
+            omr_clue_output_index: 1,
+            omr_metadata_enc: b"memo".to_vec(),
+            extra_omr_clues: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(err.message(), "invalid output_index");
+
+    let err = DarkFiLightWallet::send_transaction(
+        &svc,
+        Request::new(proto::RawTransaction {
+            data: raw,
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: vec![],
+            extra_omr_clues: vec![proto::OutputOmrClue {
+                output_index: 1,
+                omr_clue: vec![0xC2; 64],
+            }],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(err.message(), "invalid output_index");
+}
+
+/// Spawn a darkfid mock that answers `blockchain.lookup_zkas` with `answer`.
+async fn spawn_lookup_zkas_darkfid(answer: &str) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let answer = answer.to_string();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            let _ = BufReader::new(r).read_line(&mut line).await;
+            let resp = format!("{{\"jsonrpc\":\"2.0\",{answer},\"id\":1}}\n");
+            let _ = w.write_all(resp.as_bytes()).await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// LookupZkas maps darkfid `-32200` to NOT_FOUND and internal errors to INTERNAL.
+#[tokio::test]
+async fn lookup_zkas_maps_not_found_separately_from_internal_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+
+    let missing = spawn_lookup_zkas_darkfid(
+        concat!(
+            r#""error":{"code":-32200,"#,
+            r#""message":"zkas database not found for given contract"}"#
+        ),
+    )
+    .await;
+    let err = service_for(&cache, &missing)
+        .lookup_zkas(Request::new(proto::ContractId {
+            id: "BZHKGQ26bzmBithTQYTJtjo2QdCqpkR9tjSBopT4yf4o".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+
+    let internal = spawn_lookup_zkas_darkfid(
+        r#""error":{"code":-32603,"message":"Internal kvdb error iterating db"}"#,
+    )
+    .await;
+    let err = service_for(&cache, &internal)
+        .lookup_zkas(Request::new(proto::ContractId {
+            id: "BZHKGQ26bzmBithTQYTJtjo2QdCqpkR9tjSBopT4yf4o".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let cache2 = Arc::new(Cache::new(dir2.path().to_str().unwrap()).unwrap());
+    let (svc, _) = test_service(cache2);
+    let err = DarkFiLightWallet::lookup_zkas(
+        &svc,
+        Request::new(proto::ContractId {
+            id: "BZHKGQ26bzmBithTQYTJtjo2QdCqpkR9tjSBopT4yf4o".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
 }

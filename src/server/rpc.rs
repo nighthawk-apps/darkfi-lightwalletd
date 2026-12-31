@@ -1,5 +1,30 @@
 use super::*;
 
+/// Reject clue or metadata indexes that sit past the compact output list.
+fn reject_oob_compact_output_index(
+    tx: Option<&darkfi::tx::Transaction>,
+    primary_index: u32,
+    primary_attached: bool,
+    extra: &[proto::OutputOmrClue],
+) -> Result<(), Status> {
+    let Some(tx) = tx else {
+        return Err(Status::invalid_argument("invalid output_index"));
+    };
+    let count = crate::block_processor::compact_output_count(tx)
+        .map_err(|_| Status::invalid_argument("invalid output_index"))?;
+    let oob = |idx: u32| (idx as usize) >= count;
+    if primary_attached && oob(primary_index) {
+        return Err(Status::invalid_argument("invalid output_index"));
+    }
+    if extra
+        .iter()
+        .any(|c| !c.omr_clue.is_empty() && oob(c.output_index))
+    {
+        return Err(Status::invalid_argument("invalid output_index"));
+    }
+    Ok(())
+}
+
 /// Hand a request to the UnifOMR module, or answer UNIMPLEMENTED in a build
 /// without it.
 macro_rules! omr {
@@ -449,6 +474,12 @@ impl DarkFiLightWallet for LightWalletService {
         {
             return Err(Status::invalid_argument("invalid output_index"));
         }
+        let needs_output_index = !req.omr_clue.is_empty()
+            || !req.omr_metadata_enc.is_empty()
+            || req
+                .extra_omr_clues
+                .iter()
+                .any(|c| !c.omr_clue.is_empty());
         let tx_data = std::mem::take(&mut req.data);
         let mut omr_clue = std::mem::take(&mut req.omr_clue);
         let mut metadata_enc = std::mem::take(&mut req.omr_metadata_enc);
@@ -468,9 +499,16 @@ impl DarkFiLightWallet for LightWalletService {
         let _sendtx_guard = self.acquire_sendtx_budget(in_flight_bytes)?;
 
         // Pre-compute tx hash so we can index OMR clues & metadata before the block lands.
-        let tx_hash_for_clue = darkfi_serial::deserialize::<darkfi::tx::Transaction>(&tx_data)
-            .ok()
-            .map(|tx| *tx.hash().inner());
+        let deserialized_tx = darkfi_serial::deserialize::<darkfi::tx::Transaction>(&tx_data).ok();
+        if needs_output_index {
+            reject_oob_compact_output_index(
+                deserialized_tx.as_ref(),
+                req.omr_clue_output_index,
+                !omr_clue.is_empty() || !metadata_enc.is_empty(),
+                &req.extra_omr_clues,
+            )?;
+        }
+        let tx_hash_for_clue = deserialized_tx.as_ref().map(|tx| *tx.hash().inner());
 
         // Validate primary clue, extra clues (even if primary is empty), and metadata up front.
         let primary_clue_present = !omr_clue.is_empty();
@@ -935,7 +973,8 @@ impl DarkFiLightWallet for LightWalletService {
                 }))
             }
             Err(e) if e.is_connection() => Err(backend_unavailable()),
-            Err(_) => Err(Status::not_found("contract not found")),
+            Err(e) if e.is_not_found() => Err(Status::not_found("contract not found")),
+            Err(_) => Err(Status::internal("zkas lookup failed")),
         }
     }
 

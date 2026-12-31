@@ -87,6 +87,14 @@ pub struct Config {
     #[serde(default = "default_pin_darkfid_dns")]
     pub pin_darkfid_dns: bool,
 
+    /// Allow `darkfid_endpoint` hosts other than loopback.
+    ///
+    /// Default `false`: darkfid JSON-RPC is cleartext, so a remote host needs
+    /// an explicit opt-in. Loopback (`127.0.0.1`, `localhost`, `::1`) stays
+    /// allowed without this flag.
+    #[serde(default)]
+    pub allow_remote_darkfid: bool,
+
     /// Optional path to PEM TLS certificate for gRPC.
     #[serde(default)]
     pub tls_cert_path: Option<String>,
@@ -185,13 +193,48 @@ fn default_grpc_listen() -> String {
     "127.0.0.1:9067".to_string()
 }
 
+/// True if `host` is a loopback name or address.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "0:0:0:0:0:0:0:1")
+}
+
 /// True if the gRPC listen host is loopback-only (cleartext allowed).
 pub fn is_loopback_listen(addr: &str) -> bool {
     let host = addr
         .rsplit_once(':')
         .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
         .unwrap_or(addr);
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "0:0:0:0:0:0:0:1")
+    is_loopback_host(host)
+}
+
+/// Accept `tcp`/`http`/`https` darkfid URLs on loopback, or remotely with opt-in.
+///
+/// The JSON-RPC client connects by host and port. `tcp` is the documented
+/// default; `http` and `https` are accepted as URL wrappers for the same
+/// transport. Other schemes (`ftp`, `file`, …) are rejected. A non-loopback
+/// host is cleartext on the wire, so it requires `allow_remote_darkfid`.
+pub fn validate_darkfid_endpoint(endpoint: &str, allow_remote: bool) -> Result<(), String> {
+    let url = url::Url::parse(endpoint)
+        .map_err(|e| format!("invalid darkfid_endpoint `{endpoint}`: {e}"))?;
+    match url.scheme() {
+        "tcp" | "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "darkfid_endpoint scheme `{other}` is not allowed (use tcp, http, or https)"
+            ));
+        }
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("darkfid_endpoint `{endpoint}` is missing a host"))?;
+    if !is_loopback_host(host) && !allow_remote {
+        return Err(format!(
+            "darkfid_endpoint host `{host}` is not loopback; \
+             set allow_remote_darkfid = true to opt in"
+        ));
+    }
+    Ok(())
 }
 
 fn default_cache_path() -> String {
@@ -358,6 +401,7 @@ impl Default for Config {
             request_timeout_s: default_request_timeout_s(),
             darkfid_rpc_timeout_s: default_darkfid_rpc_timeout_s(),
             pin_darkfid_dns: default_pin_darkfid_dns(),
+            allow_remote_darkfid: false,
             tls_cert_path: None,
             tls_key_path: None,
             trusted_proxies: Vec::new(),
@@ -447,8 +491,7 @@ impl Config {
         if self.darkfid_endpoint.trim().is_empty() {
             return Err("darkfid_endpoint must not be empty".into());
         }
-        url::Url::parse(self.darkfid_endpoint.trim())
-            .map_err(|e| format!("invalid darkfid_endpoint `{}`: {e}", self.darkfid_endpoint))?;
+        validate_darkfid_endpoint(self.darkfid_endpoint.trim(), self.allow_remote_darkfid)?;
         if self.grpc_listen.trim().is_empty() {
             return Err("grpc_listen must not be empty".into());
         }
@@ -752,5 +795,68 @@ max_concurrent_sendtx_mib = 8
             .finalize()
             .is_ok()
         );
+    }
+
+    /// Default `tcp://` loopback and documented `http://` wrappers still finalize.
+    #[test]
+    fn finalize_accepts_loopback_darkfid_tcp_http_https() {
+        for endpoint in [
+            "tcp://127.0.0.1:18345",
+            "tcp://localhost:18345",
+            "tcp://[::1]:18345",
+            "http://127.0.0.1:18345",
+            "https://127.0.0.1:18345",
+        ] {
+            let cfg = Config {
+                darkfid_endpoint: endpoint.into(),
+                ..Config::default()
+            }
+            .finalize()
+            .unwrap_or_else(|e| panic!("{endpoint} should finalize: {e}"));
+            assert_eq!(cfg.darkfid_endpoint, endpoint);
+        }
+        assert!(Config::default().finalize().is_ok());
+    }
+
+    /// Unexpected schemes such as `ftp://` are rejected even on loopback.
+    #[test]
+    fn finalize_rejects_unexpected_darkfid_schemes() {
+        for endpoint in [
+            "ftp://127.0.0.1:18345",
+            "file:///tmp/darkfid.sock",
+            "ws://127.0.0.1:18345",
+        ] {
+            let err = Config {
+                darkfid_endpoint: endpoint.into(),
+                ..Config::default()
+            }
+            .finalize()
+            .unwrap_err();
+            assert!(
+                err.contains("scheme") || err.contains("invalid darkfid_endpoint"),
+                "{endpoint}: {err}"
+            );
+        }
+    }
+
+    /// Remote cleartext darkfid needs `allow_remote_darkfid`; loopback does not.
+    #[test]
+    fn finalize_rejects_remote_darkfid_without_opt_in() {
+        let err = Config {
+            darkfid_endpoint: "tcp://192.0.2.10:18345".into(),
+            ..Config::default()
+        }
+        .finalize()
+        .unwrap_err();
+        assert!(err.contains("allow_remote_darkfid"), "{err}");
+
+        let cfg = Config {
+            darkfid_endpoint: "tcp://192.0.2.10:18345".into(),
+            allow_remote_darkfid: true,
+            ..Config::default()
+        }
+        .finalize()
+        .unwrap();
+        assert_eq!(cfg.darkfid_endpoint, "tcp://192.0.2.10:18345");
     }
 }
