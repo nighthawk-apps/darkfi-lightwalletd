@@ -1,6 +1,6 @@
 [package]
 name = "darkfi-lightwalletd"
-version = "0.3.28"
+version = "0.3.29"
 homepage = "https://nighthawkapps.com"
 description = "DarkFi lightwallet server — compact blocks for trial-decrypt sync. UnifOMR is optional."
 authors = ["Nighthawk Apps <contact@nighthawkapps.com>"]

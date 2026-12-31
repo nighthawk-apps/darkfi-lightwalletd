@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Unreleased changes are added as fragments under [`changelog.d/`](changelog.d/README.md).
 
+## [0.3.29] - 2026-12-31
+
+### Changed
+
+- Pin blackhawk v0.4.15 (7526604) in CI and fuzz workflows for the Nighthawk 3.5.1 train.
+
 ## [0.3.28] - 2026-12-30
 
 ### Security
