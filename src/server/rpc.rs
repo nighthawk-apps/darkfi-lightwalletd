@@ -476,10 +476,7 @@ impl DarkFiLightWallet for LightWalletService {
         }
         let needs_output_index = !req.omr_clue.is_empty()
             || !req.omr_metadata_enc.is_empty()
-            || req
-                .extra_omr_clues
-                .iter()
-                .any(|c| !c.omr_clue.is_empty());
+            || req.extra_omr_clues.iter().any(|c| !c.omr_clue.is_empty());
         let tx_data = std::mem::take(&mut req.data);
         let mut omr_clue = std::mem::take(&mut req.omr_clue);
         let mut metadata_enc = std::mem::take(&mut req.omr_metadata_enc);

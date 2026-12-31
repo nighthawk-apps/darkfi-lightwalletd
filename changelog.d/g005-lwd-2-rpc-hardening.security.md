@@ -1,0 +1,1 @@
+- Default darkfid RPC to loopback, fail closed on DNS pinning, update cached tip atomically, and bound OMR index lookups.

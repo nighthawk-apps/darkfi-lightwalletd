@@ -2527,12 +2527,10 @@ async fn lookup_zkas_maps_not_found_separately_from_internal_errors() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
 
-    let missing = spawn_lookup_zkas_darkfid(
-        concat!(
-            r#""error":{"code":-32200,"#,
-            r#""message":"zkas database not found for given contract"}"#
-        ),
-    )
+    let missing = spawn_lookup_zkas_darkfid(concat!(
+        r#""error":{"code":-32200,"#,
+        r#""message":"zkas database not found for given contract"}"#
+    ))
     .await;
     let err = service_for(&cache, &missing)
         .lookup_zkas(Request::new(proto::ContractId {

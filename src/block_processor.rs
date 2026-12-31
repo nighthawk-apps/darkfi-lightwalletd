@@ -389,8 +389,8 @@ pub fn compact_output_count(tx: &darkfi::tx::Transaction) -> Result<usize> {
                 count += params.outputs.iter().filter(|o| !o.tx_local).count();
             }
             MoneyFunction::PoWRewardV1 => {
-                let (params, _): (MoneyPoWRewardParamsV1, _) =
-                    deserialize_partial(&data[1..]).map_err(|e| {
+                let (params, _): (MoneyPoWRewardParamsV1, _) = deserialize_partial(&data[1..])
+                    .map_err(|e| {
                         LightWalletError::ProcessingError(format!(
                             "Failed to deserialize PoWRewardV1 params: {e}"
                         ))
