@@ -6,7 +6,7 @@ UnifOMR (ePrint 2026/910) lets a wallet find its payments without trial-decrypti
 
 The scheme name is `unifomr-v4` and it belongs to proto `4.0.0`. Nothing from an earlier version is accepted: [compatibility](#compatibility).
 
-**Current release:** lightwalletd 0.3.28, `blackhawk` 0.4.14, Moonshine 3.5.0, desktop 3.5.0, Android 3.5.00, iOS 3.5.00.
+**Current release:** lightwalletd 0.3.29, `blackhawk` 0.4.15, Moonshine 3.5.0, desktop 3.5.0, Android 3.5.00, iOS 3.5.00.
 
 ## When to use it
 
