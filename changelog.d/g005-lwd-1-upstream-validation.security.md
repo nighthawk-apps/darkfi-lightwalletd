@@ -1,0 +1,1 @@
+- Validate upstream RPC responses, bound block/tx payloads, and enforce strict header/range checks.
