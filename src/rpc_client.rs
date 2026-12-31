@@ -129,6 +129,13 @@ impl DarkfidRpcClient {
             ))
         })?;
 
+        if block_info.header.height != height {
+            return Err(LightWalletError::RpcError(format!(
+                "darkfid get_block({height}) returned header height {}",
+                block_info.header.height
+            )));
+        }
+
         Ok(block_info)
     }
 
@@ -154,10 +161,12 @@ impl DarkfidRpcClient {
             )));
         }
 
-        let height = *arr[0]
-            .get::<f64>()
-            .ok_or_else(|| LightWalletError::RpcError("Expected number for height".to_string()))?
-            as u32;
+        let height_u64 = json_exact_u64(&arr[0], "height")?;
+        let height = u32::try_from(height_u64).map_err(|_| {
+            LightWalletError::RpcError(format!(
+                "last_confirmed_block height {height_u64} exceeds u32"
+            ))
+        })?;
 
         let hash = arr[1]
             .get::<String>()
@@ -174,9 +183,10 @@ impl DarkfidRpcClient {
         let params = JsonValue::Array(vec![]);
         let response = self.request("blockchain.block_target", params).await?;
 
-        let target = *response.get::<f64>().ok_or_else(|| {
-            LightWalletError::RpcError("Expected number for block_target".to_string())
-        })? as u32;
+        let target_u64 = json_exact_u64(&response, "block_target")?;
+        let target = u32::try_from(target_u64).map_err(|_| {
+            LightWalletError::RpcError(format!("block_target {target_u64} exceeds u32"))
+        })?;
 
         Ok(target)
     }
@@ -219,14 +229,20 @@ impl DarkfidRpcClient {
     ///
     /// [`LightWalletError::TxNotFound`] means darkfid says it is not in a
     /// confirmed block. It may still be pending, or in an unconfirmed proposal.
+    ///
+    /// Pinned darkfid `blockchain.get_tx` looks the hash up with `strict =
+    /// true`. A miss is `Error::TransactionNotFound`, and the handler returns
+    /// `JsonError::new(InternalError, None, id)`, which serializes as JSON-RPC
+    /// `-32603` / `"internal error"`. A store failure uses the same pair, so
+    /// the two cannot be told apart here.
     pub async fn get_tx(&self, tx_hash: &str) -> Result<Vec<u8>> {
         debug!(target: "lightwalletd::rpc_client", "Fetching transaction");
 
         let params = JsonValue::Array(vec![JsonValue::String(tx_hash.to_string())]);
         let response = match self.request_raw("blockchain.get_tx", params).await {
             Ok(response) => response,
-            // darkfid's only answer for an unknown hash. It also gives it when
-            // its database fails, and the two cannot be told apart here.
+            // darkfid's only answer for an unknown hash on `blockchain.get_tx`.
+            // It also gives `-32603` / `"internal error"` when the store fails.
             Err(RpcCallError::JsonRpc { code, .. }) if code == Some(JSONRPC_INTERNAL_ERROR) => {
                 return Err(LightWalletError::TxNotFound(tx_hash.to_string()));
             }
@@ -437,8 +453,46 @@ impl DarkfidRpcClient {
 /// `darkfid` JSON-RPC error code `RpcError::UnknownBlockHeight` ("Did not find block height").
 pub(crate) const DARKFID_ERR_UNKNOWN_BLOCK_HEIGHT: i64 = -32121;
 
-/// JSON-RPC "internal error".
+/// JSON-RPC "internal error" (`-32603`).
+///
+/// Pinned darkfid `blockchain.get_tx` returns this both when the hash is
+/// missing (`TransactionNotFound`) and when the store fails. The RPC handler
+/// maps either case to `JsonError::new(InternalError, ...)`, which serializes
+/// as `-32603` / `"internal error"`.
 const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+
+/// Parse a JSON number as an exact unsigned integer.
+///
+/// `tinyjson` stores every number as `f64`. This rejects non-numbers, NaN,
+/// infinities, negatives, fractions, and values that do not round-trip through
+/// `u64`.
+fn json_exact_u64(value: &JsonValue, field: &str) -> Result<u64> {
+    let n = *value.get::<f64>().ok_or_else(|| {
+        LightWalletError::RpcError(format!("Expected unsigned integer for {field}"))
+    })?;
+    json_f64_as_exact_u64(n).ok_or_else(|| {
+        LightWalletError::RpcError(format!(
+            "{field} must be an exact unsigned integer, got {n}"
+        ))
+    })
+}
+
+/// Convert a JSON `f64` to `u64` only when it is a finite integer in range.
+fn json_f64_as_exact_u64(n: f64) -> Option<u64> {
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+        return None;
+    }
+    // Integers above 2^53 are not all exactly representable as `f64`.
+    const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if n > MAX_EXACT_INT {
+        return None;
+    }
+    let as_u64 = n as u64;
+    if as_u64 as f64 != n {
+        return None;
+    }
+    Some(as_u64)
+}
 
 enum RpcCallError {
     JsonRpc {
@@ -594,5 +648,130 @@ mod tests {
         assert!(matches!(err, LightWalletError::BlockNotFound(500)));
         assert!(err.is_not_found());
         server.await.unwrap();
+    }
+
+    /// Serve one JSON-RPC request with a fixed `result` or `error` payload.
+    async fn spawn_jsonrpc_once(payload: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let parsed: JsonValue = line.parse().unwrap();
+            let obj = parsed
+                .get::<std::collections::HashMap<String, JsonValue>>()
+                .unwrap();
+            let id = *obj.get("id").and_then(|v| v.get::<f64>()).unwrap() as i64;
+            let resp = format!(r#"{{"jsonrpc":"2.0",{payload},"id":{id}}}"#) + "\n";
+            w.write_all(resp.as_bytes()).await.unwrap();
+        });
+        format!("tcp://{addr}")
+    }
+
+    /// Pinned darkfid `blockchain.get_tx` answers a missing hash with
+    /// `-32603` / `"internal error"` (`TransactionNotFound` mapped through
+    /// `InternalError`). That maps to [`LightWalletError::TxNotFound`].
+    #[tokio::test]
+    async fn get_tx_maps_darkfid_internal_error_to_tx_not_found() {
+        let url = spawn_jsonrpc_once(
+            r#""error":{"code":-32603,"message":"internal error"}"#.to_string(),
+        )
+        .await;
+        let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
+        let err = client.get_tx("ab").await.unwrap_err();
+        assert!(matches!(err, LightWalletError::TxNotFound(_)));
+        assert!(err.is_not_found());
+    }
+
+    /// A `blockchain.get_tx` error that is not darkfid's `-32603` miss stays
+    /// an RPC failure.
+    #[tokio::test]
+    async fn get_tx_propagates_non_internal_rpc_error() {
+        let url = spawn_jsonrpc_once(
+            r#""error":{"code":-32120,"message":"Blockchain is not synced"}"#.to_string(),
+        )
+        .await;
+        let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
+        let err = client.get_tx("ab").await.unwrap_err();
+        assert!(
+            matches!(err, LightWalletError::RpcError(_)),
+            "expected RpcError, got {err}"
+        );
+        assert!(!err.is_not_found());
+        assert!(!matches!(err, LightWalletError::TxNotFound(_)));
+    }
+
+    /// Tip height must be an exact unsigned integer; fractions and negatives fail.
+    #[tokio::test]
+    async fn last_confirmed_block_rejects_non_integer_height() {
+        let hash = "00".repeat(32);
+        for height_json in ["-1", "1.5", "10.9"] {
+            let url = spawn_jsonrpc_once(format!(r#""result":[{height_json},"{hash}"]"#)).await;
+            let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
+            let err = client.get_last_confirmed_block().await.unwrap_err();
+            assert!(
+                matches!(err, LightWalletError::RpcError(_)),
+                "height {height_json} should be rejected, got {err}"
+            );
+        }
+    }
+
+    /// An integer tip height within `u32` is accepted.
+    #[tokio::test]
+    async fn last_confirmed_block_accepts_integer_height() {
+        let hash = "11".repeat(32);
+        let url = spawn_jsonrpc_once(format!(r#""result":[42,"{hash}"]"#)).await;
+        let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
+        let (height, got_hash) = client.get_last_confirmed_block().await.unwrap();
+        assert_eq!(height, 42);
+        assert_eq!(got_hash, hash);
+    }
+
+    /// Tip height above `u32::MAX` is rejected instead of saturating.
+    #[tokio::test]
+    async fn last_confirmed_block_rejects_height_above_u32() {
+        let hash = "00".repeat(32);
+        let too_big = (u32::MAX as u64) + 1;
+        let url = spawn_jsonrpc_once(format!(r#""result":[{too_big},"{hash}"]"#)).await;
+        let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
+        let err = client.get_last_confirmed_block().await.unwrap_err();
+        assert!(matches!(err, LightWalletError::RpcError(_)));
+    }
+
+    /// Block target must be an exact unsigned integer; floats and negatives fail.
+    #[tokio::test]
+    async fn block_target_rejects_non_integer() {
+        for target_json in ["-1", "1.5", "20.25"] {
+            let url = spawn_jsonrpc_once(format!(r#""result":{target_json}"#)).await;
+            let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
+            let err = client.get_block_target().await.unwrap_err();
+            assert!(
+                matches!(err, LightWalletError::RpcError(_)),
+                "block_target {target_json} should be rejected, got {err}"
+            );
+        }
+    }
+
+    /// An integer block target is accepted.
+    #[tokio::test]
+    async fn block_target_accepts_integer() {
+        let url = spawn_jsonrpc_once(r#""result":20"#.to_string()).await;
+        let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
+        assert_eq!(client.get_block_target().await.unwrap(), 20);
+    }
+
+    /// Non-finite JSON numbers cannot appear on the wire; the converter still
+    /// rejects NaN if a `JsonValue` is constructed with one.
+    #[test]
+    fn json_exact_u64_rejects_nan_and_fraction() {
+        assert!(json_f64_as_exact_u64(f64::NAN).is_none());
+        assert!(json_f64_as_exact_u64(f64::INFINITY).is_none());
+        assert!(json_f64_as_exact_u64(-1.0).is_none());
+        assert!(json_f64_as_exact_u64(1.5).is_none());
+        assert_eq!(json_f64_as_exact_u64(0.0), Some(0));
+        assert_eq!(json_f64_as_exact_u64(u32::MAX as f64), Some(u32::MAX as u64));
     }
 }

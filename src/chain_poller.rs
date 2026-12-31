@@ -339,7 +339,8 @@ impl ChainPoller {
                 target: "lightwalletd::chain_poller",
                 "Height 0 missing from unpruned cache; backfilling genesis compact block"
             );
-            return self.fetch_range(0, 0).await;
+            let expected_tip = (remote_height == 0).then_some((remote_height, remote_hash_bytes));
+            return self.fetch_range(0, 0, expected_tip).await;
         }
 
         let cached_tip = self.cache.get_tip()?;
@@ -347,7 +348,10 @@ impl ChainPoller {
         let remote_hash_at_cached_tip = match cached_tip {
             Some((h, _)) if h == remote_height => Some(remote_hash_bytes),
             Some((h, _)) => match self.rpc_client.get_block(h).await {
-                Ok(block) => Some(*block.hash().inner()),
+                Ok(block) => {
+                    validate_fetched_block_height(&block, h)?;
+                    Some(*block.hash().inner())
+                }
                 // When darkfid is behind our cached tip (IBD or shorter-chain reorg),
                 // `-32121` ("Did not find block height") means darkfid does not have `h`,
                 // not a transport failure. Let `classify_tips(..., None)` decide between
@@ -382,11 +386,24 @@ impl ChainPoller {
                 Ok(0)
             }
             TipAction::ReorgFrom { height } => self.rewind_to_common_ancestor(height).await,
-            TipAction::Fetch { from, to } => self.fetch_range(from, to).await,
+            TipAction::Fetch { from, to } => {
+                self.fetch_range(from, to, Some((remote_height, remote_hash_bytes)))
+                    .await
+            }
         }
     }
 
-    async fn fetch_range(&self, start: u32, remote_end: u32) -> Result<u32> {
+    /// Fetch `[start, remote_end]` (capped by `batch_size`), validate each
+    /// block, and insert compact blocks into the cache.
+    ///
+    /// `expected_tip` is the `(height, hash)` from `last_confirmed_block` when
+    /// this range may include that tip.
+    async fn fetch_range(
+        &self,
+        start: u32,
+        remote_end: u32,
+        expected_tip: Option<(u32, [u8; 32])>,
+    ) -> Result<u32> {
         let end = std::cmp::min(
             start.saturating_add(self.config.batch_size.saturating_sub(1)),
             remote_end,
@@ -399,6 +416,7 @@ impl ChainPoller {
         let mut blocks_processed: u32 = 0;
         for height in start..=end {
             let block_info = self.rpc_client.get_block(height).await?;
+            validate_fetched_block(&block_info, height, expected_tip)?;
 
             if height > 0 {
                 let prev_hash = *block_info.header.previous.inner();
@@ -439,6 +457,7 @@ impl ChainPoller {
             if let Some(cached_hash) = self.cache.get_block_hash(h)? {
                 match self.rpc_client.get_block(h).await {
                     Ok(block) => {
+                        validate_fetched_block_height(&block, h)?;
                         if *block.hash().inner() == cached_hash {
                             warn!(
                                 target: "lightwalletd::chain_poller",
@@ -488,6 +507,43 @@ impl ChainPoller {
         let backoff = self.config.poll_interval_secs.saturating_mul(1u64 << shift);
         backoff.min(self.config.max_backoff_secs)
     }
+}
+
+/// Reject a fetched block whose header height is not the height requested.
+fn validate_fetched_block_height(
+    block: &darkfi::blockchain::BlockInfo,
+    expected_height: u32,
+) -> Result<()> {
+    if block.header.height != expected_height {
+        return Err(crate::error::LightWalletError::RpcError(format!(
+            "darkfid returned block height {} for requested height {expected_height}",
+            block.header.height
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a fetched block whose height (and, at the tip, hash) does not match
+/// the request. A mismatch must not be stored.
+fn validate_fetched_block(
+    block: &darkfi::blockchain::BlockInfo,
+    expected_height: u32,
+    expected_tip: Option<(u32, [u8; 32])>,
+) -> Result<()> {
+    validate_fetched_block_height(block, expected_height)?;
+    if let Some((tip_height, tip_hash)) = expected_tip
+        && expected_height == tip_height
+    {
+        let got = *block.hash().inner();
+        if got != tip_hash {
+            return Err(crate::error::LightWalletError::RpcError(format!(
+                "darkfid tip block hash mismatch at height {tip_height}: expected {}, got {}",
+                blake3::Hash::from(tip_hash).to_hex(),
+                blake3::Hash::from(got).to_hex()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_missing_block_height_error(err: &crate::error::LightWalletError) -> bool {
@@ -804,5 +860,88 @@ mod tests {
         let err = poller.poll_once().await.unwrap_err();
         assert!(err.is_connection(), "expected connection error, got {err}");
         assert_eq!(cache.get_tip().unwrap().unwrap().0, 4);
+    }
+
+    /// Serialize a mock block the way darkfid's `blockchain.get_block` does.
+    async fn serialize_block_b64(block: &darkfi::blockchain::BlockInfo) -> String {
+        use darkfi::util::encoding::base64;
+        use darkfi_serial::serialize_async;
+        base64::encode(&serialize_async(block).await).to_string()
+    }
+
+    /// A `get_block` reply whose header height is not the requested height
+    /// must error and leave the cache empty.
+    #[tokio::test]
+    async fn poll_once_rejects_mismatched_block_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+
+        let honest = make_mock_block_info(0, [0u8; 32], 1000);
+        let honest_hash_hex = blake3::Hash::from(*honest.hash().inner())
+            .to_hex()
+            .to_string();
+        // Backend claims tip 0, but serves a block whose header height is 1.
+        let wrong_height = make_mock_block_info(1, [0u8; 32], 1000);
+        let mut remote_blocks = std::collections::HashMap::new();
+        remote_blocks.insert(0, Some(serialize_block_b64(&wrong_height).await));
+
+        let url_str = spawn_mock_poller_darkfid((0, honest_hash_hex), remote_blocks, None).await;
+        let (tip_tx, _) = tokio::sync::watch::channel(0u32);
+        let poller = ChainPoller::new(
+            Arc::new(DarkfidRpcClient::new_simple(
+                url::Url::parse(&url_str).unwrap(),
+            )),
+            Arc::clone(&cache),
+            ChainPollerConfig::default(),
+            tip_tx,
+        );
+
+        let err = poller.poll_once().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("height"),
+            "expected height mismatch error, got {err}"
+        );
+        assert!(cache.get_tip().unwrap().is_none());
+        assert!(cache.get_compact_block(0).unwrap().is_none());
+        assert!(cache.get_compact_block(1).unwrap().is_none());
+    }
+
+    /// A tip fetch whose block hash does not match `last_confirmed_block`
+    /// must error and leave the cache empty.
+    #[tokio::test]
+    async fn poll_once_rejects_mismatched_tip_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+
+        let claimed = make_mock_block_info(0, [0u8; 32], 1000);
+        let claimed_hash_hex = blake3::Hash::from(*claimed.hash().inner())
+            .to_hex()
+            .to_string();
+        // Same height, different timestamp, so a different header hash.
+        let other = make_mock_block_info(0, [0u8; 32], 2000);
+        assert_ne!(claimed.hash().inner(), other.hash().inner());
+        let mut remote_blocks = std::collections::HashMap::new();
+        remote_blocks.insert(0, Some(serialize_block_b64(&other).await));
+
+        let url_str = spawn_mock_poller_darkfid((0, claimed_hash_hex), remote_blocks, None).await;
+        let (tip_tx, _) = tokio::sync::watch::channel(0u32);
+        let poller = ChainPoller::new(
+            Arc::new(DarkfidRpcClient::new_simple(
+                url::Url::parse(&url_str).unwrap(),
+            )),
+            Arc::clone(&cache),
+            ChainPollerConfig::default(),
+            tip_tx,
+        );
+
+        let err = poller.poll_once().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hash mismatch") || msg.contains("tip block hash"),
+            "expected tip hash mismatch error, got {err}"
+        );
+        assert!(cache.get_tip().unwrap().is_none());
+        assert!(cache.get_compact_block(0).unwrap().is_none());
     }
 }

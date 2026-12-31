@@ -527,7 +527,7 @@ async fn spawn_mock_darkfid(pending_contains_hash: bool, hash_hex: String) -> St
                     }
                 } else if line.contains("\"blockchain.get_tx\"") {
                     format!(
-                        r#"{{"jsonrpc":"2.0","error":{{"code":-32603,"message":"not found"}},"id":{id}}}"#
+                        r#"{{"jsonrpc":"2.0","error":{{"code":-32603,"message":"internal error"}},"id":{id}}}"#
                     ) + "\n"
                 } else {
                     format!(r#"{{"jsonrpc":"2.0","result":null,"id":{id}}}"#) + "\n"
@@ -599,7 +599,7 @@ async fn spawn_mock_darkfid_broadcast_ok_then_pending_rpc_error(hash_hex: String
                     ) + "\n"
                 } else if line.contains("\"blockchain.get_tx\"") {
                     format!(
-                        r#"{{"jsonrpc":"2.0","error":{{"code":-32603,"message":"not found"}},"id":{id}}}"#
+                        r#"{{"jsonrpc":"2.0","error":{{"code":-32603,"message":"internal error"}},"id":{id}}}"#
                     ) + "\n"
                 } else {
                     format!(r#"{{"jsonrpc":"2.0","result":null,"id":{id}}}"#) + "\n"
@@ -1824,6 +1824,7 @@ async fn a_lost_broadcast_answer_is_not_reported_as_a_rejection() {
     assert_eq!(refused.error, "Transaction broadcast failed");
 }
 
+/// Pinned darkfid `blockchain.get_tx` miss: `-32603` / `"internal error"`.
 const RPC_NOT_FOUND: &str = r#""error":{"code":-32603,"message":"internal error"}"#;
 const RPC_NO_PENDING: &str = r#""result":[]"#;
 
