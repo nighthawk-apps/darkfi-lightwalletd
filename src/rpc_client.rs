@@ -676,10 +676,9 @@ mod tests {
     /// `InternalError`). That maps to [`LightWalletError::TxNotFound`].
     #[tokio::test]
     async fn get_tx_maps_darkfid_internal_error_to_tx_not_found() {
-        let url = spawn_jsonrpc_once(
-            r#""error":{"code":-32603,"message":"internal error"}"#.to_string(),
-        )
-        .await;
+        let url =
+            spawn_jsonrpc_once(r#""error":{"code":-32603,"message":"internal error"}"#.to_string())
+                .await;
         let client = DarkfidRpcClient::new_simple(Url::parse(&url).unwrap());
         let err = client.get_tx("ab").await.unwrap_err();
         assert!(matches!(err, LightWalletError::TxNotFound(_)));
@@ -772,6 +771,9 @@ mod tests {
         assert!(json_f64_as_exact_u64(-1.0).is_none());
         assert!(json_f64_as_exact_u64(1.5).is_none());
         assert_eq!(json_f64_as_exact_u64(0.0), Some(0));
-        assert_eq!(json_f64_as_exact_u64(u32::MAX as f64), Some(u32::MAX as u64));
+        assert_eq!(
+            json_f64_as_exact_u64(u32::MAX as f64),
+            Some(u32::MAX as u64)
+        );
     }
 }
