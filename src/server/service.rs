@@ -19,7 +19,7 @@ pub struct LightWalletService {
     /// Transactions darkfid took or may have taken in the last [`RECENT_TX_TTL`].
     pub(super) recent_txs: Arc<Mutex<HashMap<[u8; 32], RecentTx>>>,
     /// Last bounded `tx.pending` snapshot, reused to confirm a pending hash.
-    pub(super) mempool_index: Arc<tokio::sync::Mutex<Option<CachedMempoolIndex>>>,
+    pub(super) mempool_index: Arc<std::sync::Mutex<MempoolIndexState>>,
     /// Tip height watch from the chain poller (wakes SubscribeBlocks).
     pub(super) tip_notify: tokio::sync::watch::Receiver<u32>,
     /// In-flight block-range streams across every connection.
@@ -98,7 +98,7 @@ impl LightWalletService {
             max_tx_bytes,
             recent_send_peers: Arc::new(Mutex::new(SendPeerTable::new())),
             recent_txs: Arc::new(Mutex::new(HashMap::new())),
-            mempool_index: Arc::new(tokio::sync::Mutex::new(None)),
+            mempool_index: Arc::new(Mutex::new(MempoolIndexState::default())),
             tip_notify,
             block_range_permits: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCK_RANGE_STREAMS)),
             subscribe_permits: Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBE_STREAMS)),
@@ -434,49 +434,130 @@ impl LightWalletService {
     /// A snapshot younger than [`MEMPOOL_INDEX_TTL`] may confirm that a hash
     /// is pending. A miss on a reused snapshot is not proof of absence, so
     /// this dumps `tx.pending` again before returning false unless the dump
-    /// was taken for this call. `refresh` always dumps first.
+    /// started after this call asked for one. `refresh` always needs a dump
+    /// that started after this call.
     ///
-    /// Concurrent callers share one in-flight dump. The snapshot is bounded by
-    /// [`crate::rpc_client::MAX_PENDING_TX_HASHES`].
+    /// Concurrent callers share one in-flight dump. The snapshot lock is not
+    /// held while `tx.pending` is fetched.
     async fn mempool_contains(
         &self,
         needle: &str,
         refresh: bool,
     ) -> Result<bool, crate::error::LightWalletError> {
-        let mut guard = self.mempool_index.lock().await;
-        let stale = guard
-            .as_ref()
-            .is_none_or(|idx| idx.fetched_at.elapsed() >= MEMPOOL_INDEX_TTL);
-        let mut fetched = false;
-        if refresh || stale {
-            self.refresh_mempool_index(&mut guard).await?;
-            fetched = true;
+        let asked_at = Instant::now();
+        // Set once this call has a dump that started after it asked. A miss
+        // on that dump is a real absence.
+        let mut dumped_for_this_call = false;
+        loop {
+            enum Step {
+                Answer(bool),
+                Wait(tokio::sync::watch::Receiver<Option<MempoolFetchOutcome>>),
+                Lead(
+                    Instant,
+                    tokio::sync::watch::Sender<Option<MempoolFetchOutcome>>,
+                ),
+            }
+            let step = {
+                let mut state = self.lock_mempool_index();
+                let fresh_hit = !refresh
+                    && !dumped_for_this_call
+                    && state.snapshot.as_ref().is_some_and(|idx| {
+                        idx.fetched_at.elapsed() < MEMPOOL_INDEX_TTL && idx.hashes.contains(needle)
+                    });
+                if fresh_hit {
+                    Step::Answer(true)
+                } else if dumped_for_this_call {
+                    Step::Answer(
+                        state
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|idx| idx.hashes.contains(needle)),
+                    )
+                } else if let Some(flight) = state.inflight.as_ref() {
+                    if flight.started_at >= asked_at {
+                        Step::Wait(flight.done.clone())
+                    } else {
+                        // Began before this call: wait for it, then look again.
+                        Step::Wait(flight.done.clone())
+                    }
+                } else {
+                    let started_at = Instant::now();
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    state.inflight = Some(MempoolFetch {
+                        started_at,
+                        done: rx,
+                    });
+                    Step::Lead(started_at, tx)
+                }
+            };
+            match step {
+                Step::Answer(found) => return Ok(found),
+                Step::Wait(mut done) => {
+                    let outcome = loop {
+                        if let Some(outcome) = done.borrow().clone() {
+                            break outcome;
+                        }
+                        if done.changed().await.is_err() {
+                            break MempoolFetchOutcome {
+                                started_at: asked_at,
+                                result: Err(Arc::new(crate::error::LightWalletError::RpcError(
+                                    "mempool refresh was cancelled".to_string(),
+                                ))),
+                            };
+                        }
+                    };
+                    if outcome.started_at >= asked_at {
+                        match outcome.result {
+                            Ok(_) => dumped_for_this_call = true,
+                            Err(e) => return Err(shared_mempool_error(&e)),
+                        }
+                    }
+                    // Otherwise the dump predates this call; loop and start or
+                    // join a newer one.
+                }
+                Step::Lead(started_at, tx) => {
+                    let mut clear_on_drop = ClearInflightOnDrop {
+                        state: &self.mempool_index,
+                        armed: true,
+                    };
+                    let fetched = self.rpc_client.get_pending_tx_hashes().await;
+                    let outcome = match fetched {
+                        Ok(hashes) => {
+                            let snapshot = Arc::new(CachedMempoolIndex {
+                                hashes: hashes.into_iter().collect(),
+                                fetched_at: Instant::now(),
+                            });
+                            let mut state = self.lock_mempool_index();
+                            state.snapshot = Some(Arc::clone(&snapshot));
+                            state.inflight = None;
+                            MempoolFetchOutcome {
+                                started_at,
+                                result: Ok(snapshot),
+                            }
+                        }
+                        Err(e) => {
+                            self.lock_mempool_index().inflight = None;
+                            MempoolFetchOutcome {
+                                started_at,
+                                result: Err(Arc::new(e)),
+                            }
+                        }
+                    };
+                    clear_on_drop.armed = false;
+                    let _ = tx.send(Some(outcome.clone()));
+                    match outcome.result {
+                        Ok(_) => dumped_for_this_call = true,
+                        Err(e) => return Err(shared_mempool_error(&e)),
+                    }
+                }
+            }
         }
-        if guard
-            .as_ref()
-            .is_some_and(|idx| idx.hashes.contains(needle))
-        {
-            return Ok(true);
-        }
-        if !fetched {
-            self.refresh_mempool_index(&mut guard).await?;
-        }
-        Ok(guard
-            .as_ref()
-            .is_some_and(|idx| idx.hashes.contains(needle)))
     }
 
-    /// Fetch `tx.pending` and replace the cached mempool snapshot.
-    async fn refresh_mempool_index(
-        &self,
-        guard: &mut Option<CachedMempoolIndex>,
-    ) -> Result<(), crate::error::LightWalletError> {
-        let hashes = self.rpc_client.get_pending_tx_hashes().await?;
-        *guard = Some(CachedMempoolIndex {
-            hashes: hashes.into_iter().collect(),
-            fetched_at: Instant::now(),
-        });
-        Ok(())
+    fn lock_mempool_index(&self) -> std::sync::MutexGuard<'_, MempoolIndexState> {
+        self.mempool_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(super) async fn confirm_tx_in_mempool_or_chain(
@@ -684,6 +765,24 @@ impl LightWalletService {
         {
             let _ = omr_clue;
             Err("UnifOMR clue validation requires the unifomr feature".into())
+        }
+    }
+}
+
+/// Clears a cancelled leader's in-flight marker so later callers do not wait
+/// on a dump that will never finish.
+struct ClearInflightOnDrop<'a> {
+    state: &'a Mutex<MempoolIndexState>,
+    armed: bool,
+}
+
+impl Drop for ClearInflightOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .inflight = None;
         }
     }
 }

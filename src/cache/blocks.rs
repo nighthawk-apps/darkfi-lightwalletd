@@ -68,6 +68,7 @@ impl Cache {
         };
         cache.ensure_cache_format()?;
         cache.migrate_tip_snapshot()?;
+        cache.reconcile_tip_snapshot()?;
         cache.verify_tip_readable()?;
         cache.reconcile_tip_merkle()?;
         // Restart must append to the persisted tip, not an empty sentinel.
@@ -1006,6 +1007,41 @@ impl Cache {
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&bytes[4..]);
         Ok((height, hash))
+    }
+
+    /// Point the tip snapshot at the highest compact block on disk.
+    ///
+    /// An older binary that does not know [`META_TIP`] updates only the legacy
+    /// keys and the block trees. After a rollback to that binary and an upgrade
+    /// back, the snapshot can name an older tip than the blocks on disk (for
+    /// example height 3 while the chain reached 9). The stored blocks are the
+    /// source of truth: a rewind deletes every block above its target, and a
+    /// block is stored before the tip moves to it.
+    pub(super) fn reconcile_tip_snapshot(&self) -> Result<()> {
+        if self.rewind_marker()?.is_some() {
+            // `verify_tip_readable` finishes the interrupted rewind first.
+            return Ok(());
+        }
+        let Some((key, _)) = self.compact_blocks.iter().next_back().transpose()? else {
+            return Ok(());
+        };
+        if key.len() != 4 {
+            return Ok(());
+        }
+        let highest = u32::from_be_bytes(key.as_ref().try_into().unwrap());
+        let Some(block) = self.get_compact_block(highest)? else {
+            return Ok(());
+        };
+        let tip = self.get_tip()?;
+        if tip != Some((highest, block.hash)) {
+            warn!(
+                target: "lightwalletd::cache",
+                "Tip snapshot {tip:?} does not match the highest cached block {highest}; reconciling"
+            );
+            self.store_tip_meta(highest, &block.hash)?;
+            self.db.flush()?;
+        }
+        Ok(())
     }
 
     /// Write [`META_TIP`] from the legacy keys when an older cache has no snapshot.

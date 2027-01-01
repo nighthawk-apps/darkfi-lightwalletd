@@ -517,6 +517,46 @@ pub(super) struct CachedMempoolIndex {
     pub(super) fetched_at: Instant,
 }
 
+/// A finished `tx.pending` dump, shared by every caller that waited for it.
+#[derive(Clone)]
+pub(super) struct MempoolFetchOutcome {
+    /// When the dump started. A caller only trusts a dump that started after
+    /// the caller decided it needed one.
+    pub(super) started_at: Instant,
+    pub(super) result:
+        std::result::Result<Arc<CachedMempoolIndex>, Arc<crate::error::LightWalletError>>,
+}
+
+/// One in-flight `tx.pending` dump.
+pub(super) struct MempoolFetch {
+    pub(super) started_at: Instant,
+    pub(super) done: tokio::sync::watch::Receiver<Option<MempoolFetchOutcome>>,
+}
+
+/// Mempool snapshot cache with single-flight refresh.
+///
+/// The mutex guards only this bookkeeping and is never held across an await,
+/// so a slow `tx.pending` dump does not block callers that can answer from
+/// the snapshot. Callers that need a dump share the one in flight when it
+/// started after they asked.
+#[derive(Default)]
+pub(super) struct MempoolIndexState {
+    pub(super) snapshot: Option<Arc<CachedMempoolIndex>>,
+    pub(super) inflight: Option<MempoolFetch>,
+}
+
+/// Rebuild a caller's error from a shared fetch failure.
+pub(super) fn shared_mempool_error(
+    e: &crate::error::LightWalletError,
+) -> crate::error::LightWalletError {
+    use crate::error::LightWalletError;
+    match e {
+        LightWalletError::ConnectionError(m) => LightWalletError::ConnectionError(m.clone()),
+        LightWalletError::ConnectFailed(m) => LightWalletError::ConnectFailed(m.clone()),
+        other => LightWalletError::RpcError(other.to_string()),
+    }
+}
+
 /// Where darkfid has a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TxLookup {

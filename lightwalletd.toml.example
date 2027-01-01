@@ -35,6 +35,9 @@ max_concurrent_sendtx_mib = 16
 request_timeout_s = 300
 darkfid_rpc_timeout_s = 15
 pin_darkfid_dns = true
+# Breaking: a non-loopback darkfid_endpoint is refused at startup unless this is true.
+# darkfid JSON-RPC is cleartext, so opt in only on a trusted network.
+allow_remote_darkfid = false
 
 # When gRPC sits behind nginx/HAProxy on loopback, list those hops so
 # per-IP rate limits, and the rule that only the first sender of a transaction

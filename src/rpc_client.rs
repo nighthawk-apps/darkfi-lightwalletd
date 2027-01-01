@@ -28,10 +28,6 @@ use url::Url;
 
 use crate::error::{LightWalletError, Result};
 
-/// Cap hashes accepted from one `tx.pending` dump. A larger set is rejected
-/// before the hashes are copied, so a runaway mempool cannot fill memory.
-pub(crate) const MAX_PENDING_TX_HASHES: usize = 16_384;
-
 /// Client for communicating with a darkfid full node via JSON-RPC.
 pub struct DarkfidRpcClient {
     /// The URL of the darkfid JSON-RPC endpoint
@@ -251,12 +247,6 @@ impl DarkfidRpcClient {
         let arr = response.get::<Vec<JsonValue>>().ok_or_else(|| {
             LightWalletError::RpcError("Expected array response for tx.pending".to_string())
         })?;
-        if arr.len() > MAX_PENDING_TX_HASHES {
-            return Err(LightWalletError::RpcError(format!(
-                "tx.pending returned {} hashes (cap {MAX_PENDING_TX_HASHES})",
-                arr.len()
-            )));
-        }
 
         let mut hashes = Vec::with_capacity(arr.len());
         for entry in arr {
@@ -277,7 +267,10 @@ impl DarkfidRpcClient {
         let response = match self.request_raw("blockchain.lookup_zkas", params).await {
             Ok(resp) => resp,
             Err(RpcCallError::JsonRpc { code, message, raw }) => {
+                // `-32602` (invalid params) is darkfid rejecting the
+                // client-supplied contract ID, so the contract is not found.
                 if code == Some(DARKFID_ERR_CONTRACT_ZKAS_DB_NOT_FOUND)
+                    || code == Some(JSONRPC_INVALID_PARAMS)
                     || message.contains("zkas database not found")
                 {
                     return Err(LightWalletError::ContractZkasNotFound(
@@ -455,14 +448,42 @@ pub(crate) const DARKFID_ERR_UNKNOWN_BLOCK_HEIGHT: i64 = -32121;
 /// `darkfid` JSON-RPC error code `RpcError::ContractZkasDbNotFound`.
 pub(crate) const DARKFID_ERR_CONTRACT_ZKAS_DB_NOT_FOUND: i64 = -32200;
 
+/// JSON-RPC "invalid params" (`-32602`).
+const JSONRPC_INVALID_PARAMS: i64 = -32602;
+
 /// Resolve `host:port` once and return the pinned `SocketAddr` string.
 ///
 /// Empty answers and lookup failures fail closed so later RPCs cannot
 /// re-resolve a hostname an attacker could retarget.
 async fn pin_darkfid_addr(host: &str, port: u16) -> Result<String> {
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(mut addrs) => {
-            if let Some(addr) = addrs.next() {
+    pin_darkfid_addr_with(host, port, |host, port| async move {
+        tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map(|addrs| addrs.collect())
+    })
+    .await
+}
+
+/// Pin `host:port`, resolving hostnames through `resolve`.
+///
+/// `url::Url::host_str` keeps the brackets around an IPv6 literal
+/// (`[::1]`), which no resolver accepts, so they are stripped first. An IP
+/// literal needs no DNS and is pinned as it is.
+async fn pin_darkfid_addr_with<F, Fut>(host: &str, port: u16, resolve: F) -> Result<String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
+{
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, port).to_string());
+    }
+    match resolve(bare.to_string(), port).await {
+        Ok(addrs) => {
+            if let Some(addr) = addrs.into_iter().next() {
                 let pinned = addr.to_string();
                 info!(
                     target: "lightwalletd::rpc_client",
@@ -819,21 +840,50 @@ mod tests {
     }
 
     /// A failed DNS pin must not fall back to later hostname re-resolution.
+    /// The resolver is injected, so the test does not depend on real DNS.
     #[tokio::test]
     async fn pin_darkfid_dns_fails_closed_on_lookup_error() {
-        let err = DarkfidRpcClient::new(
-            Url::parse("tcp://darkfid-pin-fail.invalid:18345").unwrap(),
-            Duration::from_secs(1),
-            true,
-        )
+        let err = pin_darkfid_addr_with("darkfid-pin-fail.invalid", 18345, |host, _| async move {
+            Err(std::io::Error::other(format!(
+                "injected lookup failure for {host}"
+            )))
+        })
         .await
-        .err()
-        .expect("DNS pin lookup failure must not construct a client");
+        .expect_err("DNS pin lookup failure must not construct a client");
         assert!(
             matches!(err, LightWalletError::ConfigError(_)),
             "expected fail-closed ConfigError, got {err}"
         );
         assert!(err.to_string().contains("DNS pin"), "{err}");
+    }
+
+    /// `tcp://[::1]:port` pins the IPv6 loopback literal without DNS.
+    #[tokio::test]
+    async fn pin_darkfid_dns_accepts_bracketed_ipv6_literal() {
+        let client = DarkfidRpcClient::new(
+            Url::parse("tcp://[::1]:18345").unwrap(),
+            Duration::from_secs(1),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.connect_addr, "[::1]:18345");
+
+        let pinned = pin_darkfid_addr_with("[2001:db8::7]", 18345, |_, _| async {
+            panic!("an IP literal must not be resolved")
+        })
+        .await
+        .unwrap();
+        assert_eq!(pinned, "[2001:db8::7]:18345");
+    }
+
+    /// An injected empty answer fails closed too.
+    #[tokio::test]
+    async fn pin_darkfid_dns_fails_closed_on_empty_answer() {
+        let err = pin_darkfid_addr_with("darkfid.example", 18345, |_, _| async { Ok(Vec::new()) })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no addresses"), "{err}");
     }
 
     /// With pinning off, construction does not require a successful lookup.
@@ -905,13 +955,14 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// A `tx.pending` dump larger than [`MAX_PENDING_TX_HASHES`] is rejected
-    /// before the hashes are copied into the client index.
+    /// A `tx.pending` dump with more than 16,384 hashes is still answered.
+    /// The response is already bounded to 32 MiB before it is parsed, and a
+    /// count cap checked after parsing only turned lookups into errors.
     #[tokio::test]
-    async fn get_pending_tx_hashes_rejects_oversized_mempool() {
+    async fn get_pending_tx_hashes_accepts_mempool_above_16384() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let oversized = MAX_PENDING_TX_HASHES + 1;
+        let count = 16_385;
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -919,7 +970,7 @@ mod tests {
             let mut reader = BufReader::new(r);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
-            let hashes: Vec<String> = (0..oversized).map(|i| format!("\"{i:064x}\"")).collect();
+            let hashes: Vec<String> = (0..count).map(|i| format!("\"{i:064x}\"")).collect();
             let resp = format!(
                 r#"{{"jsonrpc":"2.0","result":[{}],"id":1}}"#,
                 hashes.join(",")
@@ -928,11 +979,9 @@ mod tests {
         });
 
         let client = DarkfidRpcClient::new_simple(Url::parse(&format!("tcp://{addr}")).unwrap());
-        let err = client.get_pending_tx_hashes().await.unwrap_err();
-        assert!(
-            matches!(err, LightWalletError::RpcError(_)),
-            "expected RpcError for oversized mempool, got {err:?}"
-        );
+        let hashes = client.get_pending_tx_hashes().await.unwrap();
+        assert_eq!(hashes.len(), count);
+        assert_eq!(hashes[count - 1], format!("{:064x}", count - 1));
         server.await.unwrap();
     }
 }
