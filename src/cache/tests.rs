@@ -191,6 +191,32 @@ fn stale_tip_snapshot_reconciles_with_cached_blocks_on_reopen() {
     assert_eq!(hash, [9u8; 32]);
 }
 
+/// A compact block written without its index rows (crash mid-insert) must
+/// not become the tip on open.
+#[test]
+fn partially_indexed_compact_block_is_not_promoted_to_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let cache = Cache::new(&path).unwrap();
+        for h in 0..=3 {
+            cache.insert_compact_block(&make_test_block(h)).unwrap();
+        }
+    }
+    {
+        let db = sled::open(&path).unwrap();
+        let blocks = db.open_tree(COMPACT_BLOCKS_TREE).unwrap();
+        let block = make_test_block(4);
+        blocks
+            .insert(4u32.to_be_bytes(), bincode::serialize(&block).unwrap())
+            .unwrap();
+        db.flush().unwrap();
+    }
+    let cache = Cache::new(&path).unwrap();
+    assert_eq!(cache.get_tip().unwrap().unwrap().0, 3);
+    assert!(cache.get_block_hash(4).unwrap().is_none());
+}
+
 /// A snapshot ahead of the blocks on disk (rollback that rewound) follows
 /// the highest block still stored.
 #[test]

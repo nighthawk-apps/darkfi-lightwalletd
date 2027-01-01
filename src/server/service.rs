@@ -554,6 +554,7 @@ impl LightWalletService {
         }
     }
 
+    /// Lock the mempool snapshot bookkeeping. Never held across an await.
     fn lock_mempool_index(&self) -> std::sync::MutexGuard<'_, MempoolIndexState> {
         self.mempool_index
             .lock()
