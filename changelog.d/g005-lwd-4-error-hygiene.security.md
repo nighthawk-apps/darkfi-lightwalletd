@@ -1,0 +1,1 @@
+- Return generic client errors for malformed protobuf on every decoder path and for OMR session keys, and check moonshine proto parity in CI.

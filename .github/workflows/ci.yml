@@ -13,6 +13,8 @@ env:
   CARGO_TERM_COLOR: always
   # blackhawk commit providing blackhawk-unifomr and the shared lightwallet.proto.
   BLACKHAWK_PIN: 7526604833ba00121e96383a47e912535b28e3c4
+  # moonshine commit providing the shared lightwallet.proto client copy.
+  MOONSHINE_PIN: 195e658ad11bbeed4e3332715daa95bfa72d4604
 
 jobs:
   check:
@@ -32,6 +34,13 @@ jobs:
           repository: nighthawk-apps/blackhawk
           ref: ${{ env.BLACKHAWK_PIN }}
           path: blackhawk
+
+      - name: Checkout moonshine (lightwallet.proto)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: nighthawk-apps/moonshine
+          ref: ${{ env.MOONSHINE_PIN }}
+          path: moonshine
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
@@ -56,6 +65,9 @@ jobs:
 
       - name: Proto matches the pinned blackhawk copy
         run: diff -u darkfi-lightwalletd/proto/lightwallet.proto blackhawk/crates/blackhawk/proto/lightwallet.proto
+
+      - name: Proto matches the pinned moonshine copy
+        run: diff -u darkfi-lightwalletd/proto/lightwallet.proto moonshine/proto/lightwallet.proto
 
       - name: Clippy (default features)
         working-directory: darkfi-lightwalletd

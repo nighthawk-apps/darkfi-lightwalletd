@@ -805,9 +805,13 @@ impl LightWalletService {
         let permit = worker(&self.omr.digest_workers).await?;
         let state = Arc::clone(&self.omr);
         let handle = blocking((permit, reservation), move || {
-            let parsed = state
-                .parse_session(&keys)
-                .map_err(|e| Status::invalid_argument(format!("session keys: {e}")))?;
+            let parsed = state.parse_session(&keys).map_err(|e| {
+                tracing::warn!(
+                    target: "lightwalletd::server",
+                    "OMR session key parse failed: {e}"
+                );
+                Status::invalid_argument("invalid OMR session keys")
+            })?;
             drop(keys);
             let bytes = parsed.detection.approx_bytes() + parsed.eval.approx_bytes();
             let now = unix_now();

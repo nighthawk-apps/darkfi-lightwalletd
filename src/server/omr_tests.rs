@@ -438,6 +438,31 @@ async fn concurrent_three_byte_header_uploads_enforce_full_upload_budget() {
     assert!(lock(&svc.omr.upload_slots).is_empty());
 }
 
+#[tokio::test]
+async fn session_key_parse_errors_are_not_returned_to_the_client() {
+    let (_dir, cache) = test_cache(0);
+    let config = Config {
+        omr_rate_limit_per_min: 0,
+        ..Config::default()
+    };
+    let svc = service(&cache, &config);
+    // Full-length upload with a valid v4 header and a zero body. Parse fails
+    // with a dimension/length detail that must stay off the client status.
+    let mut keys = vec![0u8; SESSION_UPLOAD_BYTES];
+    keys[0] = DET_KEY_VERSION;
+    keys[1] = NETWORK;
+    keys[2] = SCHEME_UNIFOMR_V4;
+    let stream = tokio_stream::iter(chunks(&keys)).map(Ok);
+    let err = svc
+        .omr_register_session(Request::new(stream))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), "invalid OMR session keys");
+    assert!(!err.message().contains("expected"));
+    assert!(!err.message().contains("det key"));
+}
+
 fn pir_request(
     handle: &[u8],
     (start_height, end_height): (u32, u32),

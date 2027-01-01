@@ -276,13 +276,15 @@ pub struct BoundedProstDecoder<U> {
     inner: ProstDecoder<U>,
 }
 
-impl<U: Message + Default + 'static> Decoder for BoundedProstDecoder<U> {
-    type Item = U;
-    type Error = Status;
-
-    fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+impl<U: Message + Default + 'static> BoundedProstDecoder<U> {
+    /// Decode one request from `buf`, applying [`WirePolicy`] then `prost`.
+    ///
+    /// Every path maps prost parse failures to a generic `INVALID_ARGUMENT`
+    /// status. Scan-policy statuses from [`scan_proto_wire`] pass through.
+    #[allow(clippy::result_large_err)]
+    fn decode_wire<B: Buf>(&mut self, buf: &mut B) -> Result<Option<U>, Status> {
         let Some(policy) = policy_for::<U>() else {
-            return self.inner.decode(buf);
+            return decode_prost_message::<U>(buf, std::any::type_name::<U>()).map(Some);
         };
 
         let total = buf.remaining();
@@ -295,20 +297,26 @@ impl<U: Message + Default + 'static> Decoder for BoundedProstDecoder<U> {
         }
 
         if policy.repeated_caps.is_empty() && policy.field_caps.is_empty() {
-            return self.inner.decode(buf);
+            return decode_prost_message::<U>(buf, policy.name).map(Some);
         }
 
         if buf.chunk().len() >= total {
             scan_proto_wire(&buf.chunk()[..total], policy)?;
-            self.inner.decode(buf)
+            decode_prost_message::<U>(buf, policy.name).map(Some)
         } else {
             let mut linear = vec![0u8; total];
             buf.copy_to_slice(&mut linear);
-            scan_proto_wire(&linear, policy)?;
-            U::decode(linear.as_slice())
-                .map(Some)
-                .map_err(|e| Status::internal(e.to_string()))
+            decode_linear_message::<U>(&linear, policy).map(Some)
         }
+    }
+}
+
+impl<U: Message + Default + 'static> Decoder for BoundedProstDecoder<U> {
+    type Item = U;
+    type Error = Status;
+
+    fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        self.decode_wire(buf)
     }
 
     fn buffer_settings(&self) -> tonic::codec::BufferSettings {
@@ -482,6 +490,34 @@ fn scan_proto_wire(data: &[u8], policy: WirePolicy) -> Result<(), Status> {
     Ok(())
 }
 
+/// Decode `buf` with `prost` and hide parse detail from the client.
+///
+/// `tonic_prost::ProstDecoder` maps the same failures to `INTERNAL` and
+/// includes the raw prost text. The parse error is logged on the server.
+#[allow(clippy::result_large_err)]
+fn decode_prost_message<U: Message + Default>(buf: impl Buf, type_name: &str) -> Result<U, Status> {
+    U::decode(buf).map_err(|e| {
+        tracing::debug!(
+            target: "lightwalletd::bounded_codec",
+            "{type_name} protobuf decode failed: {e}"
+        );
+        Status::invalid_argument("invalid protobuf message")
+    })
+}
+
+/// Decode a copied request after the wire scan.
+///
+/// Prost parse detail is logged on the server. The client sees a generic
+/// `INVALID_ARGUMENT` status.
+#[allow(clippy::result_large_err)]
+fn decode_linear_message<U: Message + Default>(
+    linear: &[u8],
+    policy: WirePolicy,
+) -> Result<U, Status> {
+    scan_proto_wire(linear, policy)?;
+    decode_prost_message::<U>(linear, policy.name)
+}
+
 /// The checks of [`BoundedProstDecoder`], then `prost`, for tests and fuzzing.
 #[cfg(any(test, fuzzing))]
 #[allow(clippy::result_large_err)]
@@ -490,8 +526,7 @@ pub(crate) fn decode_bounded<U: Message + Default + 'static>(wire: &[u8]) -> Res
     if wire.len() > policy.max_wire_bytes {
         return Err(Status::invalid_argument("request is too large"));
     }
-    scan_proto_wire(wire, policy)?;
-    U::decode(wire).map_err(|e| Status::internal(e.to_string()))
+    decode_linear_message(wire, policy)
 }
 
 #[cfg(test)]
@@ -623,5 +658,160 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    /// Build a decoder the same way [`BoundedProstCodec`] does.
+    fn decoder_for<U: Message + Default + Send + 'static>() -> BoundedProstDecoder<U> {
+        BoundedProstCodec::<U, U>::default().decoder()
+    }
+
+    /// Client status for a truncated protobuf frame must hide prost parse text.
+    fn assert_sanitized_protobuf_error(err: &Status) {
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "invalid protobuf message");
+        assert!(!err.message().contains("failed to decode"));
+        assert!(!err.message().contains("buffer"));
+        assert!(!err.message().to_ascii_lowercase().contains("prost"));
+        assert!(
+            !err.message()
+                .to_ascii_lowercase()
+                .contains("protobuf message:")
+        );
+    }
+
+    /// Raw protobuf bytes used to feed truncated frames through tonic.
+    #[derive(Clone, Default, Debug)]
+    struct RawBytes(Vec<u8>);
+
+    impl Message for RawBytes {
+        fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut)
+        where
+            Self: Sized,
+        {
+            buf.put_slice(&self.0);
+        }
+
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire_type: prost::encoding::WireType,
+            buf: &mut impl Buf,
+            ctx: prost::encoding::DecodeContext,
+        ) -> Result<(), prost::DecodeError>
+        where
+            Self: Sized,
+        {
+            prost::encoding::skip_field(wire_type, tag, buf, ctx)
+        }
+
+        fn encoded_len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+    }
+
+    /// Drive [`BoundedProstDecoder::decode`] through tonic framing.
+    ///
+    /// `DecodeBuf` is crate-private in tonic, so tests cannot construct it.
+    /// [`tonic::Streaming`] builds a real decode buffer and calls `decode`.
+    async fn decode_through_tonic<U>(payload: &[u8]) -> Result<U, Status>
+    where
+        U: Message + Default + Send + 'static,
+    {
+        let mut codec = BoundedProstCodec::<RawBytes, U>::default();
+        let encoder = codec.encoder();
+        let decoder = codec.decoder();
+        let source =
+            tokio_stream::iter(std::iter::once(Ok::<_, Status>(RawBytes(payload.to_vec()))));
+        let body = tonic::codec::EncodeBody::new_client(encoder, source, None, None);
+        let mut stream = tonic::Streaming::new_request(decoder, body, None, None);
+        match stream.message().await {
+            Ok(Some(msg)) => Ok(msg),
+            Ok(None) => Err(Status::internal("decoder returned no message")),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[tokio::test]
+    async fn decoder_empty_policy_truncated_protobuf_is_invalid_argument() {
+        // Empty has a wire-size policy and no repeated/field caps, so decode
+        // takes the empty-policy branch and must still sanitize prost errors.
+        let policy = policy_for::<proto::Empty>().unwrap();
+        assert!(policy.repeated_caps.is_empty() && policy.field_caps.is_empty());
+
+        let err = decode_through_tonic::<proto::Empty>(&[0x0a])
+            .await
+            .unwrap_err();
+        assert_sanitized_protobuf_error(&err);
+        assert!(decode_through_tonic::<proto::Empty>(&[]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn decoder_contiguous_truncated_protobuf_is_invalid_argument() {
+        // HeightList has repeated-field caps, so a contiguous truncated frame
+        // takes the scan-then-decode branch.
+        let policy = policy_for::<proto::HeightList>().unwrap();
+        assert!(!policy.repeated_caps.is_empty() || !policy.field_caps.is_empty());
+
+        let err = decode_through_tonic::<proto::HeightList>(&[0x0a, 0x05, 0x01])
+            .await
+            .unwrap_err();
+        assert_sanitized_protobuf_error(&err);
+    }
+
+    #[test]
+    fn decoder_noncontiguous_truncated_protobuf_is_invalid_argument() {
+        // Split the truncated HeightList frame so `chunk()` is shorter than
+        // `remaining()`, matching the copied decode branch.
+        let first = [0x0au8];
+        let rest = [0x05, 0x01];
+        let mut chained = first.as_slice().chain(rest.as_slice());
+        assert!(chained.chunk().len() < chained.remaining());
+
+        let mut decoder = decoder_for::<proto::HeightList>();
+        let err = decoder.decode_wire(&mut chained).unwrap_err();
+        assert_sanitized_protobuf_error(&err);
+    }
+
+    #[test]
+    fn decoder_preserves_scan_proto_wire_status() {
+        // Amplification rejected by the wire scan must keep the scan status,
+        // not be rewritten as a generic prost parse failure.
+        let mut wire = Vec::with_capacity(600);
+        wire.push((1 << 3) | 2);
+        wire.push(0x81);
+        wire.push(0x04);
+        wire.resize(wire.len() + 513, 0x00);
+
+        let mut decoder = decoder_for::<proto::HeightList>();
+        let err = decoder.decode_wire(&mut wire.as_slice()).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message()
+                .contains("repeated element count exceeds limit"),
+            "scan status was rewritten: {}",
+            err.message()
+        );
+        assert_ne!(err.message(), "invalid protobuf message");
+    }
+
+    #[test]
+    fn noncontiguous_truncated_protobuf_is_invalid_argument() {
+        // HeightList takes the scan-then-decode path. Split the truncated
+        // frame so `chunk()` is shorter than `remaining()`, matching the
+        // copied decode branch in `BoundedProstDecoder`.
+        let first = [0x0au8];
+        let rest = [0x05, 0x01];
+        let mut chained = first.as_slice().chain(rest.as_slice());
+        assert!(chained.chunk().len() < chained.remaining());
+
+        let mut linear = vec![0u8; chained.remaining()];
+        chained.copy_to_slice(&mut linear);
+        let policy = policy_for::<proto::HeightList>().unwrap();
+        let err = decode_linear_message::<proto::HeightList>(&linear, policy).unwrap_err();
+        assert_sanitized_protobuf_error(&err);
     }
 }
