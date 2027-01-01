@@ -68,6 +68,7 @@ impl Cache {
         };
         cache.ensure_cache_format()?;
         cache.migrate_tip_snapshot()?;
+        cache.reconcile_tip_snapshot()?;
         cache.verify_tip_readable()?;
         cache.reconcile_tip_merkle()?;
         // Restart must append to the persisted tip, not an empty sentinel.
@@ -1006,6 +1007,72 @@ impl Cache {
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&bytes[4..]);
         Ok((height, hash))
+    }
+
+    /// Whether every index row `insert_compact_block` writes for `block` exists.
+    fn compact_block_fully_indexed(&self, block: &CompactBlock) -> Result<bool> {
+        let key = block.height.to_be_bytes();
+        if self.get_block_hash(block.height)? != Some(block.hash) {
+            return Ok(false);
+        }
+        let has_nullifiers = block.txs.iter().any(|tx| !tx.nullifiers.is_empty());
+        if has_nullifiers && self.nullifiers.get(key)?.is_none() {
+            return Ok(false);
+        }
+        let has_coins = block.txs.iter().any(|tx| !tx.outputs.is_empty());
+        Ok(!(has_coins && self.coins.get(key)?.is_none()))
+    }
+
+    /// Point the tip snapshot at the highest fully indexed compact block on disk.
+    ///
+    /// An older binary that does not know [`META_TIP`] updates only the legacy
+    /// keys and the block trees. After a rollback to that binary and an upgrade
+    /// back, the snapshot can name an older tip than the blocks on disk (for
+    /// example height 3 while the chain reached 9). The stored blocks are the
+    /// source of truth: a rewind deletes every block above its target, and a
+    /// block is stored before the tip moves to it.
+    pub(super) fn reconcile_tip_snapshot(&self) -> Result<()> {
+        if self.rewind_marker()?.is_some() {
+            // `verify_tip_readable` finishes the interrupted rewind first.
+            return Ok(());
+        }
+        // Walk down from the highest stored block to the highest fully indexed
+        // one. A crash between `compact_blocks.insert` and the index writes
+        // leaves a compact block whose hash, coins, or nullifier rows are
+        // missing; promoting it would make the poller treat that height as
+        // done and never rewrite the indexes.
+        let mut found = None;
+        for item in self.compact_blocks.iter().rev() {
+            let (key, _) = item?;
+            if key.len() != 4 {
+                continue;
+            }
+            let height = u32::from_be_bytes(key.as_ref().try_into().unwrap());
+            let Some(block) = self.get_compact_block(height)? else {
+                continue;
+            };
+            if self.compact_block_fully_indexed(&block)? {
+                found = Some((height, block.hash));
+                break;
+            }
+            warn!(
+                target: "lightwalletd::cache",
+                "Compact block at height {height} is missing index rows; not using it as tip"
+            );
+        }
+        let Some((highest, highest_hash)) = found else {
+            return Ok(());
+        };
+        let tip = self.get_tip()?;
+        if tip != Some((highest, highest_hash)) {
+            warn!(
+                target: "lightwalletd::cache",
+                "Tip snapshot {tip:?} does not match the highest cached block {highest}; reconciling"
+            );
+            self.store_tip_meta(highest, &highest_hash)?;
+            self.db.flush()?;
+        }
+        Ok(())
     }
 
     /// Write [`META_TIP`] from the legacy keys when an older cache has no snapshot.

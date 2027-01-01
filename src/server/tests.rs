@@ -2552,6 +2552,17 @@ async fn lookup_zkas_maps_not_found_separately_from_internal_errors() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
 
+    // darkfid answers `-32602` when it rejects the client-supplied contract ID.
+    let invalid =
+        spawn_lookup_zkas_darkfid(r#""error":{"code":-32602,"message":"invalid params"}"#).await;
+    let err = service_for(&cache, &invalid)
+        .lookup_zkas(Request::new(proto::ContractId {
+            id: "BZHKGQ26bzmBithTQYTJtjo2QdCqpkR9tjSBopT4yf4o".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+
     let dir2 = tempfile::tempdir().unwrap();
     let cache2 = Arc::new(Cache::new(dir2.path().to_str().unwrap()).unwrap());
     let (svc, _) = test_service(cache2);
@@ -2776,5 +2787,177 @@ async fn send_transaction_confirm_refreshes_a_cached_empty_mempool() {
     assert!(
         pending_calls >= 2,
         "confirm must dump tx.pending again after a cached miss, got {pending_calls}"
+    );
+}
+
+/// Slow darkfid for concurrency tests: every `tx.pending` takes `delay`.
+/// `tx.broadcast` accepts and returns `broadcast_hash`; `tx.pending` lists
+/// that hash once it was broadcast. `blockchain.get_tx` says not found.
+async fn spawn_slow_darkfid(delay: Duration, broadcast_hash: String) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pending_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&pending_calls);
+    let broadcast = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let counter = Arc::clone(&counter);
+            let broadcast = Arc::clone(&broadcast);
+            let broadcast_hash = broadcast_hash.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(r).read_line(&mut line).await;
+                let answer = if line.contains("\"tx.pending\"") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    if broadcast.load(Ordering::SeqCst) {
+                        format!(r#""result":["{broadcast_hash}"]"#)
+                    } else {
+                        r#""result":[]"#.to_string()
+                    }
+                } else if line.contains("\"tx.broadcast\"") {
+                    broadcast.store(true, Ordering::SeqCst);
+                    format!(r#""result":"{broadcast_hash}""#)
+                } else {
+                    RPC_NOT_FOUND.to_string()
+                };
+                let resp = format!("{{\"jsonrpc\":\"2.0\",{answer},\"id\":1}}\n");
+                let _ = w.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), pending_calls)
+}
+
+/// Concurrent unknown `GetTransaction` lookups share one slow `tx.pending`
+/// dump, and a `SendTransaction` confirmation is not queued behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_mempool_misses_share_one_slow_dump() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let (raw_tx, tx_hash) = empty_tx();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let delay = Duration::from_millis(200);
+    let (url, pending_calls) = spawn_slow_darkfid(delay, hex::encode(tx_hash)).await;
+    let svc = Arc::new(service_for(&cache, &url));
+
+    let started = Instant::now();
+    let mut lookups = Vec::new();
+    for n in 0..20u8 {
+        let svc = Arc::clone(&svc);
+        lookups.push(tokio::spawn(async move {
+            svc.get_transaction(Request::new(proto::TxHash {
+                hash: vec![n.wrapping_add(1); 32],
+            }))
+            .await
+            .unwrap_err()
+            .code()
+        }));
+    }
+    for lookup in lookups {
+        assert_eq!(lookup.await.unwrap(), tonic::Code::NotFound);
+    }
+    let elapsed = started.elapsed();
+    let fetches = pending_calls.load(Ordering::SeqCst);
+    eprintln!("20 concurrent misses: {elapsed:?}, {fetches} tx.pending calls");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "20 concurrent misses took {elapsed:?}"
+    );
+    assert!(
+        fetches <= 3,
+        "20 concurrent misses must share dumps, got {fetches} tx.pending calls"
+    );
+
+    // SendTransaction behind 40 lookups.
+    let before = pending_calls.load(Ordering::SeqCst);
+    let started = Instant::now();
+    let mut lookups = Vec::new();
+    for n in 0..40u8 {
+        let svc = Arc::clone(&svc);
+        lookups.push(tokio::spawn(async move {
+            let _ = svc
+                .get_transaction(Request::new(proto::TxHash {
+                    hash: vec![n.wrapping_add(100); 32],
+                }))
+                .await;
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let resp = svc
+        .send_transaction(Request::new(proto::RawTransaction {
+            data: raw_tx,
+            omr_clue: vec![],
+            omr_clue_output_index: 0,
+            omr_metadata_enc: vec![],
+            extra_omr_clues: vec![],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let send_elapsed = started.elapsed();
+    for lookup in lookups {
+        lookup.await.unwrap();
+    }
+    let fetches = pending_calls.load(Ordering::SeqCst) - before;
+    eprintln!("send behind 40 lookups: {send_elapsed:?}, {fetches} tx.pending calls");
+    assert!(
+        resp.error.is_empty(),
+        "send behind lookups must confirm, got {}",
+        resp.error
+    );
+    assert!(
+        send_elapsed < Duration::from_millis(2000),
+        "SendTransaction behind 40 lookups took {send_elapsed:?}"
+    );
+    assert!(
+        fetches <= 6,
+        "lookups and confirmation must share dumps, got {fetches} tx.pending calls"
+    );
+}
+
+/// A cancelled dump leader must not fail the lookups that joined its dump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_mempool_leader_does_not_fail_joined_lookups() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let (_, tx_hash) = empty_tx();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, pending_calls) =
+        spawn_slow_darkfid(Duration::from_millis(400), hex::encode(tx_hash)).await;
+    let svc = Arc::new(service_for(&cache, &url));
+
+    let leader_svc = Arc::clone(&svc);
+    let leader = tokio::spawn(async move {
+        leader_svc
+            .get_transaction(Request::new(proto::TxHash {
+                hash: vec![0x11; 32],
+            }))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let waiter_svc = Arc::clone(&svc);
+    let waiter = tokio::spawn(async move {
+        waiter_svc
+            .get_transaction(Request::new(proto::TxHash {
+                hash: vec![0x22; 32],
+            }))
+            .await
+            .unwrap_err()
+            .code()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    leader.abort();
+    let code = waiter.await.unwrap();
+    assert_eq!(
+        code,
+        tonic::Code::NotFound,
+        "a joined lookup must not fail because the dump leader was cancelled"
+    );
+    eprintln!(
+        "cancelled leader: waiter {code:?}, {} tx.pending calls",
+        pending_calls.load(Ordering::SeqCst)
     );
 }

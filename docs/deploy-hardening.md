@@ -44,7 +44,7 @@ Internet → DDoS scrubbing → HAProxy (L4 conn limits)
    - `max_concurrent_sendtx_mib = 16` (`0` disables): aggregate byte budget for concurrent `SendTransaction` payloads (tx + OMR clues/metadata) across mempool confirmation, failing fast with `UNAVAILABLE` above the budget.
    - `omr_rate_limit_per_min` / `rpc_rate_limit_per_min` per client IP.
    - UnifOMR memory: `detection_pool_mib` (8 GiB) holds 114 sessions of 71.5 MiB, `omr_window_cache_mib` (1,152 MiB) holds two of the largest windows, and uploads take up to `upload_budget_mib` (512 MiB). Lower the pool on a small host. Its minimum is one session.
-3. Point `darkfid_endpoint` at loopback; prefer IP pin at startup when a hostname is used.
+3. Point `darkfid_endpoint` at loopback; prefer IP pin at startup when a hostname is used. **Breaking:** a non-loopback `darkfid_endpoint` is refused at startup unless `allow_remote_darkfid = true`. darkfid JSON-RPC is cleartext, so opt in only on a trusted network.
 4. Never run production with `omr_rate_limit_per_min = 0` on a public listen.
 5. Publish the leaf-cert SHA-256 pin to wallet release builds ([TLS_PINNING.md](TLS_PINNING.md)).
 6. Set `request_timeout_s = 300` (or higher for slow Tor/Nym links) and ensure nginx/HAProxy `grpc_read_timeout` / `grpc_send_timeout` are ≥ `request_timeout_s` — a UnifOMR session upload is 31.1 MiB and needs the headroom over Tor/Nym.

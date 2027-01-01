@@ -1,0 +1,6 @@
+- Share one `tx.pending` dump among concurrent GetTransaction misses without holding the mempool snapshot lock during the fetch.
+- Answer mempool lookups when `tx.pending` returns more than 16,384 hashes; the response is bounded to 32 MiB before parsing.
+- Pin bracketed IPv6 darkfid endpoints such as `tcp://[::1]:18345`, and pin IP literals without DNS.
+- Map darkfid `-32602` on a client-supplied contract ID to `NOT_FOUND` in LookupZkas.
+- Reconcile a stale tip snapshot with the cached blocks on startup after a rollback and upgrade.
+- **Breaking:** document that a non-loopback `darkfid_endpoint` needs `allow_remote_darkfid = true`.

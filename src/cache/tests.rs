@@ -158,6 +158,86 @@ fn get_tip_reads_atomic_snapshot_not_torn_legacy_keys() {
     assert_eq!(block.hash, torn.1);
 }
 
+/// Rollback to a binary that only writes the legacy tip keys, then upgrade:
+/// the stale snapshot must not win over the blocks on disk.
+#[test]
+fn stale_tip_snapshot_reconciles_with_cached_blocks_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let cache = Cache::new(&path).unwrap();
+        for h in 0..=3 {
+            cache.insert_compact_block(&make_test_block(h)).unwrap();
+        }
+    }
+    // Older binary: appends blocks 4..=9 and updates only the legacy keys.
+    {
+        let cache = Cache::new(&path).unwrap();
+        let stale = cache.meta.get(META_TIP).unwrap().unwrap();
+        for h in 4..=9 {
+            cache.insert_compact_block(&make_test_block(h)).unwrap();
+        }
+        cache.meta.insert(META_TIP, stale).unwrap();
+        cache
+            .meta
+            .insert(META_TIP_HEIGHT, &9u32.to_be_bytes())
+            .unwrap();
+        cache.meta.insert(META_TIP_HASH, &[9u8; 32]).unwrap();
+        assert_eq!(cache.get_tip().unwrap().unwrap().0, 3);
+    }
+    let cache = Cache::new(&path).unwrap();
+    let (height, hash) = cache.get_tip().unwrap().unwrap();
+    assert_eq!(height, 9, "stale tip snapshot must reconcile on open");
+    assert_eq!(hash, [9u8; 32]);
+}
+
+/// A compact block written without its index rows (crash mid-insert) must
+/// not become the tip on open.
+#[test]
+fn partially_indexed_compact_block_is_not_promoted_to_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let cache = Cache::new(&path).unwrap();
+        for h in 0..=3 {
+            cache.insert_compact_block(&make_test_block(h)).unwrap();
+        }
+    }
+    {
+        let db = sled::open(&path).unwrap();
+        let blocks = db.open_tree(COMPACT_BLOCKS_TREE).unwrap();
+        let block = make_test_block(4);
+        blocks
+            .insert(4u32.to_be_bytes(), bincode::serialize(&block).unwrap())
+            .unwrap();
+        db.flush().unwrap();
+    }
+    let cache = Cache::new(&path).unwrap();
+    assert_eq!(cache.get_tip().unwrap().unwrap().0, 3);
+    assert!(cache.get_block_hash(4).unwrap().is_none());
+}
+
+/// A snapshot ahead of the blocks on disk (rollback that rewound) follows
+/// the highest block still stored.
+#[test]
+fn tip_snapshot_ahead_of_cached_blocks_reconciles_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    {
+        let cache = Cache::new(&path).unwrap();
+        for h in 0..=5 {
+            cache.insert_compact_block(&make_test_block(h)).unwrap();
+        }
+        cache.rewind_to_height(2).unwrap();
+        let mut snap = [0u8; 36];
+        snap[..4].copy_from_slice(&5u32.to_be_bytes());
+        snap[4..].copy_from_slice(&[5u8; 32]);
+        cache.meta.insert(META_TIP, snap.as_slice()).unwrap();
+    }
+    let cache = Cache::new(&path).unwrap();
+    assert_eq!(cache.get_tip().unwrap().unwrap().0, 2);
+}
+
 #[test]
 fn tip_chain_facts_round_trip() {
     let dir = tempfile::tempdir().unwrap();
