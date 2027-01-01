@@ -895,8 +895,13 @@ impl LightWalletService {
                 return Err(window_changed());
             }
             let window = published_window(&state, &cache, req.start_height, req.end_height)?;
-            let query = CompactPirQuery::parse(&req.query_ciphertexts)
-                .map_err(|e| Status::invalid_argument(format!("query: {e}")))?;
+            let query = CompactPirQuery::parse(&req.query_ciphertexts).map_err(|e| {
+                tracing::warn!(
+                    target: "lightwalletd::server",
+                    "OMR PIR query parse failed: {e}"
+                );
+                Status::invalid_argument("invalid OMR query")
+            })?;
             let database = state.database(&cache, &window, &expected)?;
             let wanted = database.layout().query_ciphertexts();
             if query.len() != wanted {
@@ -930,8 +935,13 @@ impl LightWalletService {
             clue_public_key: req.clue_public_key,
             ownership_proof: req.ownership_proof,
         };
-        deserialize_public_key(&entry.clue_public_key)
-            .map_err(|e| Status::invalid_argument(format!("clue_public_key: {e}")))?;
+        deserialize_public_key(&entry.clue_public_key).map_err(|e| {
+            tracing::warn!(
+                target: "lightwalletd::server",
+                "OMR clue_public_key parse failed: {e}"
+            );
+            Status::invalid_argument("invalid clue_public_key")
+        })?;
         // Binds this server's network and the version, so a registration cannot
         // be replayed on another network or as another version.
         crate::clue_ownership::verify_clue_pk_ownership(
