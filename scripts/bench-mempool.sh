@@ -7,7 +7,7 @@ BASELINE_MS="${PERF_BASELINE_MS:-409}"
 MAX_MS="${PERF_MAX_MS:-818}"
 RUNS="${PERF_RUNS:-5}"
 WARMUP="${PERF_WARMUP:-2}"
-TEST_NAME="${PERF_TEST_NAME:-get_transaction_pending_hits_reuse_one_mempool_snapshot}"
+TEST_NAME="${PERF_TEST_NAME:-server::tests::get_transaction_pending_hits_reuse_one_mempool_snapshot}"
 
 if ! command -v hyperfine >/dev/null 2>&1; then
   echo "ERROR: hyperfine is not installed" >&2
@@ -33,6 +33,14 @@ if [ -z "$TEST_BIN" ] || [ ! -x "$TEST_BIN" ]; then
   echo "ERROR: could not locate release test binary for darkfi_lightwalletd" >&2
   exit 1
 fi
+
+
+PRE_OUT="$("$TEST_BIN" "$TEST_NAME" --exact 2>&1)"
+echo "$PRE_OUT" | grep -q "1 passed" || {
+  echo "ERROR: expected exactly 1 test to run for $TEST_NAME; output:" >&2
+  echo "$PRE_OUT" >&2
+  exit 1
+}
 
 OUT_JSON="$(mktemp -t lwd-hyperfine-XXXXXX.json)"
 trap 'rm -f "$OUT_JSON"' EXIT
