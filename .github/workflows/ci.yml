@@ -43,7 +43,7 @@ jobs:
           path: moonshine
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler hyperfine
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -84,6 +84,10 @@ jobs:
       - name: Test (unifomr feature)
         working-directory: darkfi-lightwalletd
         run: cargo test --locked --release --features unifomr
+
+      - name: Performance regression gate (hyperfine mempool lookup)
+        working-directory: darkfi-lightwalletd
+        run: ./scripts/bench-mempool.sh
 
       # cargo deny --locked --all-features check advisories sources: the
       # optional unifomr dependencies are audited too.

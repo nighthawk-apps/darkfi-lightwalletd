@@ -1,0 +1,1 @@
+- Added a hyperfine mempool lookup performance regression gate in CI (409 ms baseline, 818 ms ceiling).
