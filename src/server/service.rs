@@ -493,18 +493,21 @@ impl LightWalletService {
             match step {
                 Step::Answer(found) => return Ok(found),
                 Step::Wait(mut done) => {
-                    let outcome = loop {
+                    let mut finished = None;
+                    loop {
                         if let Some(outcome) = done.borrow().clone() {
-                            break outcome;
+                            finished = Some(outcome);
+                            break;
                         }
                         if done.changed().await.is_err() {
-                            break MempoolFetchOutcome {
-                                started_at: asked_at,
-                                result: Err(Arc::new(crate::error::LightWalletError::RpcError(
-                                    "mempool refresh was cancelled".to_string(),
-                                ))),
-                            };
+                            // The leader was cancelled (for example its client
+                            // went away). Its drop guard cleared the in-flight
+                            // marker, so look again and fetch or join anew.
+                            break;
                         }
+                    }
+                    let Some(outcome) = finished else {
+                        continue;
                     };
                     if outcome.started_at >= asked_at {
                         match outcome.result {

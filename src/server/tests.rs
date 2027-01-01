@@ -2917,3 +2917,47 @@ async fn concurrent_mempool_misses_share_one_slow_dump() {
         "lookups and confirmation must share dumps, got {fetches} tx.pending calls"
     );
 }
+
+/// A cancelled dump leader must not fail the lookups that joined its dump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_mempool_leader_does_not_fail_joined_lookups() {
+    use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
+    let (_, tx_hash) = empty_tx();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (url, pending_calls) =
+        spawn_slow_darkfid(Duration::from_millis(400), hex::encode(tx_hash)).await;
+    let svc = Arc::new(service_for(&cache, &url));
+
+    let leader_svc = Arc::clone(&svc);
+    let leader = tokio::spawn(async move {
+        leader_svc
+            .get_transaction(Request::new(proto::TxHash {
+                hash: vec![0x11; 32],
+            }))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let waiter_svc = Arc::clone(&svc);
+    let waiter = tokio::spawn(async move {
+        waiter_svc
+            .get_transaction(Request::new(proto::TxHash {
+                hash: vec![0x22; 32],
+            }))
+            .await
+            .unwrap_err()
+            .code()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    leader.abort();
+    let code = waiter.await.unwrap();
+    assert_eq!(
+        code,
+        tonic::Code::NotFound,
+        "a joined lookup must not fail because the dump leader was cancelled"
+    );
+    eprintln!(
+        "cancelled leader: waiter {code:?}, {} tx.pending calls",
+        pending_calls.load(Ordering::SeqCst)
+    );
+}
