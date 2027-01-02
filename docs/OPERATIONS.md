@@ -104,16 +104,16 @@ max_streams_per_conn = 256
 - Client-spoofed leftmost hops or prepended HTTP/2 `x-forwarded-for` headers are ignored, preventing attackers from bypassing per-IP rate limits behind the tunnel.
 - Direct connections from untrusted peers ignore `x-forwarded-for` completely and use the TCP peer address.
 - Caddy has its own `trusted_proxies`, and by default it drops the `x-forwarded-for` that cloudflared sends. The template sets `servers { trusted_proxies static 127.0.0.1/32 ::1/128; trusted_proxies_strict }`. In a `~/.cloudflared/Caddyfile-lwd` without that block, every wallet counts as `127.0.0.1`: they share one rate limit, and `SendTransaction` cannot tell the sender of a transaction from someone who sends it again with other clues. Add the block and restart Caddy.
-- Without `trusted_proxies = ["127.0.0.1", "::1"]`, every external tester behind the tunnel would share one `127.0.0.1` bucket and lock each other out during initial sync.
+- Without `trusted_proxies = ["127.0.0.1", "::1"]`, every external tester behind the tunnel would share one `127.0.0.1` bucket and one per-IP stream cap (16), and lock each other out during initial sync.
 
 ### Observability (`lightwalletd::metrics`)
 Every 60 seconds, `darkfi-lightwalletd` emits a lock-free `INFO` summary line:
 
 ```text
-INFO lightwalletd::metrics: summary: rpc_requests=1420 (+84) rate_limited=0 (+0) active_streams=2 stream_rejected=0 sendtx_rejected=0 tip_height=91840 tip_age=7s
+INFO lightwalletd::metrics: summary: rpc_requests=1420 (+84) rate_limited=0 (+0) active_streams=2 stream_rejected=0 stream_rejected_per_ip=0 sendtx_rejected=0 omr_digests=0 omr_ms=0 pir_reqs=0 pir_query_cts=0 pir_ms=0 tip_height=91840 tip_age=7s
 ```
 
-- Watch `rate_limited`, `stream_rejected`, and `sendtx_rejected` deltas during tester bursts; raise `rpc_rate_limit_per_min`, `max_concurrent_stream_rpcs`, or `max_concurrent_sendtx_mib` if healthy wallets hit `RESOURCE_EXHAUSTED` or `UNAVAILABLE`.
+- Watch `rate_limited`, `stream_rejected`, `stream_rejected_per_ip`, and `sendtx_rejected` deltas during tester bursts; raise `rpc_rate_limit_per_min`, `max_concurrent_stream_rpcs`, `max_concurrent_stream_rpcs_per_ip`, or `max_concurrent_sendtx_mib` if healthy wallets hit `RESOURCE_EXHAUSTED` or `UNAVAILABLE`.
 - Watch `tip_age`: if `tip_age` grows beyond ~120s, check `org.darkfi.darkfid` health (`ChainPoller` backs off exponentially up to `max_backoff_secs = 300s` when `darkfid` is unreachable and logs an error after 5 minutes).
 
 ---
@@ -197,3 +197,44 @@ Clients that support dual-pin rotation accept both a **primary** pin and a **pre
    - Confirm a client configured with a deliberately wrong 64-hex pin fails closed (non-zero exit, connection refused before gRPC RPCs execute).
 
 Enable **gRPC** for `lightwalletd.com` in the Cloudflare dashboard (**Network → gRPC**).
+
+---
+
+## Anti-spam decision: contract deployments (2027-01-02)
+
+**Context.** On January 2 the testnet was flooded with contract deployments. Each `DeployV1` transaction carried about 6 deploys, and each of their circuits cost `darkfid` about 12 s of CPU for halo2 `Params` and keygen. A single transaction held darkfid's write lock for up to 76 s and stalled its RPC. Rate limits could not help: the sends were already under 3 per 10 s.
+
+**Decision.** The public gateway relays only calls to the Money and DAO contracts.
+
+- `SendTransaction` refuses a transaction with no calls, or with any call to another contract (deployments included), with `PERMISSION_DENIED` and `contract not accepted by this gateway`. Bytes that are not a transaction get `INVALID_ARGUMENT` and `malformed transaction`. Neither reaches `darkfid`.
+- One client IP (IPv4, or IPv6 `/64`) may have 16 streaming RPCs open at a time: `max_concurrent_stream_rpcs_per_ip`, default `16`, `0` disables it. More get `UNAVAILABLE` and `too many active streaming requests from this IP; retry shortly`, and count in `stream_rejected_per_ip`. Clients behind one NAT or Tor exit share the cap.
+
+**Trade-off.** Custom contracts cannot be deployed or called through `testnet.lightwalletd.com`. Users can submit those transactions through their own `darkfid`. Consensus is not affected: blocks with such transactions stay valid, and are synced and served as before. The filter covers only this gateway. Our `darkfid` still validates deployments that arrive over P2P or in blocks, at the same cost.
+
+**Deliberately not done.**
+
+- No local caps on circuits, `k`, or gas: a node with its own validity rules can fork off the network.
+- Validation was not moved off the write lock.
+- Blocking the sender's IP address was declined.
+- The watchdog does not restart `darkfid` on RPC timeouts.
+
+**Companion `darkfid` work (under test, not live).** A mempool-only pre-check, a `Params` cache, and Wasmer 7.6.0.
+
+**Emergency switch.** To stop all sends through the gateway, set this in the `darkfid` config and restart `org.darkfi.darkfid`. Every wallet then gets `Transaction broadcast failed`, for payments too. Sync goes on, and so do transactions from P2P.
+
+```toml
+[network_config."testnet".rpc]
+rpc_disabled_methods = ["tx.broadcast"]
+```
+
+**Rolling back lightwalletd.** If only the stream cap is the problem, set `max_concurrent_stream_rpcs_per_ip` higher (or to `0`) in `~/.config/darkfi/lightwalletd.toml` and restart `org.darkfi.lightwalletd`. The contract filter has no setting. To remove it, deploy the last commit without it, `01a2e0f`, which lets deployments through again. The deploy script goes back by itself only when a deploy fails, and keeps no older binary after a good one. The old binary ignores the new setting, and the cache format is the same.
+
+```bash
+cd ~/GitHub/darkfi-lightwalletd
+git checkout 01a2e0f
+RUSTUP_TOOLCHAIN=stable cargo build --release --locked --features unifomr
+./scripts/deploy-studio-lwd.sh
+git checkout main
+```
+
+**Revisit** when DarkFi upstream reprices keygen or caps the circuits per transaction.

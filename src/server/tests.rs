@@ -616,7 +616,7 @@ async fn send_transaction_confirms_mempool_and_get_transaction_serves_it() {
     use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let expected_hash = [0xABu8; 32];
+    let (raw_tx, expected_hash) = empty_tx();
     let hash_hex = hex::encode(expected_hash);
     let url_str = spawn_mock_darkfid(true, hash_hex).await;
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
@@ -634,7 +634,6 @@ async fn send_transaction_confirms_mempool_and_get_transaction_serves_it() {
         rx,
         Vec::new(),
     );
-    let raw_tx = vec![1u8, 2, 3, 4];
     let send_resp = svc
         .send_transaction(Request::new(proto::RawTransaction {
             data: raw_tx.clone(),
@@ -668,8 +667,8 @@ async fn send_transaction_is_unavailable_when_missing_from_mempool() {
     use proto::dark_fi_light_wallet_server::DarkFiLightWallet;
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
-    let hash_hex = hex::encode([0xCDu8; 32]);
-    let url_str = spawn_mock_darkfid(false, hash_hex).await;
+    let (raw_tx, tx_hash) = empty_tx();
+    let url_str = spawn_mock_darkfid(false, hex::encode(tx_hash)).await;
     let (_tx, rx) = tokio::sync::watch::channel(0u32);
     let rpc = Arc::new(crate::rpc_client::DarkfidRpcClient::new_simple(
         url::Url::parse(&url_str).unwrap(),
@@ -687,7 +686,7 @@ async fn send_transaction_is_unavailable_when_missing_from_mempool() {
     );
     let status = svc
         .send_transaction(Request::new(proto::RawTransaction {
-            data: vec![9u8, 8, 7],
+            data: raw_tx,
             omr_clue: vec![],
             omr_clue_output_index: 0,
             omr_metadata_enc: vec![],
@@ -1283,6 +1282,7 @@ async fn service_metrics_counts_requests_rate_limits_and_active_streams() {
             rate_limited: 0,
             active_streams: 0,
             stream_rejected: 0,
+            stream_rejected_per_ip: 0,
             sendtx_rejected: 0,
             omr_digest_requests: 0,
             omr_digest_ms_total: 0,
@@ -1624,12 +1624,15 @@ async fn sendtx_byte_budget_bounds_concurrent_in_flight_sends() {
         tip_rx,
         Vec::new(),
     );
-    svc.set_sendtx_budget_bytes_for_test(1000);
+    let (raw_tx, _) = empty_tx();
+    let len = raw_tx.len();
+    // Room for two of them, not for a third.
+    svc.set_sendtx_budget_bytes_for_test(2 * len + len / 2);
     let svc = Arc::new(svc);
 
-    let make_req = |len: usize| {
+    let make_req = || {
         Request::new(proto::RawTransaction {
-            data: vec![0x55; len],
+            data: raw_tx.clone(),
             omr_clue: vec![],
             omr_clue_output_index: 0,
             omr_metadata_enc: vec![],
@@ -1637,14 +1640,14 @@ async fn sendtx_byte_budget_bounds_concurrent_in_flight_sends() {
         })
     };
 
-    // Launch two concurrent 450-byte sends (900 <= 1000); both block at broadcast gate.
+    // Launch two concurrent sends that fit; both block at broadcast gate.
     let s1 = {
-        let svc = Arc::clone(&svc);
-        tokio::spawn(async move { svc.send_transaction(make_req(450)).await })
+        let (svc, req) = (Arc::clone(&svc), make_req());
+        tokio::spawn(async move { svc.send_transaction(req).await })
     };
     let s2 = {
-        let svc = Arc::clone(&svc);
-        tokio::spawn(async move { svc.send_transaction(make_req(450)).await })
+        let (svc, req) = (Arc::clone(&svc), make_req());
+        tokio::spawn(async move { svc.send_transaction(req).await })
     };
 
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -1654,24 +1657,24 @@ async fn sendtx_byte_budget_bounds_concurrent_in_flight_sends() {
     })
     .await
     .unwrap();
-    assert_eq!(svc.sendtx_budget.in_flight_bytes(), 900);
+    assert_eq!(svc.sendtx_budget.in_flight_bytes(), 2 * len);
 
-    // 3rd send requiring 200 bytes (total 1100 > 1000) fails immediately with UNAVAILABLE.
-    let err = svc.send_transaction(make_req(200)).await.unwrap_err();
+    // A 3rd send is over the budget and fails immediately with UNAVAILABLE.
+    let err = svc.send_transaction(make_req()).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable);
     assert_eq!(svc.metrics().snapshot().sendtx_rejected, 1);
 
-    // Release 1st send -> frees 450 bytes on completion.
+    // Release 1st send -> frees its bytes on completion.
     gate_tx.send(1).unwrap();
     let res1 = s1.await.unwrap();
     assert!(res1.is_ok());
-    assert_eq!(svc.sendtx_budget.in_flight_bytes(), 450);
+    assert_eq!(svc.sendtx_budget.in_flight_bytes(), len);
 
-    // Now another 450-byte send fits (450 + 450 <= 1000) and runs cleanly.
+    // Now another send fits and runs cleanly.
     gate_tx.send(3).unwrap();
     let res2 = s2.await.unwrap();
     assert!(res2.is_ok());
-    let res3 = svc.send_transaction(make_req(450)).await;
+    let res3 = svc.send_transaction(make_req()).await;
     assert!(res3.is_ok());
     assert_eq!(svc.sendtx_budget.in_flight_bytes(), 0);
 }
@@ -1766,7 +1769,7 @@ async fn a_lost_broadcast_answer_is_not_reported_as_a_rejection() {
             Vec::new(),
         );
         let tx = proto::RawTransaction {
-            data: vec![1, 2, 3, 4],
+            data: empty_tx().0,
             ..Default::default()
         };
         svc.send_transaction(Request::new(tx)).await
@@ -1883,13 +1886,16 @@ fn token_mint_call(seed: u64) -> darkfi_sdk::tx::ContractCall {
     }
 }
 
-/// Transaction with `n` compact TokenMint outputs (indexes `0..n`).
-fn tx_with_compact_outputs(n: u64) -> darkfi::tx::Transaction {
+/// Unproven transaction with these calls.
+fn tx_with_calls(
+    calls: impl IntoIterator<Item = darkfi_sdk::tx::ContractCall>,
+) -> darkfi::tx::Transaction {
     use darkfi_sdk::dark_tree::DarkLeaf;
     darkfi::tx::Transaction {
-        calls: (1..=n)
-            .map(|seed| DarkLeaf {
-                data: token_mint_call(seed),
+        calls: calls
+            .into_iter()
+            .map(|data| DarkLeaf {
+                data,
                 parent_index: None,
                 children_indexes: vec![],
             })
@@ -1897,6 +1903,11 @@ fn tx_with_compact_outputs(n: u64) -> darkfi::tx::Transaction {
         proofs: vec![],
         signatures: vec![],
     }
+}
+
+/// Transaction with `n` compact TokenMint outputs (indexes `0..n`).
+fn tx_with_compact_outputs(n: u64) -> darkfi::tx::Transaction {
+    tx_with_calls((1..=n).map(token_mint_call))
 }
 
 /// Serialized two-output transaction used by SendTransaction clue tests.
@@ -2960,4 +2971,372 @@ async fn cancelled_mempool_leader_does_not_fail_joined_lookups() {
         "cancelled leader: waiter {code:?}, {} tx.pending calls",
         pending_calls.load(Ordering::SeqCst)
     );
+}
+
+/// A call that the gateway filter tells apart by `contract_id` alone.
+fn contract_call(
+    contract_id: darkfi_sdk::crypto::ContractId,
+    func_code: u8,
+) -> darkfi_sdk::tx::ContractCall {
+    darkfi_sdk::tx::ContractCall {
+        contract_id,
+        data: vec![func_code, 0xAA],
+    }
+}
+
+/// Bytes that are no transaction never reach darkfid, whatever is attached.
+#[tokio::test]
+async fn send_transaction_rejects_malformed_bytes_without_asking_darkfid() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let (raw_tx, tx_hash) = empty_tx();
+    let accepted = format!(r#""result":"{}""#, hex::encode(tx_hash));
+    let (url, calls) = spawn_scripted_darkfid(&accepted, &[RPC_NO_PENDING], &[RPC_NOT_FOUND]).await;
+    let svc = service_for(&cache, &url);
+
+    let truncated = raw_tx[..raw_tx.len() - 1].to_vec();
+    let trailing_byte = [&raw_tx[..], &[0]].concat();
+    for data in [vec![1, 2, 3, 4], vec![0xFF; 64], truncated, trailing_byte] {
+        for omr_metadata_enc in [vec![], b"memo".to_vec()] {
+            let request = Request::new(proto::RawTransaction {
+                data: data.clone(),
+                omr_metadata_enc,
+                ..Default::default()
+            });
+            let err = svc.send_transaction(request).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert_eq!(err.message(), "malformed transaction");
+        }
+    }
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// One call outside Money and DAO is enough, wherever it is in the transaction.
+#[tokio::test]
+async fn send_transaction_rejects_other_contracts_without_asking_darkfid() {
+    use darkfi_sdk::crypto::{
+        ContractId, DAO_CONTRACT_ID, DEPLOYOOOR_CONTRACT_ID, MONEY_CONTRACT_ID, SecretKey,
+    };
+    use darkfi_sdk::pasta::pallas;
+    let money = || contract_call(*MONEY_CONTRACT_ID, 0x00);
+    let dao = || contract_call(*DAO_CONTRACT_ID, 0x01);
+    let deploy = || contract_call(*DEPLOYOOOR_CONTRACT_ID, 0x00);
+    assert!(deploy().is_deployment());
+    let custom_id = ContractId::derive(SecretKey::from(pallas::Base::from(7u64)));
+    let custom = || contract_call(custom_id, 0x00);
+
+    for calls in [
+        vec![],
+        vec![deploy()],
+        vec![contract_call(*DEPLOYOOOR_CONTRACT_ID, 0x01)],
+        vec![custom()],
+        vec![money(), deploy()],
+        vec![deploy(), money()],
+        vec![money(), dao(), custom()],
+        vec![money(), custom(), dao()],
+    ] {
+        let tx = tx_with_calls(calls);
+        let tx_hash = *tx.hash().inner();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+        let (url, rpc_calls) = spawn_scripted_darkfid(
+            &format!(r#""result":"{}""#, hex::encode(tx_hash)),
+            &[RPC_NO_PENDING],
+            &[RPC_NOT_FOUND],
+        )
+        .await;
+        let svc = service_for(&cache, &url);
+        for omr_metadata_enc in [vec![], b"memo".to_vec()] {
+            let request = Request::new(proto::RawTransaction {
+                data: darkfi_serial::serialize(&tx),
+                omr_metadata_enc,
+                ..Default::default()
+            });
+            let err = svc.send_transaction(request).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{:?}", tx.calls);
+            assert_eq!(err.message(), "contract not accepted by this gateway");
+        }
+        assert!(rpc_calls.lock().unwrap().is_empty());
+        // Nothing is kept for it either.
+        assert!(!cache.has_omr_metadata_enc(&tx_hash).unwrap());
+        assert!(!svc.was_sent(&tx_hash));
+        assert!(svc.recent_send_peers.lock().unwrap().entries.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn send_transaction_relays_money_and_dao_calls() {
+    use darkfi_sdk::crypto::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
+    let money = || contract_call(*MONEY_CONTRACT_ID, 0x00);
+    let dao = || contract_call(*DAO_CONTRACT_ID, 0x01);
+
+    for calls in [
+        vec![money()],
+        vec![money(), money()],
+        vec![dao()],
+        vec![dao(), money()],
+        vec![money(), dao(), money()],
+    ] {
+        let tx = tx_with_calls(calls);
+        let tx_hash = *tx.hash().inner();
+        let hash_hex = hex::encode(tx_hash);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+        let (url, rpc_calls) = spawn_scripted_darkfid(
+            &format!(r#""result":"{hash_hex}""#),
+            &[&format!(r#""result":["{hash_hex}"]"#)],
+            &[RPC_NOT_FOUND],
+        )
+        .await;
+        let resp = service_for(&cache, &url)
+            .send_transaction(Request::new(proto::RawTransaction {
+                data: darkfi_serial::serialize(&tx),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.error, "", "{:?}", tx.calls);
+        assert_eq!(resp.tx_hash, tx_hash);
+        assert_eq!(rpc_calls.lock().unwrap()[0], "tx.broadcast");
+    }
+}
+
+const PER_IP_STREAM_CAP_MESSAGE: &str =
+    "too many active streaming requests from this IP; retry shortly";
+
+/// A chain `0..=tip` without transactions, and a service that takes the client
+/// address from `x-forwarded-for`.
+fn stream_cap_service(
+    dir: &tempfile::TempDir,
+    tip: u32,
+) -> (LightWalletService, tokio::sync::watch::Sender<u32>) {
+    let cache = Arc::new(Cache::new(dir.path().to_str().unwrap()).unwrap());
+    let mut prev = [0u8; 32];
+    for height in 0..=tip {
+        let mut block = test_block(height, 0);
+        block.prev_hash = prev;
+        prev = block.hash;
+        cache.insert_compact_block(&block).unwrap();
+    }
+    let (mut svc, tip_tx) = test_service(cache);
+    // tonic's default remote address, so `x-forwarded-for` sets the peer.
+    svc.trusted_proxies = vec!["0.0.0.0".to_string()];
+    (svc, tip_tx)
+}
+
+fn request_from<T>(peer: &str, message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("x-forwarded-for", peer.parse().unwrap());
+    request
+}
+
+/// Streams of `peer` that hold a slot, or `None` if it has no entry at all.
+fn streams_of(svc: &LightWalletService, peer: &str) -> Option<usize> {
+    let peer = rate_limit_ip(peer.parse().unwrap());
+    svc.stream_slots.lock().unwrap().get(&peer).copied()
+}
+
+/// A stream task notices that its client is gone a moment later.
+async fn wait_for_streams(svc: &LightWalletService, peer: &str, expected: Option<usize>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while streams_of(svc, peer) != expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{peer}: {:?} streams", streams_of(svc, peer)));
+}
+
+fn assert_per_ip_rejection<T>(result: Result<T, Status>, what: &str) {
+    let err = result.err().unwrap_or_else(|| panic!("{what} got through"));
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{what}");
+    assert_eq!(err.message(), PER_IP_STREAM_CAP_MESSAGE, "{what}");
+}
+
+/// One address at its cap does not get in the way of the others, and gets its
+/// slots back when its streams end.
+#[tokio::test]
+async fn per_ip_stream_cap_rejects_one_ip_and_frees_its_slot_on_drop() {
+    let (a, b) = ("203.0.113.7", "198.51.100.9");
+    let dir = tempfile::tempdir().unwrap();
+    // 201 blocks do not fit the channel of 128, so an unread range stays open.
+    let (mut svc, _tip) = stream_cap_service(&dir, 200);
+    svc.apply_per_ip_stream_cap(2);
+    let metrics = svc.metrics();
+    let subscribe = async |peer| {
+        svc.subscribe_blocks(request_from(peer, proto::Empty {}))
+            .await
+    };
+    let range = async |peer| {
+        svc.get_block_range(request_from(peer, proto::BlockRange::default()))
+            .await
+    };
+
+    // Different calls count towards the same cap.
+    let first = subscribe(a).await.unwrap();
+    let second = range(a).await.unwrap();
+    assert_eq!(streams_of(&svc, a), Some(2));
+    assert_per_ip_rejection(subscribe(a).await, "SubscribeBlocks");
+    assert_per_ip_rejection(range(a).await, "GetBlockRange");
+    assert_eq!(streams_of(&svc, a), Some(2));
+    let snap = metrics.snapshot();
+    assert_eq!((snap.stream_rejected_per_ip, snap.stream_rejected), (2, 0));
+    assert_eq!(snap.active_streams, 2);
+
+    // Another address still has its whole cap.
+    let other = [subscribe(b).await.unwrap(), subscribe(b).await.unwrap()];
+    assert_per_ip_rejection(subscribe(b).await, "SubscribeBlocks");
+
+    drop(first);
+    wait_for_streams(&svc, a, Some(1)).await;
+    let third = subscribe(a).await.unwrap();
+    assert_per_ip_rejection(subscribe(a).await, "SubscribeBlocks");
+
+    // Addresses without a stream leave nothing behind.
+    drop((second, third));
+    wait_for_streams(&svc, a, None).await;
+    assert_eq!(streams_of(&svc, b), Some(2));
+    drop(other);
+    wait_for_streams(&svc, b, None).await;
+    assert!(svc.stream_slots.lock().unwrap().is_empty());
+    assert_eq!(metrics.snapshot().active_streams, 0);
+}
+
+/// The address is the one that the rate limits use: a spoofed left hop does not
+/// help, and the hosts of one IPv6 `/64` share the cap.
+#[tokio::test]
+async fn per_ip_stream_cap_uses_the_rate_limit_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut svc, _tip) = stream_cap_service(&dir, 0);
+    svc.apply_per_ip_stream_cap(1);
+    let subscribe = async |peer| {
+        svc.subscribe_blocks(request_from(peer, proto::Empty {}))
+            .await
+    };
+
+    let _v4 = subscribe("10.0.0.1, 203.0.113.7").await.unwrap();
+    assert_per_ip_rejection(subscribe("10.0.0.2, 203.0.113.7").await, "spoofed hop");
+    let _v6 = subscribe("2001:db8::1234").await.unwrap();
+    assert_per_ip_rejection(subscribe("2001:db8::5678").await, "same /64");
+    let _other_v6 = subscribe("2001:db8:0:1::1").await.unwrap();
+
+    // Without a trusted proxy the header says nothing.
+    svc.trusted_proxies.clear();
+    let subscribe = async |peer| {
+        svc.subscribe_blocks(request_from(peer, proto::Empty {}))
+            .await
+    };
+    let _direct = subscribe("192.0.2.1").await.unwrap();
+    assert_per_ip_rejection(subscribe("192.0.2.2").await, "untrusted header");
+}
+
+/// Every streaming call of the service asks for a slot of its client.
+#[tokio::test]
+async fn per_ip_stream_cap_covers_every_streaming_rpc() {
+    let peer = "203.0.113.7";
+    let dir = tempfile::tempdir().unwrap();
+    let (mut svc, _tip) = stream_cap_service(&dir, 10);
+    svc.apply_per_ip_stream_cap(1);
+    let held = svc.acquire_stream_guard(peer.parse().unwrap()).unwrap();
+
+    let range = || {
+        request_from(
+            peer,
+            proto::BlockRange {
+                start_height: 0,
+                end_height: 10,
+                omit_omr_clues: false,
+            },
+        )
+    };
+    let by_func = || {
+        request_from(
+            peer,
+            proto::FuncBlockRange {
+                start_height: 0,
+                end_height: 10,
+                ..Default::default()
+            },
+        )
+    };
+    let heights = || request_from(peer, proto::HeightList { heights: vec![1] });
+    let checkpoint = || request_from(peer, proto::CheckpointRequest::default());
+    let empty = || request_from(peer, proto::Empty {});
+
+    assert_per_ip_rejection(svc.get_block_range(range()).await, "GetBlockRange");
+    assert_per_ip_rejection(
+        svc.get_compact_output_bodies(range()).await,
+        "GetCompactOutputBodies",
+    );
+    assert_per_ip_rejection(
+        svc.get_compact_outputs_by_func(by_func()).await,
+        "GetCompactOutputsByFunc",
+    );
+    assert_per_ip_rejection(
+        svc.get_compact_dao_calls(range()).await,
+        "GetCompactDaoCalls",
+    );
+    assert_per_ip_rejection(
+        svc.get_compact_blocks_at_heights(heights()).await,
+        "GetCompactBlocksAtHeights",
+    );
+    assert_per_ip_rejection(
+        svc.get_note_commitments(range()).await,
+        "GetNoteCommitments",
+    );
+    assert_per_ip_rejection(svc.get_nullifiers(range()).await, "GetNullifiers");
+    assert_per_ip_rejection(
+        svc.get_checkpoint_snapshot(checkpoint()).await,
+        "GetCheckpointSnapshot",
+    );
+    assert_per_ip_rejection(svc.subscribe_blocks(empty()).await, "SubscribeBlocks");
+    assert_eq!(svc.metrics().snapshot().stream_rejected_per_ip, 9);
+
+    // The cap was the only thing in the way.
+    drop(held);
+    svc.get_block_range(range()).await.unwrap();
+}
+
+#[test]
+fn per_ip_stream_cap_defaults_to_16_and_zero_disables_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut svc, _tip) = stream_cap_service(&dir, 0);
+    let peer: IpAddr = "203.0.113.7".parse().unwrap();
+    let mut held: Vec<_> = (0..16)
+        .map(|_| svc.acquire_stream_guard(peer).unwrap())
+        .collect();
+    assert_per_ip_rejection(svc.acquire_stream_guard(peer), "17th stream");
+    held.pop();
+    held.push(svc.acquire_stream_guard(peer).unwrap());
+    held.clear();
+
+    svc.apply_per_ip_stream_cap(0);
+    held.extend((0..40).map(|_| svc.acquire_stream_guard(peer).unwrap()));
+    assert!(svc.stream_slots.lock().unwrap().is_empty());
+}
+
+/// A stream that the global cap refuses does not count for its address.
+#[test]
+fn a_stream_over_the_global_cap_keeps_no_per_ip_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut svc, _tip) = stream_cap_service(&dir, 0);
+    svc.apply_stream_and_sendtx_limits(1, 16);
+    let _held = svc
+        .acquire_stream_guard("203.0.113.7".parse().unwrap())
+        .unwrap();
+    let err = svc
+        .acquire_stream_guard("198.51.100.9".parse().unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        err.message(),
+        "too many active streaming requests; retry shortly"
+    );
+    assert_eq!(streams_of(&svc, "198.51.100.9"), None);
+    let snap = svc.metrics().snapshot();
+    assert_eq!((snap.stream_rejected, snap.stream_rejected_per_ip), (1, 0));
 }

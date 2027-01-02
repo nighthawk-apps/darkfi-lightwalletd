@@ -103,7 +103,7 @@ Defined in [`proto/lightwallet.proto`](../proto/lightwallet.proto) (proto `4.0.0
 | `GetCompactBlocksAtHeights` | Sparse compact blocks |
 | `GetChainTip` / `SubscribeBlocks` | Tip height + hash / live block stream |
 | `GetTransaction` | A transaction by hash, from the chain or the mempool. Wallets use it to confirm a broadcast. `NOT_FOUND`: neither pending nor confirmed, and not accepted here in the last 30 minutes. In doubt: `UNAVAILABLE` |
-| `SendTransaction` | Broadcast + optional `omr_clue` / `extra_omr_clues` → `clue_accepted` |
+| `SendTransaction` | Broadcast + optional `omr_clue` / `extra_omr_clues` → `clue_accepted`. Money and DAO calls only: any other contract is `PERMISSION_DENIED` |
 | `GetOmrCapabilities` | Disabled in the default binary, `"unifomr-v4"` with `--features unifomr` |
 | `GetOmrRangeCounts` | Message counts of closed 1,024-block ranges. Wallets derive the UnifOMR windows from them |
 | `RegisterOmrSession` | Upload detection and evaluation key (32,606,986 bytes), get a handle for 24 hours |
@@ -167,6 +167,7 @@ Default **trial decryption** is cheap per client and supports `omit_omr_clues`. 
 | Max TCP connections | 512 | `max_connections` |
 | Max streams / connection | 256 | `max_streams_per_conn` |
 | Global concurrent stream RPCs | 400 | `max_concurrent_stream_rpcs` |
+| Concurrent stream RPCs / IP | 16 | `max_concurrent_stream_rpcs_per_ip` |
 | Concurrent block-range streams | 200 | `MAX_BLOCK_RANGE_STREAMS` |
 | In-flight SendTransaction budget | 16 MiB | `max_concurrent_sendtx_mib` |
 | Session uploads and digests / min / IP | 30 | `omr_rate_limit_per_min` |

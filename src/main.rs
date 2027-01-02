@@ -342,6 +342,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.max_concurrent_stream_rpcs,
         config.max_concurrent_sendtx_mib,
     );
+    service.apply_per_ip_stream_cap(config.max_concurrent_stream_rpcs_per_ip);
 
     #[cfg(feature = "unifomr")]
     let _range_counts = service.spawn_omr_range_counts();
@@ -376,13 +377,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format_tip_age(metrics_cache.tip_fetched_unix().ok().unwrap_or(0), now_unix);
             info!(
                 target: "lightwalletd::metrics",
-                "summary: rpc_requests={} (+{}) rate_limited={} (+{}) active_streams={} stream_rejected={} sendtx_rejected={} omr_digests={} omr_ms={} pir_reqs={} pir_query_cts={} pir_ms={} tip_height={} tip_age={}",
+                "summary: rpc_requests={} (+{}) rate_limited={} (+{}) active_streams={} stream_rejected={} stream_rejected_per_ip={} sendtx_rejected={} omr_digests={} omr_ms={} pir_reqs={} pir_query_cts={} pir_ms={} tip_height={} tip_age={}",
                 snap.rpc_requests,
                 req_delta,
                 snap.rate_limited,
                 rl_delta,
                 snap.active_streams,
                 snap.stream_rejected,
+                snap.stream_rejected_per_ip,
                 snap.sendtx_rejected,
                 snap.omr_digest_requests,
                 snap.omr_digest_ms_total,
@@ -421,11 +423,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!(
         target: "lightwalletd",
-        "Starting gRPC server on {grpc_addr} (omr_rate={}/min rpc_rate={}/min max_conn={} max_stream_rpcs={} max_tx={} max_sendtx_mib={})",
+        "Starting gRPC server on {grpc_addr} (omr_rate={}/min rpc_rate={}/min max_conn={} max_stream_rpcs={} max_stream_rpcs_per_ip={} max_tx={} max_sendtx_mib={})",
         config.omr_rate_limit_per_min,
         config.rpc_rate_limit_per_min,
         config.max_connections,
         config.max_concurrent_stream_rpcs,
+        config.max_concurrent_stream_rpcs_per_ip,
         config.max_tx_bytes,
         config.max_concurrent_sendtx_mib
     );

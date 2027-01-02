@@ -72,6 +72,8 @@ Clues and queries use lattice cryptography. DarkFi payments do not: an attacker 
   - `digest_limiter` (`omr_rate_limit_per_min`, default `30/min`): session uploads and digests.
   - `pir_limiter` (`120/min` fixed, charged per query ciphertext) and one request in flight: Round 2.
 - Process-wide concurrency caps (`max_connections = 512`, `max_streams_per_conn = 256`, `max_concurrent_stream_rpcs = 400`, `MAX_BLOCK_RANGE_STREAMS = 200`, `MAX_SUBSCRIBE_STREAMS = 512`, `max_concurrent_sendtx_mib = 16 MiB`) bound memory and socket fan-out.
+- `max_concurrent_stream_rpcs_per_ip = 16` keeps one source (IPv4, or IPv6 `/64`) from taking all of the process-wide stream slots.
+- `SendTransaction` relays only calls to the Money and DAO contracts, because a contract deployment costs `darkfid` seconds to minutes under its write lock. **Residual risk:** deployments that reach `darkfid` over P2P or in blocks cost the same. See the [decision record](OPERATIONS.md#anti-spam-decision-contract-deployments-2027-01-02).
 - **`trusted_proxies` (`src/server/helpers.rs`):** `X-Forwarded-For` is ignored unless the TCP peer matches a configured exact IP or CIDR in `trusted_proxies`. Forwarded headers and hops are walked **right-to-left**, skipping trusted hops and failing closed to the TCP peer if a trailing unparseable hop is encountered, preventing client-spoofed leftmost hops or HTTP/2 multi-header spoofing.
 
 ---

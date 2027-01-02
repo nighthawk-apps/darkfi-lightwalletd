@@ -799,7 +799,7 @@ impl LightWalletService {
     {
         let peer = self.omr_limit(&self.omr.digest_limiter, &request, 1)?;
         let slot = Self::try_slot(&self.omr.upload_slots, peer, self.omr.max_uploads_per_ip)?;
-        let _stream_guard = self.acquire_stream_guard()?;
+        let _stream_guard = self.acquire_stream_guard(peer)?;
         // The worker is taken after the upload, so a slow one occupies none.
         let (keys, reservation) = self.omr.read_upload(request.into_inner(), slot).await?;
         let permit = worker(&self.omr.digest_workers).await?;

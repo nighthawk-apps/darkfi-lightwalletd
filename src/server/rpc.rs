@@ -1,4 +1,32 @@
 use super::*;
+use darkfi_sdk::crypto::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID};
+
+/// Relay only transactions whose calls all go to the Money and DAO contracts.
+///
+/// darkfid runs halo2 keygen for a deployed contract while it holds its write
+/// lock, so a single deployment can stall every other request for over a minute.
+fn require_accepted_contracts(tx: Option<&darkfi::tx::Transaction>) -> Result<(), Status> {
+    let Some(tx) = tx else {
+        return Err(Status::invalid_argument("malformed transaction"));
+    };
+    let accepted = [*MONEY_CONTRACT_ID, *DAO_CONTRACT_ID];
+    if tx.calls.is_empty()
+        || tx
+            .calls
+            .iter()
+            .any(|c| !accepted.contains(&c.data.contract_id))
+    {
+        tracing::warn!(
+            target: "lightwalletd::server",
+            calls = tx.calls.len(),
+            "Rejecting a transaction that is not made of Money and DAO calls only"
+        );
+        return Err(Status::permission_denied(
+            "contract not accepted by this gateway",
+        ));
+    }
+    Ok(())
+}
 
 /// Reject clue or metadata indexes that sit past the compact output list.
 fn reject_oob_compact_output_index(
@@ -59,9 +87,10 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetCompactOutputBodiesStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let range = request.into_inner();
         let (start, end) = self.output_bodies_range(range.start_height, range.end_height)?;
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         Ok(Response::new(spawn_output_bodies(
             Arc::clone(&self.cache),
@@ -83,10 +112,11 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetCompactOutputsByFuncStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let range = request.into_inner();
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         Ok(Response::new(spawn_outputs_by_func(
             Arc::clone(&self.cache),
@@ -109,10 +139,11 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetCompactDaoCallsStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let range = request.into_inner();
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         Ok(Response::new(spawn_dao_calls(
             Arc::clone(&self.cache),
@@ -130,10 +161,11 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetBlockRangeStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let range = request.into_inner();
         let (start, end) = resolve_block_range(&self.cache, range.start_height, range.end_height)?;
 
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         Ok(Response::new(spawn_compact_range(
             Arc::clone(&self.cache),
@@ -177,6 +209,7 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetCompactBlocksAtHeightsStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let mut heights = request.into_inner().heights;
         if heights.is_empty() {
             return Err(Status::invalid_argument(
@@ -195,7 +228,7 @@ impl DarkFiLightWallet for LightWalletService {
 
         // Acquire a global stream slot and block-range permit before running
         // blocking sled reads, and hold both until streaming completes.
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         let cache = Arc::clone(&self.cache);
         #[allow(clippy::result_large_err)]
@@ -294,16 +327,16 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::SubscribeBlocksStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
-        let peer_slot = Self::try_slot(&self.subscribe_slots, self.peer_rate_ip(&request), 8)
-            .map_err(|_| {
-                Status::resource_exhausted("too many SubscribeBlocks streams from peer")
-            })?;
+        let peer = self.peer_rate_ip(&request);
+        let peer_slot = Self::try_slot(&self.subscribe_slots, peer, 8).map_err(|_| {
+            Status::resource_exhausted("too many SubscribeBlocks streams from peer")
+        })?;
         let permit = Arc::clone(&self.subscribe_permits)
             .try_acquire_owned()
             .map_err(|_| {
                 Status::resource_exhausted("too many active SubscribeBlocks streams; retry later")
             })?;
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let cache = Arc::clone(&self.cache);
         let rpc = Arc::clone(&self.rpc_client);
         let tip_facts = Arc::clone(&self.tip_facts);
@@ -497,6 +530,7 @@ impl DarkFiLightWallet for LightWalletService {
 
         // Pre-compute tx hash so we can index OMR clues & metadata before the block lands.
         let deserialized_tx = darkfi_serial::deserialize::<darkfi::tx::Transaction>(&tx_data).ok();
+        require_accepted_contracts(deserialized_tx.as_ref())?;
         if needs_output_index {
             reject_oob_compact_output_index(
                 deserialized_tx.as_ref(),
@@ -737,11 +771,12 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetNoteCommitmentsStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let range = request.into_inner();
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
 
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         Ok(Response::new(spawn_compact_range(
             Arc::clone(&self.cache),
@@ -770,11 +805,12 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetNullifiersStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let range = request.into_inner();
         let (start, end) =
             require_padded_block_range(&self.cache, range.start_height, range.end_height)?;
 
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         Ok(Response::new(spawn_compact_range(
             Arc::clone(&self.cache),
@@ -874,8 +910,9 @@ impl DarkFiLightWallet for LightWalletService {
     ) -> Result<Response<Self::GetCheckpointSnapshotStream>, Status> {
         self.metrics.record_request();
         self.check_rpc_rate_limit(&request)?;
+        let peer = self.peer_rate_ip(&request);
         let preferred = request.into_inner().preferred_height;
-        let stream_guard = self.acquire_stream_guard()?;
+        let stream_guard = self.acquire_stream_guard(peer)?;
         let permit = self.acquire_block_range().await?;
         let found = if preferred == 0 {
             self.cache.latest_snapshot().map_err(cache_status)?

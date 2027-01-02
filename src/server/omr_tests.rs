@@ -438,6 +438,33 @@ async fn concurrent_three_byte_header_uploads_enforce_full_upload_budget() {
     assert!(lock(&svc.omr.upload_slots).is_empty());
 }
 
+/// A session upload counts towards the streams of its client.
+#[tokio::test]
+async fn an_upload_needs_a_stream_slot_of_its_client() {
+    let (_dir, cache) = test_cache(0);
+    let config = Config {
+        omr_rate_limit_per_min: 0,
+        ..Config::default()
+    };
+    let mut svc = service(&cache, &config);
+    svc.apply_per_ip_stream_cap(1);
+    // tonic's default remote address, which `upload` has too.
+    let held = svc
+        .acquire_stream_guard(Ipv4Addr::UNSPECIFIED.into())
+        .unwrap();
+    let err = upload(&svc, vec![]).await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(
+        err.message(),
+        "too many active streaming requests from this IP; retry shortly"
+    );
+    assert!(lock(&svc.omr.upload_slots).is_empty());
+
+    drop(held);
+    assert_eq!(code(upload(&svc, vec![]).await), Code::InvalidArgument);
+    assert!(lock(&svc.stream_slots).is_empty());
+}
+
 #[tokio::test]
 async fn session_key_parse_errors_are_not_returned_to_the_client() {
     let (_dir, cache) = test_cache(0);

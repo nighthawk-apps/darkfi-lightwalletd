@@ -164,6 +164,11 @@ pub struct Config {
     #[serde(default = "default_max_concurrent_stream_rpcs")]
     pub max_concurrent_stream_rpcs: usize,
 
+    /// Cap on concurrent active streaming RPCs of one client IP (IPv4, or IPv6 `/64`;
+    /// default 16, 0 = disabled).
+    #[serde(default = "default_max_concurrent_stream_rpcs_per_ip")]
+    pub max_concurrent_stream_rpcs_per_ip: usize,
+
     /// Aggregate in-flight `SendTransaction` payload memory budget in MiB (0 = disabled).
     #[serde(default = "default_max_concurrent_sendtx_mib")]
     pub max_concurrent_sendtx_mib: usize,
@@ -179,6 +184,8 @@ pub struct Config {
 pub struct LimitsConfig {
     /// Overrides top-level `max_concurrent_stream_rpcs` when set.
     pub max_concurrent_stream_rpcs: Option<usize>,
+    /// Overrides top-level `max_concurrent_stream_rpcs_per_ip` when set.
+    pub max_concurrent_stream_rpcs_per_ip: Option<usize>,
     /// Overrides top-level `max_concurrent_sendtx_mib` when set.
     pub max_concurrent_sendtx_mib: Option<usize>,
 }
@@ -338,6 +345,10 @@ fn default_max_concurrent_stream_rpcs() -> usize {
     400
 }
 
+fn default_max_concurrent_stream_rpcs_per_ip() -> usize {
+    16
+}
+
 fn default_max_concurrent_sendtx_mib() -> usize {
     16
 }
@@ -418,6 +429,7 @@ impl Default for Config {
             omr_window_cache_mib: default_omr_window_cache_mib(),
             clue_dir_new_keys_per_day: default_clue_dir_new_keys_per_day(),
             max_concurrent_stream_rpcs: default_max_concurrent_stream_rpcs(),
+            max_concurrent_stream_rpcs_per_ip: default_max_concurrent_stream_rpcs_per_ip(),
             max_concurrent_sendtx_mib: default_max_concurrent_sendtx_mib(),
             limits: LimitsConfig::default(),
         }
@@ -484,6 +496,9 @@ impl Config {
         }
         if let Some(v) = self.limits.max_concurrent_stream_rpcs {
             self.max_concurrent_stream_rpcs = v;
+        }
+        if let Some(v) = self.limits.max_concurrent_stream_rpcs_per_ip {
+            self.max_concurrent_stream_rpcs_per_ip = v;
         }
         if let Some(v) = self.limits.max_concurrent_sendtx_mib {
             self.max_concurrent_sendtx_mib = v;
@@ -710,6 +725,10 @@ mod tests {
             .finalize()
             .unwrap();
         assert_eq!(cfg.max_concurrent_stream_rpcs, 400);
+        assert_eq!(
+            cfg.max_concurrent_stream_rpcs_per_ip,
+            crate::server::DEFAULT_MAX_CONCURRENT_STREAM_RPCS_PER_IP
+        );
         assert_eq!(cfg.max_concurrent_sendtx_mib, 16);
     }
 
@@ -720,6 +739,7 @@ mod tests {
 network = "testnet"
 chain_name = "darkfi-testnet"
 max_concurrent_stream_rpcs = 0
+max_concurrent_stream_rpcs_per_ip = 0
 max_concurrent_sendtx_mib = 0
 "#,
         )
@@ -727,6 +747,7 @@ max_concurrent_sendtx_mib = 0
         .finalize()
         .unwrap();
         assert_eq!(top_zero.max_concurrent_stream_rpcs, 0);
+        assert_eq!(top_zero.max_concurrent_stream_rpcs_per_ip, 0);
         assert_eq!(top_zero.max_concurrent_sendtx_mib, 0);
 
         let table_cfg = toml::from_str::<Config>(
@@ -736,6 +757,7 @@ chain_name = "darkfi-testnet"
 
 [limits]
 max_concurrent_stream_rpcs = 250
+max_concurrent_stream_rpcs_per_ip = 24
 max_concurrent_sendtx_mib = 8
 "#,
         )
@@ -743,6 +765,7 @@ max_concurrent_sendtx_mib = 8
         .finalize()
         .unwrap();
         assert_eq!(table_cfg.max_concurrent_stream_rpcs, 250);
+        assert_eq!(table_cfg.max_concurrent_stream_rpcs_per_ip, 24);
         assert_eq!(table_cfg.max_concurrent_sendtx_mib, 8);
     }
 

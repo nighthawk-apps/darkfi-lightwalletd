@@ -28,6 +28,10 @@ pub struct LightWalletService {
     pub(super) subscribe_permits: Arc<tokio::sync::Semaphore>,
     /// Global process-wide concurrency cap across all active streaming RPCs (`None` = disabled).
     pub(super) stream_permits: Option<Arc<tokio::sync::Semaphore>>,
+    /// Active streaming RPCs per client IP. An IP without streams has no entry.
+    pub(super) stream_slots: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    /// Cap on each count in `stream_slots` (0 = disabled).
+    pub(super) max_streams_per_ip: usize,
     /// Global aggregate byte budget for concurrent `SendTransaction` payloads.
     pub(super) sendtx_budget: Arc<SendTxBudget>,
     /// TCP peers from which `X-Forwarded-For` is trusted (empty = ignore the header).
@@ -105,6 +109,8 @@ impl LightWalletService {
             stream_permits: Some(Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_MAX_CONCURRENT_STREAM_RPCS,
             ))),
+            stream_slots: Arc::new(Mutex::new(HashMap::new())),
+            max_streams_per_ip: DEFAULT_MAX_CONCURRENT_STREAM_RPCS_PER_IP,
             sendtx_budget: Arc::new(SendTxBudget::new(
                 DEFAULT_MAX_CONCURRENT_SENDTX_MIB
                     .saturating_mul(1024 * 1024)
@@ -167,9 +173,34 @@ impl LightWalletService {
         self.sendtx_budget = Arc::new(SendTxBudget::new(budget_bytes));
     }
 
-    /// Acquire a global streaming RPC slot and register `active_streams` (RAII guarded).
+    /// Override the concurrent streaming RPC cap per client IP (0 = disabled).
+    pub fn apply_per_ip_stream_cap(&mut self, max_concurrent_stream_rpcs_per_ip: usize) {
+        self.max_streams_per_ip = max_concurrent_stream_rpcs_per_ip;
+    }
+
+    /// Acquire a streaming RPC slot of `peer` and a global one, and register
+    /// `active_streams` (RAII guarded). `peer` is the [`Self::peer_rate_ip`].
     #[allow(clippy::result_large_err)]
-    pub(super) fn acquire_stream_guard(&self) -> Result<ActiveStreamGuard, Status> {
+    pub(super) fn acquire_stream_guard(&self, peer: IpAddr) -> Result<ActiveStreamGuard, Status> {
+        let peer_slot = match self.max_streams_per_ip {
+            0 => None,
+            cap => match Self::try_slot(&self.stream_slots, peer, cap) {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    self.metrics.record_stream_rejected_per_ip();
+                    // Like everywhere else, the address stays out of the log.
+                    tracing::warn!(
+                        target: "lightwalletd::server",
+                        cap,
+                        "per-IP streaming RPC cap reached; rejecting stream"
+                    );
+                    // Wallets retry this code and text on the same connection.
+                    return Err(Status::unavailable(
+                        "too many active streaming requests from this IP; retry shortly",
+                    ));
+                }
+            },
+        };
         let permit = match &self.stream_permits {
             Some(sem) => match Arc::clone(sem).try_acquire_owned() {
                 Ok(p) => Some(p),
@@ -187,7 +218,7 @@ impl LightWalletService {
             },
             None => None,
         };
-        Ok(self.metrics.track_stream_with_permit(permit))
+        Ok(self.metrics.track_stream(permit, peer_slot))
     }
 
     /// Reserve `bytes` against the aggregate in-flight `SendTransaction` memory budget.

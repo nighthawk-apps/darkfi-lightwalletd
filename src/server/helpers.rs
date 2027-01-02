@@ -64,6 +64,8 @@ pub(super) const BLOCK_RANGE_WAIT: Duration = Duration::from_secs(10);
 pub(super) const MAX_SUBSCRIBE_STREAMS: usize = 512;
 /// Default global cap on concurrent streaming RPCs across all handlers (0 = disabled).
 pub(crate) const DEFAULT_MAX_CONCURRENT_STREAM_RPCS: usize = 400;
+/// Default cap on concurrent streaming RPCs of one client IP (0 = disabled).
+pub(crate) const DEFAULT_MAX_CONCURRENT_STREAM_RPCS_PER_IP: usize = 16;
 /// Default aggregate in-flight `SendTransaction` memory budget in MiB (0 = disabled).
 pub(crate) const DEFAULT_MAX_CONCURRENT_SENDTX_MIB: usize = 16;
 /// Longest UnifOMR clue on the wire. This and the next three limits repeat
@@ -142,6 +144,7 @@ pub struct ServiceMetrics {
     pub(super) rate_limited: AtomicU64,
     pub(super) active_streams: AtomicUsize,
     pub(super) stream_rejected: AtomicU64,
+    pub(super) stream_rejected_per_ip: AtomicU64,
     pub(super) sendtx_rejected: AtomicU64,
     pub(super) omr_digest_requests: AtomicU64,
     pub(super) omr_digest_ms_total: AtomicU64,
@@ -157,6 +160,7 @@ pub struct MetricsSnapshot {
     pub rate_limited: u64,
     pub active_streams: usize,
     pub stream_rejected: u64,
+    pub stream_rejected_per_ip: u64,
     pub sendtx_rejected: u64,
     pub omr_digest_requests: u64,
     pub omr_digest_ms_total: u64,
@@ -180,6 +184,10 @@ impl ServiceMetrics {
 
     pub fn record_stream_rejected(&self) {
         self.stream_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_stream_rejected_per_ip(&self) {
+        self.stream_rejected_per_ip.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_sendtx_rejected(&self) {
@@ -207,6 +215,7 @@ impl ServiceMetrics {
             rate_limited: self.rate_limited.load(Ordering::Relaxed),
             active_streams: self.active_streams.load(Ordering::Relaxed),
             stream_rejected: self.stream_rejected.load(Ordering::Relaxed),
+            stream_rejected_per_ip: self.stream_rejected_per_ip.load(Ordering::Relaxed),
             sendtx_rejected: self.sendtx_rejected.load(Ordering::Relaxed),
             omr_digest_requests: self.omr_digest_requests.load(Ordering::Relaxed),
             omr_digest_ms_total: self.omr_digest_ms_total.load(Ordering::Relaxed),
@@ -216,14 +225,16 @@ impl ServiceMetrics {
         }
     }
 
-    pub(super) fn track_stream_with_permit(
+    pub(super) fn track_stream(
         self: &Arc<Self>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        peer_slot: Option<SlotGuard>,
     ) -> ActiveStreamGuard {
         self.active_streams.fetch_add(1, Ordering::Relaxed);
         ActiveStreamGuard {
             metrics: Arc::clone(self),
             _permit: permit,
+            _peer_slot: peer_slot,
         }
     }
 }
@@ -231,6 +242,7 @@ impl ServiceMetrics {
 pub(super) struct ActiveStreamGuard {
     pub(super) metrics: Arc<ServiceMetrics>,
     pub(super) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) _peer_slot: Option<SlotGuard>,
 }
 
 impl Drop for ActiveStreamGuard {
@@ -1043,6 +1055,7 @@ pub(super) enum TipFactValue {
     Difficulty(String),
 }
 
+/// One counted slot of `peer`. The last one to drop removes its entry.
 pub(super) struct SlotGuard {
     pub(super) peer: IpAddr,
     pub(super) slots: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -1050,9 +1063,8 @@ pub(super) struct SlotGuard {
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        let Ok(mut slots) = self.slots.lock() else {
-            return;
-        };
+        // Same recovery as `try_slot`, or the slot would stay taken for good.
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = slots.get_mut(&self.peer) {
             *n = n.saturating_sub(1);
             if *n == 0 {

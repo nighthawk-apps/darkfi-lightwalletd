@@ -27,6 +27,10 @@ max_streams_per_conn = 256
 # Global cap across all active streaming RPCs (0 = disabled). Keep below nginx/HAProxy
 # aggregate stream limits so bursts fail cleanly with UNAVAILABLE.
 max_concurrent_stream_rpcs = 400
+# The same for one client IP (IPv4, or IPv6 /64; 0 = disabled). Clients behind one
+# NAT or Tor exit share it. Behind a proxy it needs trusted_proxies (below), or
+# all clients together count as one.
+max_concurrent_stream_rpcs_per_ip = 16
 max_tx_bytes = 2000000
 # Aggregate memory cap (in MiB) across all concurrent SendTransaction calls (0 = disabled).
 max_concurrent_sendtx_mib = 16
@@ -40,7 +44,7 @@ pin_darkfid_dns = true
 allow_remote_darkfid = false
 
 # When gRPC sits behind nginx/HAProxy on loopback, list those hops so
-# per-IP rate limits, and the rule that only the first sender of a transaction
+# per-IP rate limits and stream caps, and the rule that only the first sender of a transaction
 # may attach clues to it, use the client address from X-Forwarded-For instead
 # of 127.0.0.1.
 # trusted_proxies = ["127.0.0.1", "::1"]
