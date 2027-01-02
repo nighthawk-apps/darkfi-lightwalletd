@@ -6,6 +6,23 @@ Without it, Nighthawk clients **fail closed** at bootstrap / connect.
 The verifier also checks leaf **notBefore/notAfter** and **hostname (SAN/CN)**
 after the SHA-256 pin matches.
 
+## Current testnet pins (2027-01-02)
+
+Public endpoint `https://testnet.lightwalletd.com:443`:
+
+| Pin | Leaf SHA-256 (DER) | Note |
+|---|---|---|
+| Current | `83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1` | Cloudflare edge certificate, valid 2027-01-01 20:25 WITA to 2027-04-01 21:24 WITA |
+| Backup | `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2` | Leaf retired on 2027-01-01; covers a Cloudflare rollback only |
+
+Android and iOS ship the backup in `LIGHTWALLET_TLS_PIN_PREVIOUS_SHA256`.
+Desktop and Moonshine ship current and backup concatenated (128 hex chars).
+Moonshine accepts 1 to 4 concatenated pins; the blackhawk core used by
+Android, iOS and desktop accepts 1 to 4 as well.
+
+The backup does not cover the next renewal. Cloudflare chooses the next key and
+renewal time, so a true next-renewal backup needs a certificate we control.
+
 ## Release builds
 
 Android release Gradle tasks fail unless `LIGHTWALLET_TLS_PIN_SHA256` is a real

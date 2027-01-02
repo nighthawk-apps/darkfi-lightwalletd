@@ -157,7 +157,8 @@ Safe cleanup targets when reclaiming space:
 Nighthawk clients enforce **fail-closed leaf DER SHA-256 certificate pinning** on remote `https://` endpoints (see [`TLS_PINNING.md`](TLS_PINNING.md)).
 
 - **Current live testnet endpoint:** `https://testnet.lightwalletd.com:443`
-- **Current leaf pin:** `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2` (Cloudflare Universal SSL edge certificate, valid until **2027-02-01**). Wallets that ship before then need the next pin as well.
+- **Current leaf pin:** `83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1` (Cloudflare Universal SSL edge certificate, valid from 2027-01-01 20:25 WITA until **2027-04-01** 21:24 WITA; Cloudflare renewed it early, ahead of the previous 2027-02-01 expiry). Wallets that ship before then need the next pin as well.
+- **Backup leaf pin:** `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2` (the leaf retired on 2027-01-01). Clients ship it next to the current pin, so a Cloudflare rollback to that certificate still connects. It does not cover the next renewal: Cloudflare chooses the next key and renewal time, so a true next-renewal backup needs a certificate we control.
 
 ### Step 1: Compute the Live Leaf DER SHA-256 Pin & Expiry
 

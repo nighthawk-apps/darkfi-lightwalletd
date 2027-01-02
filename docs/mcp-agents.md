@@ -43,7 +43,7 @@ MCP host JSON snippet (walletless network-query mode):
       "args": [
         "--network", "testnet",
         "--lightwallet-url", "https://testnet.lightwalletd.com:443",
-        "--tls-pin", "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
+        "--tls-pin", "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1"
       ]
     }
   }
